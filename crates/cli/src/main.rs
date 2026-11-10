@@ -54,10 +54,24 @@ fn run(args: &[String]) -> Result<(), CliError> {
         }
     };
 
+    // 类型检查（HM 推断原型，crates/check）
+    let tdiags = dyad_check::check(&prog);
+    if !tdiags.is_empty() {
+        let out = if json {
+            format!(
+                "[{}]",
+                tdiags.iter().map(|d| d.to_json()).collect::<Vec<_>>().join(",")
+            )
+        } else {
+            tdiags.iter().map(|d| d.render()).collect::<Vec<_>>().join("\n")
+        };
+        return Err(CliError::Diagnostics(out));
+    }
+
     if json {
         println!("{{\"ok\":true,\"items\":{}}}", prog.items.len());
     } else {
-        println!("OK {path}: 解析通过（{} 个顶层声明）", prog.items.len());
+        println!("OK {path}: 解析与类型检查通过（{} 个顶层声明）", prog.items.len());
     }
     Ok(())
 }

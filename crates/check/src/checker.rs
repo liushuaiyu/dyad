@@ -1,0 +1,1367 @@
+//! HM 风格类型推断原型（算法 W 的约束单化变体）
+//!
+//! 覆盖待办清单"类型系统"第一项的场景：
+//! - `let` 推断（含注解检查、元组解构）
+//! - 闭包参数推断（由函数体 + 泛型方法签名双路径）
+//! - 泛型调用（List/Map/Result/Option/Task/JoinError 内建方案实例化）
+//! - spawn/join 通道类型（`spawn e → Task[T, E]`，`join → Result[T, JoinError[E]]`）
+//! - `?` 传播与 From 转换解析（impl From[E] for X）
+//!
+//! 原型限制（刻意从宽，均记录在 `notes`）：
+//! - 未知名称 / 外部方法不报 D0102，一律按"未知类型"参与推断（FFI、.dyi 未就绪）
+//! - AST 尚无 span，诊断位置暂为 0:0，消息带 `[函数名]` 上下文
+//! - match 穷尽性、捕获规则、join 一次性检查是后续待办项
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use dyad_diagnostics::Diagnostic;
+use dyad_syntax::ast::*;
+use dyad_syntax::Program;
+
+use crate::types::*;
+
+pub struct Checker {
+    pub sub: Subst,
+    var_counter: u32,
+    /// 词法作用域栈（变量 → 类型）
+    scopes: Vec<HashMap<String, TyRef>>,
+    /// 具名函数与内建函数方案
+    fns: HashMap<String, Scheme>,
+    /// struct 字段表
+    structs: HashMap<String, Vec<(String, TyRef)>>,
+    /// 用户声明的 enum 变体表（内建 Result/Option/JoinError 在模式匹配中特判）
+    enums: HashMap<String, Vec<(String, Vec<TyRef>)>>,
+    /// 类型名 → 方法名 → 签名
+    methods: HashMap<String, HashMap<String, MethodSig>>,
+    /// 方法名 → 签名候选（接收者未定时按方法名搜索，保持注册顺序）
+    method_index: HashMap<String, Vec<Scheme>>,
+    cur_ret: Option<TyRef>,
+    cur_fn: String,
+    pub diags: Vec<Diagnostic>,
+    /// 绑定日志："{函数}.{变量}" → 类型（测试与调试用，check 结束时统一解析）
+    pub bindings: HashMap<String, TyRef>,
+    /// 宽容降级的记录（非诊断）
+    pub notes: Vec<String>,
+}
+
+impl Checker {
+    pub fn new() -> Self {
+        let mut c = Checker {
+            sub: Subst::default(),
+            var_counter: 0,
+            scopes: Vec::new(),
+            fns: HashMap::new(),
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            methods: HashMap::new(),
+            method_index: HashMap::new(),
+            cur_ret: None,
+            cur_fn: String::new(),
+            diags: Vec::new(),
+            bindings: HashMap::new(),
+            notes: Vec::new(),
+        };
+        c.add_builtins();
+        c
+    }
+
+    // ── 基础工具 ────────────────────────────────────────────
+
+    fn new_var_id(&mut self) -> u32 {
+        self.var_counter += 1;
+        self.var_counter - 1
+    }
+
+    fn fresh_var(&mut self) -> TyRef {
+        Rc::new(Ty::Var(self.new_var_id()))
+    }
+
+    fn resolve(&self, t: &TyRef) -> TyRef {
+        self.sub.resolve(t)
+    }
+
+    fn report(&mut self, code: &'static str, msg: impl Into<String>) {
+        // TODO(AST span)：位置信息待 AST 携带行列后接入（Phase 1 后续项）
+        self.diags.push(dyad_diagnostics::diagnostic(
+            code,
+            0,
+            0,
+            format!("[{}] {}", self.cur_fn, msg.into()),
+        ));
+    }
+
+    fn mismatch(&mut self, what: &str, expected: &TyRef, actual: &TyRef) {
+        self.report(
+            "D0101",
+            format!(
+                "{}：期望 {}，实际 {}",
+                what,
+                ty_display(&self.resolve(expected)),
+                ty_display(actual)
+            ),
+        );
+    }
+
+    /// 定义带 n 个泛型参数的内建函数方案
+    fn def_fn(
+        &mut self,
+        name: &str,
+        n_gens: usize,
+        f: impl FnOnce(&mut Checker, &[TyRef]) -> TyRef,
+    ) {
+        let gens: Vec<u32> = (0..n_gens).map(|_| self.new_var_id()).collect();
+        let vars: Vec<TyRef> = gens.iter().map(|g| Rc::new(Ty::Var(*g))).collect();
+        let ty = f(self, &vars);
+        self.fns.insert(name.into(), Scheme { gens, ty });
+    }
+
+    fn def_method(
+        &mut self,
+        recv: &str,
+        name: &str,
+        n_gens: usize,
+        has_self: bool,
+        f: impl FnOnce(&mut Checker, &[TyRef]) -> TyRef,
+    ) {
+        let gens: Vec<u32> = (0..n_gens).map(|_| self.new_var_id()).collect();
+        let vars: Vec<TyRef> = gens.iter().map(|g| Rc::new(Ty::Var(*g))).collect();
+        let ty = f(self, &vars);
+        let sch = Scheme { gens, ty };
+        self.methods
+            .entry(recv.into())
+            .or_default()
+            .insert(name.into(), MethodSig { scheme: sch.clone(), has_self });
+        self.method_index
+            .entry(name.into())
+            .or_default()
+            .push(sch);
+    }
+
+    /// 内建标准预导入（规格 §1.3）：覆盖三示例用到的部分
+    fn add_builtins(&mut self) {
+        // Ok / Err 构造器
+        self.def_fn("Ok", 2, |_c, v| {
+            fn_ty(vec![v[0].clone()], named("Result", vec![v[0].clone(), v[1].clone()]))
+        });
+        self.def_fn("Err", 2, |_c, v| {
+            fn_ty(vec![v[1].clone()], named("Result", vec![v[0].clone(), v[1].clone()]))
+        });
+        // zip(List[A], List[B]) -> List[(A, B)]
+        self.def_fn("zip", 2, |_c, v| {
+            fn_ty(
+                vec![named("List", vec![v[0].clone()]), named("List", vec![v[1].clone()])],
+                named("List", vec![tuple_ty(vec![v[0].clone(), v[1].clone()])]),
+            )
+        });
+        self.def_fn("exit", 0, |_c, _v| fn_ty(vec![tint()], tnever()));
+        for m in ["log.info", "log.warn", "log.error"] {
+            self.def_fn(m, 0, |_c, _v| fn_ty(vec![tstring()], tunit()));
+        }
+        self.def_fn("env.required", 0, |_c, _v| fn_ty(vec![tstring()], tstring()));
+        self.def_fn("env.get", 0, |_c, _v| fn_ty(vec![tstring()], named("Option", vec![tstring()])));
+        self.def_fn("fs.glob", 0, |_c, _v| fn_ty(vec![tstring()], named("List", vec![tstring()])));
+        self.def_fn("csv.read", 1, |_c, v| {
+            fn_ty(
+                vec![tstring()],
+                named("Result", vec![named("List", vec![named("Map", vec![tstring(), tstring()])]), v[0].clone()]),
+            )
+        });
+        self.def_fn("Semaphore", 0, |_c, _v| fn_ty(vec![tint()], named("Semaphore", vec![])));
+
+        // 方法表
+        self.def_method("String", "len", 0, true, |_c, _v| fn_ty(vec![tstring()], tint()));
+        self.def_method("List", "len", 1, true, |_c, v| fn_ty(vec![named("List", vec![v[0].clone()])], tint()));
+        self.def_method("List", "push", 1, true, |_c, v| {
+            fn_ty(vec![named("List", vec![v[0].clone()]), v[0].clone()], tunit())
+        });
+        self.def_method("List", "map", 2, true, |_c, v| {
+            fn_ty(
+                vec![
+                    named("List", vec![v[0].clone()]),
+                    fn_ty(vec![v[0].clone()], v[1].clone()),
+                ],
+                named("List", vec![v[1].clone()]),
+            )
+        });
+        self.def_method("List", "chunks", 1, true, |_c, v| {
+            fn_ty(
+                vec![named("List", vec![v[0].clone()]), tint()],
+                named("List", vec![named("List", vec![v[0].clone()])]),
+            )
+        });
+        self.def_method("Task", "join", 2, true, |_c, v| {
+            fn_ty(
+                vec![named("Task", vec![v[0].clone(), v[1].clone()])],
+                named("Result", vec![v[0].clone(), named("JoinError", vec![v[1].clone()])]),
+            )
+        });
+        self.def_method("Task", "join_timeout", 2, true, |_c, v| {
+            fn_ty(
+                vec![named("Task", vec![v[0].clone(), v[1].clone()]), tduration()],
+                named("Result", vec![v[0].clone(), named("JoinError", vec![v[1].clone()])]),
+            )
+        });
+        self.def_method("Semaphore", "acquire", 0, true, |_c, _v| {
+            fn_ty(vec![named("Semaphore", vec![])], named("Permit", vec![]))
+        });
+        self.def_method("Permit", "release", 0, true, |_c, _v| {
+            fn_ty(vec![named("Permit", vec![])], tunit())
+        });
+    }
+
+    /// 方案实例化：gens 替换为全新变量
+    fn instantiate(&mut self, sch: &Scheme) -> TyRef {
+        if sch.gens.is_empty() {
+            return sch.ty.clone();
+        }
+        let map: HashMap<u32, TyRef> =
+            sch.gens.iter().map(|g| (*g, self.fresh_var())).collect();
+        self.rebuild(&sch.ty, &map)
+    }
+
+    fn rebuild(&self, t: &TyRef, map: &HashMap<u32, TyRef>) -> TyRef {
+        match &**t {
+            Ty::Var(id) => map.get(id).cloned().unwrap_or_else(|| t.clone()),
+            Ty::Named { name, args } => named(
+                name,
+                args.iter().map(|a| self.rebuild(a, map)).collect(),
+            ),
+            Ty::Tuple(ts) => tuple_ty(ts.iter().map(|a| self.rebuild(a, map)).collect()),
+            Ty::Fn { params, ret } => fn_ty(
+                params.iter().map(|a| self.rebuild(a, map)).collect(),
+                self.rebuild(ret, map),
+            ),
+            _ => t.clone(),
+        }
+    }
+
+    /// AST 类型表达式 → Ty
+    fn conv_type(&mut self, t: &Type) -> TyRef {
+        match t {
+            Type::Path { path, args } => {
+                let args: Vec<TyRef> = args.iter().map(|a| self.conv_type(a)).collect();
+                if path.len() == 1 && args.is_empty() {
+                    match path[0].as_str() {
+                        "Int" => return tint(),
+                        "Float" => return tfloat(),
+                        "Bool" => return tbool(),
+                        "String" => return tstring(),
+                        "Duration" => return tduration(),
+                        "Py" => return tpy(),
+                        _ => {}
+                    }
+                }
+                named(&path.join("."), args)
+            }
+            Type::Option(inner) => named("Option", vec![self.conv_type(inner)]),
+            Type::Tuple(ts) => tuple_ty(ts.iter().map(|t| self.conv_type(t)).collect()),
+            Type::Fn { params, ret } => fn_ty(
+                params.iter().map(|t| self.conv_type(t)).collect(),
+                ret.as_ref().map_or_else(tunit, |r| self.conv_type(r)),
+            ),
+        }
+    }
+
+    // ── 声明收集与函数检查 ──────────────────────────────────
+
+    pub fn check_program(&mut self, prog: &Program) {
+        // 第一遍：收集声明（函数互调、impl 方法表、struct/enum）
+        for item in &prog.items {
+            match item {
+                Item::Struct(s) => {
+                    let fields = s
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.clone(), self.conv_type(&f.ty)))
+                        .collect();
+                    self.structs.insert(s.name.clone(), fields);
+                }
+                Item::Enum(e) => {
+                    let variants = e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            (
+                                v.name.clone(),
+                                v.payload.iter().map(|t| self.conv_type(t)).collect(),
+                            )
+                        })
+                        .collect();
+                    self.enums.insert(e.name.clone(), variants);
+                }
+                Item::Fn(f) => {
+                    let sch = self.fn_scheme(f, None);
+                    self.fns.insert(f.name.clone(), sch);
+                }
+                Item::Impl(im) => self.collect_impl(im),
+                Item::Use(_) => {}
+            }
+        }
+        // 第二遍：逐函数检查函数体
+        for item in &prog.items {
+            match item {
+                Item::Fn(f) => self.check_fn(f, None),
+                Item::Impl(im) => {
+                    let self_ty = match &im.target {
+                        ImplTarget::Inherent { name, .. } => Some(named(name, vec![])),
+                        ImplTarget::From { .. } => None,
+                    };
+                    for f in &im.fns {
+                        self.check_fn(f, self_ty.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn fn_scheme(&mut self, f: &FnDef, self_ty: Option<&TyRef>) -> Scheme {
+        let params = f
+            .params
+            .iter()
+            .map(|p| {
+                if p.self_ {
+                    self_ty.cloned().unwrap_or_else(|| self.fresh_var())
+                } else {
+                    self.conv_type(&p.ty)
+                }
+            })
+            .collect();
+        let ret = f.ret.as_ref().map_or_else(tunit, |t| self.conv_type(t));
+        Scheme { gens: vec![], ty: fn_ty(params, ret) }
+    }
+
+    fn collect_impl(&mut self, im: &ImplDef) {
+        let target = match &im.target {
+            ImplTarget::Inherent { name, .. } => name.clone(),
+            ImplTarget::From { for_name, .. } => for_name.clone(),
+        };
+        for f in &im.fns {
+            let has_self = f.params.first().map_or(false, |p| p.self_);
+            let sch = self.fn_scheme(f, Some(&named(&target, vec![])));
+            self.methods
+                .entry(target.clone())
+                .or_default()
+                .insert(f.name.clone(), MethodSig { scheme: sch, has_self });
+        }
+    }
+
+    fn check_fn(&mut self, f: &FnDef, self_ty: Option<TyRef>) {
+        self.cur_fn = f.name.clone();
+        self.scopes.push(HashMap::new());
+        for p in &f.params {
+            let ty = if p.self_ {
+                self_ty.clone().unwrap_or_else(|| self.fresh_var())
+            } else {
+                self.conv_type(&p.ty)
+            };
+            self.bind_local(&p.name, ty);
+        }
+        self.cur_ret = Some(f.ret.as_ref().map_or_else(tunit, |t| self.conv_type(t)));
+        self.infer_block(&f.body);
+        self.cur_ret = None;
+        self.scopes.pop();
+    }
+
+    fn bind_local(&mut self, name: &str, ty: TyRef) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.into(), ty.clone());
+        }
+        self.bindings
+            .insert(format!("{}.{}", self.cur_fn, name), ty);
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<TyRef> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name).cloned())
+    }
+
+    // ── 语句 ────────────────────────────────────────────────
+
+    fn infer_block(&mut self, b: &Block) -> TyRef {
+        self.scopes.push(HashMap::new());
+        for s in &b.stmts {
+            self.check_stmt(s);
+        }
+        let ty = b
+            .tail
+            .as_ref()
+            .map_or_else(tunit, |e| self.infer_expr(e));
+        self.scopes.pop();
+        ty
+    }
+
+    fn check_stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Let { pat, ty, value, .. } => {
+                let vt = self.infer_expr(value);
+                let vt = if let Some(t) = ty {
+                    let at = self.conv_type(t);
+                    if let Err((a, _)) = self.sub.unify(&vt, &at) {
+                        self.mismatch("let 类型不匹配", &at, &a);
+                        at
+                    } else {
+                        at
+                    }
+                } else {
+                    vt
+                };
+                self.bind_pattern(pat, &vt);
+            }
+            Stmt::Guard { pat, expr, else_body } => {
+                let et = self.infer_expr(expr);
+                let etr = self.resolve(&et);
+                if let Some(p) = pat {
+                    let bt = match &*etr {
+                        Ty::Named { name, args }
+                            if name == "Option" && args.len() == 1 =>
+                        {
+                            args[0].clone()
+                        }
+                        Ty::Named { name, args }
+                            if name == "Result" && args.len() == 2 =>
+                        {
+                            args[0].clone()
+                        }
+                        Ty::Var(_) | Ty::Unknown => self.fresh_var(),
+                        _ => etr.clone(),
+                    };
+                    self.bind_pattern(p, &bt);
+                } else if !matches!(&*etr, Ty::Bool | Ty::Var(_) | Ty::Unknown) {
+                    self.report(
+                        "D0104",
+                        format!("guard 条件应为 Bool，实际是 {}", ty_display(&etr)),
+                    );
+                }
+                self.infer_block(else_body);
+            }
+            Stmt::If { cond, then, else_ } => {
+                let ct = self.infer_expr(cond);
+                let ctr = self.resolve(&ct);
+                if !matches!(&*ctr, Ty::Bool | Ty::Var(_) | Ty::Unknown) {
+                    self.report(
+                        "D0104",
+                        format!("if 条件应为 Bool，实际是 {}", ty_display(&ctr)),
+                    );
+                }
+                self.infer_block(then);
+                match else_ {
+                    Some(ElseBranch::If(inner)) => self.check_stmt(inner),
+                    Some(ElseBranch::Block(b)) => {
+                        self.infer_block(b);
+                    }
+                    None => {}
+                }
+            }
+            Stmt::For { pat, iter, body } => {
+                let it = self.infer_expr(iter);
+                let itr = self.resolve(&it);
+                let elem = match &*itr {
+                    Ty::Named { name, args }
+                        if (name == "List" || name == "Range") && args.len() == 1 =>
+                    {
+                        args[0].clone()
+                    }
+                    Ty::Var(_) | Ty::Unknown => self.fresh_var(),
+                    _ => itr.clone(),
+                };
+                self.bind_pattern(pat, &elem);
+                self.infer_block(body);
+            }
+            Stmt::Return(v) => {
+                self.check_return(v.as_deref());
+            }
+            Stmt::Defer(e) => {
+                self.infer_expr(e);
+            }
+            Stmt::Assign { target, value, .. } => {
+                let tt = self.infer_expr(target);
+                let vt = self.infer_expr(value);
+                if let Err((a, _)) = self.sub.unify(&vt, &tt) {
+                    self.mismatch("赋值类型不匹配", &tt, &a);
+                }
+            }
+            Stmt::Expr(e) => {
+                self.infer_expr(e);
+            }
+        }
+    }
+
+    /// return 检查；返回 never（控制流不产生值）
+    fn check_return(&mut self, v: Option<&Expr>) -> TyRef {
+        let t = v.map_or_else(tunit, |e| self.infer_expr(e));
+        if let Some(ret) = self.cur_ret.clone() {
+            let rr = self.resolve(&ret);
+            if let Err((a, _)) = self.sub.unify(&t, &rr) {
+                self.mismatch("return 类型不匹配", &rr, &a);
+            }
+        }
+        tnever()
+    }
+
+    // ── 模式 ────────────────────────────────────────────────
+
+    fn bind_pattern(&mut self, p: &Pattern, ty: &TyRef) {
+        match p {
+            Pattern::Wildcard => {}
+            Pattern::Binding(name) => {
+                // 规格约定：match 中裸 Ident 若为 scrutinee 枚举的无载荷变体
+                // （如 JoinError 的 Cancelled），按变体匹配处理，不产生绑定
+                let tr = self.resolve(ty);
+                let is_variant = match &*tr {
+                    Ty::Named { name: en, args } => {
+                        let builtin_empty = match (en.as_str(), args.len()) {
+                            ("JoinError", 1) => matches!(name.as_str(), "Elapsed" | "Cancelled"),
+                            ("Option", 1) => name == "None",
+                            _ => false,
+                        };
+                        builtin_empty
+                            || self
+                                .enums
+                                .get(en)
+                                .and_then(|vs| vs.iter().find(|(n, _)| n == name))
+                                .is_some_and(|(_, p)| p.is_empty())
+                    }
+                    _ => false,
+                };
+                if !is_variant {
+                    self.bind_local(name, ty.clone());
+                }
+            }
+            Pattern::Tuple(ps) => {
+                let tr = self.resolve(ty);
+                match &*tr {
+                    Ty::Tuple(ts) if ts.len() == ps.len() => {
+                        for (p2, t2) in ps.iter().zip(ts) {
+                            self.bind_pattern(p2, t2);
+                        }
+                    }
+                    Ty::Var(_) | Ty::Unknown => {
+                        for p2 in ps {
+                            let v = self.fresh_var();
+                            self.bind_pattern(p2, &v);
+                        }
+                    }
+                    _ => {
+                        // 原型宽容：元组模式遇到非元组类型（如外部未解析返回值）
+                        self.notes.push(format!(
+                            "[{}] 元组解构作用于非元组类型 {}",
+                            self.cur_fn,
+                            ty_display(&tr)
+                        ));
+                        for p2 in ps {
+                            let v = self.fresh_var();
+                            self.bind_pattern(p2, &v);
+                        }
+                    }
+                }
+            }
+            Pattern::Variant { path, payloads } => {
+                self.bind_variant_pattern(path, payloads.as_deref(), ty);
+            }
+            Pattern::Literal(l) => {
+                let lt = match l {
+                    Lit::Int(_) => tint(),
+                    Lit::Float(_) => tfloat(),
+                    Lit::Str(_) => tstring(),
+                    Lit::Bool(_) => tbool(),
+                };
+                if let Err((a, _)) = self.sub.unify(&lt, ty) {
+                    self.mismatch("模式字面量类型不匹配", ty, &a);
+                }
+            }
+        }
+    }
+
+    /// 变体模式：结合 scrutinee 类型解析变体 → 载荷类型 → 递归绑定
+    fn bind_variant_pattern(
+        &mut self,
+        path: &[String],
+        payloads: Option<&[Pattern]>,
+        ty: &TyRef,
+    ) {
+        let tr = self.resolve(ty);
+        let (enum_name, args) = match &*tr {
+            Ty::Named { name, args } => (name.clone(), args.clone()),
+            Ty::Var(_) | Ty::Unknown => {
+                // scrutinee 未知：载荷按未知变量绑定
+                if let Some(ps) = payloads {
+                    for p in ps {
+                        let v = self.fresh_var();
+                        self.bind_pattern(p, &v);
+                    }
+                }
+                return;
+            }
+            _ => {
+                self.report(
+                    "D0101",
+                    format!(
+                        "对非枚举类型 {} 使用变体模式 {}",
+                        ty_display(&tr),
+                        path.join(".")
+                    ),
+                );
+                return;
+            }
+        };
+        let last = path.last().cloned().unwrap_or_default();
+        // 变体 → 载荷类型（内建泛型枚举按 scrutinee 实参取；声明枚举查表）
+        let payload: Vec<TyRef> = match (enum_name.as_str(), args.len()) {
+            ("Result", 2) => match last.as_str() {
+                "Ok" => vec![args[0].clone()],
+                "Err" => vec![args[1].clone()],
+                _ => vec![],
+            },
+            ("Option", 1) => match last.as_str() {
+                "Some" => vec![args[0].clone()],
+                _ => vec![],
+            },
+            ("JoinError", 1) => match last.as_str() {
+                "Failed" => vec![args[0].clone()],
+                _ => vec![],
+            },
+            _ => {
+                let enum_key = if path.len() == 2 { &path[0] } else { &enum_name };
+                let found: Option<Vec<TyRef>> = self
+                    .enums
+                    .get(enum_key)
+                    .and_then(|vs| vs.iter().find(|(n, _)| *n == last))
+                    .map(|(_, tys)| tys.clone());
+                match found {
+                    Some(tys) => tys,
+                    None => {
+                        // 未知变体（外部枚举）：宽容，载荷按未知变量绑定
+                        if let Some(ps) = payloads {
+                            for p in ps {
+                                let v = self.fresh_var();
+                                self.bind_pattern(p, &v);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+        match payloads {
+            Some(ps) => {
+                if ps.len() != payload.len() {
+                    self.report(
+                        "D0101",
+                        format!(
+                            "变体 {} 载荷数量不匹配：期望 {} 个，实际 {} 个",
+                            path.join("."),
+                            payload.len(),
+                            ps.len()
+                        ),
+                    );
+                    for p in ps {
+                        let v = self.fresh_var();
+                        self.bind_pattern(p, &v);
+                    }
+                } else {
+                    for (p, t) in ps.iter().zip(&payload) {
+                        self.bind_pattern(p, t);
+                    }
+                }
+            }
+            None => {
+                if !payload.is_empty() {
+                    self.report(
+                        "D0101",
+                        format!("变体 {} 需要载荷模式，如 {}(...)", path.join("."), last),
+                    );
+                }
+            }
+        }
+    }
+
+    // ── 表达式 ──────────────────────────────────────────────
+
+    fn infer_expr(&mut self, e: &Expr) -> TyRef {
+        match e {
+            Expr::Int(_) => tint(),
+            Expr::Float(_) => tfloat(),
+            Expr::Bool(_) => tbool(),
+            Expr::Duration(_) => tduration(),
+            Expr::NoneLit => named("Option", vec![self.fresh_var()]),
+            Expr::Str(parts) => {
+                for p in parts {
+                    if let StrPart::Interp(x) = p {
+                        self.infer_expr(x);
+                    }
+                }
+                tstring()
+            }
+            Expr::List(items) => {
+                let mut elem: Option<TyRef> = None;
+                for it in items {
+                    let t = self.infer_expr(it);
+                    elem = Some(match elem {
+                        None => t,
+                        Some(prev) => {
+                            if let Err(_) = self.sub.unify(&prev, &t) {
+                                self.report(
+                                    "D0101",
+                                    format!(
+                                        "列表元素类型不一致：{} 与 {}",
+                                        ty_display(&self.resolve(&prev)),
+                                        ty_display(&t)
+                                    ),
+                                );
+                            }
+                            prev
+                        }
+                    });
+                }
+                named("List", vec![elem.unwrap_or_else(|| self.fresh_var())])
+            }
+            Expr::Tuple(items) => {
+                tuple_ty(items.iter().map(|x| self.infer_expr(x)).collect())
+            }
+            Expr::Path(segs) => self.infer_path(segs),
+            Expr::Field { recv, name } => {
+                let rt = self.infer_expr(recv);
+                let rtr = self.resolve(&rt);
+                let field: Option<TyRef> = match &*rtr {
+                    Ty::Named { name: n, .. } => self
+                        .structs
+                        .get(n)
+                        .and_then(|fs| fs.iter().find(|(fn_, _)| fn_ == name))
+                        .map(|(_, t)| t.clone()),
+                    _ => None,
+                };
+                match field {
+                    Some(t) => t,
+                    None => {
+                        if matches!(&*rtr, Ty::Named { .. }) {
+                            let sname = match &*rtr {
+                                Ty::Named { name, .. } => name.clone(),
+                                _ => String::new(),
+                            };
+                            self.report(
+                                "D0101",
+                                format!("struct {} 没有字段 {}", sname, name),
+                            );
+                        }
+                        self.fresh_var()
+                    }
+                }
+            }
+            Expr::Method { recv, name, type_args, args } => {
+                let rt = self.infer_expr(recv);
+                // Py 句柄显式下转：enc.as[Tensor]() → Result[Tensor, PyError]
+                if name == "as" && !type_args.is_empty() {
+                    let rtr = self.resolve(&rt);
+                    if matches!(&*rtr, Ty::Py) {
+                        return named(
+                            "Result",
+                            vec![
+                                self.conv_type(&type_args[0]),
+                                named("PyError", vec![]),
+                            ],
+                        );
+                    }
+                }
+                self.infer_method_call(&rt, name, args)
+            }
+            Expr::Call { callee, args } => match &**callee {
+                Expr::Path(segs) => self.infer_call_path(segs, args),
+                other => {
+                    let ct = self.infer_expr(other);
+                    let ctr = self.resolve(&ct);
+                    let sig = match &*ctr {
+                        Ty::Fn { params, ret } => Some((params.clone(), ret.clone())),
+                        _ => None,
+                    };
+                    match sig {
+                        Some((params, ret)) => {
+                            self.check_call_args(args, &params);
+                            ret
+                        }
+                        None => {
+                            for a in args {
+                                self.infer_expr(&a.value);
+                            }
+                            self.fresh_var()
+                        }
+                    }
+                }
+            },
+            Expr::Index { recv, idx } => {
+                let rt = self.infer_expr(recv);
+                let it = self.infer_expr(idx);
+                let rtr = self.resolve(&rt);
+                match &*rtr {
+                    Ty::Named { name, args }
+                        if name == "List" && args.len() == 1 =>
+                    {
+                        if let Err((a, _)) = self.sub.unify(&it, &tint()) {
+                            self.mismatch("列表下标应为 Int", &tint(), &a);
+                        }
+                        args[0].clone()
+                    }
+                    Ty::Named { name, args }
+                        if name == "Map" && args.len() == 2 =>
+                    {
+                        if let Err((a, _)) = self.sub.unify(&it, &args[0]) {
+                            self.mismatch("Map 下标类型不匹配", &args[0], &a);
+                        }
+                        args[1].clone()
+                    }
+                    _ => self.fresh_var(),
+                }
+            }
+            Expr::Question(inner) => {
+                let t = self.infer_expr(inner);
+                let tr = self.resolve(&t);
+                match &*tr {
+                    Ty::Named { name, args }
+                        if name == "Result" && args.len() == 2 =>
+                    {
+                        self.check_q_err(&args[1]);
+                        args[0].clone()
+                    }
+                    Ty::Var(_) | Ty::Unknown => self.fresh_var(),
+                    _ => {
+                        self.report(
+                            "D0103",
+                            format!("? 仅作用于 Result，此处是 {}", ty_display(&tr)),
+                        );
+                        self.fresh_var()
+                    }
+                }
+            }
+            Expr::UnaryNeg(inner) => {
+                let t = self.infer_expr(inner);
+                let tr = self.resolve(&t);
+                match &*tr {
+                    Ty::Int | Ty::Float => tr,
+                    Ty::Var(_) | Ty::Unknown => {
+                        self.sub.unify(&t, &tint()).ok();
+                        tint()
+                    }
+                    _ => {
+                        self.report(
+                            "D0101",
+                            format!("- 运算要求数值类型，实际是 {}", ty_display(&tr)),
+                        );
+                        self.fresh_var()
+                    }
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => self.infer_binary(*op, lhs, rhs),
+            Expr::Range { from, to, .. } => {
+                let f = self.infer_expr(from);
+                if let Err((a, _)) = self.sub.unify(&f, &tint()) {
+                    self.mismatch("区间端点应为 Int", &tint(), &a);
+                }
+                if let Some(to) = to {
+                    let t = self.infer_expr(to);
+                    if let Err((a, _)) = self.sub.unify(&t, &tint()) {
+                        self.mismatch("区间端点应为 Int", &tint(), &a);
+                    }
+                }
+                named("Range", vec![tint()])
+            }
+            Expr::Match { scrutinee, arms } => {
+                let st = self.infer_expr(scrutinee);
+                let mut acc: Option<TyRef> = None;
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern(&arm.pat, &st);
+                    let bt = match &arm.body {
+                        MatchBody::Expr(x) => self.infer_expr(x),
+                        MatchBody::Block(b) => self.infer_block(b),
+                    };
+                    self.scopes.pop();
+                    acc = Some(match acc {
+                        None => bt,
+                        Some(prev) => {
+                            if let Err(_) = self.sub.unify(&prev, &bt) {
+                                self.report(
+                                    "D0101",
+                                    format!(
+                                        "match 各分支类型不一致：{} 与 {}",
+                                        ty_display(&self.resolve(&prev)),
+                                        ty_display(&bt)
+                                    ),
+                                );
+                            }
+                            prev
+                        }
+                    });
+                }
+                acc.unwrap_or_else(tunit)
+            }
+            Expr::Closure { params, body } => {
+                let ps: Vec<TyRef> =
+                    params.iter().map(|_| self.fresh_var()).collect();
+                self.scopes.push(HashMap::new());
+                for (n, t) in params.iter().zip(&ps) {
+                    self.bind_local(n, t.clone());
+                }
+                let ret = self.infer_block(body);
+                self.scopes.pop();
+                fn_ty(ps, ret)
+            }
+            Expr::Spawn(inner) => {
+                let t = self.infer_expr(inner);
+                let tr = self.resolve(&t);
+                // 任务体返回 Result[T, E] → Task[T, E]（错误交给 JoinError 承载）
+                let (val, err) = match &*tr {
+                    Ty::Named { name, args }
+                        if name == "Result" && args.len() == 2 =>
+                    {
+                        (args[0].clone(), args[1].clone())
+                    }
+                    // 闭包体：看其返回类型
+                    Ty::Fn { ret, .. } => {
+                        let rr = self.resolve(ret);
+                        match &*rr {
+                            Ty::Named { name, args }
+                                if name == "Result" && args.len() == 2 =>
+                            {
+                                (args[0].clone(), args[1].clone())
+                            }
+                            _ => (rr.clone(), self.fresh_var()),
+                        }
+                    }
+                    Ty::Var(_) | Ty::Unknown => (self.fresh_var(), self.fresh_var()),
+                    _ => (tr.clone(), self.fresh_var()),
+                };
+                named("Task", vec![val, err])
+            }
+            Expr::Return(v) => self.check_return(v.as_deref()),
+        }
+    }
+
+    /// 字段访问（struct 字段；未知类型宽容）
+    fn field_access(&mut self, ty: &TyRef, name: &str) -> TyRef {
+        let tr = self.resolve(ty);
+        let field: Option<TyRef> = match &*tr {
+            Ty::Named { name: n, .. } => self
+                .structs
+                .get(n)
+                .and_then(|fs| fs.iter().find(|(fn_, _)| fn_ == name))
+                .map(|(_, t)| t.clone()),
+            _ => None,
+        };
+        match field {
+            Some(t) => t,
+            None => {
+                if let Ty::Named { name: n, .. } = &*tr {
+                    if self.structs.contains_key(n) {
+                        self.report("D0101", format!("struct {} 没有字段 {}", n, name));
+                    }
+                }
+                self.fresh_var()
+            }
+        }
+    }
+
+    /// 路径求值。注意 AST 形态：`state.repo` 这类点链由 parse_primary
+    /// 收成单条 Path；首段为变量时按字段链解析，否则按枚举变体/未知处理。
+    fn infer_path(&mut self, segs: &[String]) -> TyRef {
+        if segs.len() == 1 {
+            let name = &segs[0];
+            if let Some(t) = self.lookup_var(name) {
+                return t;
+            }
+            let sch = self.fns.get(name).cloned();
+            if let Some(sch) = sch {
+                return self.instantiate(&sch);
+            }
+            // 未知名称：宽容按未知类型处理（v0 不触发 D0102，见模块文档）
+            return self.fresh_var();
+        }
+        // 变量前缀 + 字段链（state.repo / summary.ok）
+        let first = self.lookup_var(&segs[0]);
+        if let Some(mut ty) = first {
+            for name in &segs[1..] {
+                ty = self.field_access(&ty, name);
+            }
+            return ty;
+        }
+        if segs.len() == 2 {
+            // 无调用括号的枚举变体引用（空载荷变体）
+            let vs = self.enums.get(&segs[0]).cloned();
+            if let Some(vs) = vs {
+                if let Some((_, payload)) = vs.iter().find(|(n, _)| *n == segs[1]) {
+                    if payload.is_empty() {
+                        return named(&segs[0], vec![]);
+                    }
+                }
+            }
+        }
+        self.fresh_var()
+    }
+
+    /// 调用求值。AST 形态注意：裸接收者的 `xs.len()` 也被解析为
+    /// Call{callee: Path}（点链并入 Path），因此这里依次尝试：
+    /// 枚举变体构造 → 内建点分函数 → 方法分派。
+    fn infer_call_path(&mut self, segs: &[String], args: &[Arg]) -> TyRef {
+        if segs.len() == 1 {
+            let name = &segs[0];
+            // struct 字面量
+            let fields = self.structs.get(name).cloned();
+            if let Some(fields) = fields {
+                return self.check_struct_lit(name, &fields, args);
+            }
+            // Py 句柄调用（FFI，声明 throws）→ Result[T, PyError]
+            if let Some(t) = self.lookup_var(name) {
+                if matches!(&*self.resolve(&t), Ty::Py) {
+                    for a in args {
+                        self.infer_expr(&a.value);
+                    }
+                    return named("Result", vec![self.fresh_var(), named("PyError", vec![])]);
+                }
+            }
+            // 具名函数 / 内建函数
+            let sch = self.fns.get(name).cloned();
+            if let Some(sch) = sch {
+                let sig = self.instantiate(&sch);
+                let parts = match &*sig {
+                    Ty::Fn { params, ret } => Some((params.clone(), ret.clone())),
+                    _ => None,
+                };
+                if let Some((params, ret)) = parts {
+                    self.check_call_args(args, &params);
+                    return ret;
+                }
+            }
+            // 未知调用目标：推断参数，返回未知
+            for a in args {
+                self.infer_expr(&a.value);
+            }
+            return self.fresh_var();
+        }
+        // 枚举变体构造 Enum.Variant(payload...)
+        if segs.len() == 2 {
+            let vs = self.enums.get(&segs[0]).cloned();
+            if let Some(vs) = vs {
+                if let Some((_, payload)) = vs.iter().find(|(n, _)| *n == segs[1]) {
+                    let payload = payload.clone();
+                    self.check_call_args(args, &payload);
+                    return named(&segs[0], vec![]);
+                }
+            }
+        }
+        // 内建点分函数（log.info / env.get / fs.glob / csv.read）
+        let dotted = segs.join(".");
+        let sch = self.fns.get(&dotted).cloned();
+        if let Some(sch) = sch {
+            let sig = self.instantiate(&sch);
+            let parts = match &*sig {
+                Ty::Fn { params, ret } => Some((params.clone(), ret.clone())),
+                _ => None,
+            };
+            if let Some((params, ret)) = parts {
+                self.check_call_args(args, &params);
+                return ret;
+            }
+        }
+        // 方法分派：接收者 = 路径前缀，末段 = 方法名
+        let recv = self.infer_path(&segs[..segs.len() - 1]);
+        let name = segs.last().cloned().unwrap_or_default();
+        self.infer_method_call(&recv, &name, args)
+    }
+
+    fn check_struct_lit(&mut self, sname: &str, fields: &[(String, TyRef)], args: &[Arg]) -> TyRef {
+        for (i, a) in args.iter().enumerate() {
+            let t = self.infer_expr(&a.value);
+            let fty = match &a.name {
+                Some(n) => fields.iter().find(|(f, _)| f == n).map(|(_, t)| t.clone()),
+                None => fields.get(i).map(|(_, t)| t.clone()),
+            };
+            match fty {
+                Some(f) => {
+                    if let Err((x, _)) = self.sub.unify(&t, &f) {
+                        self.report(
+                            "D0101",
+                            format!(
+                                "字段 {} 类型不匹配：期望 {}，实际 {}",
+                                a.name.as_deref().unwrap_or("(位置)"),
+                                ty_display(&self.resolve(&f)),
+                                ty_display(&x)
+                            ),
+                        );
+                    }
+                }
+                None => self.report(
+                    "D0101",
+                    format!(
+                        "struct {} 没有字段 {}",
+                        sname,
+                        a.name.as_deref().unwrap_or("(位置越界)")
+                    ),
+                ),
+            }
+        }
+        named(sname, vec![])
+    }
+
+    fn infer_method_call(&mut self, recv: &TyRef, name: &str, args: &[Arg]) -> TyRef {
+        let rtr = self.resolve(recv);
+        // 1) 接收者类型已知：精确查方法表
+        let exact = ty_key(&rtr)
+            .and_then(|k| self.methods.get(&k))
+            .and_then(|m| m.get(name))
+            .map(|m| m.clone());
+        if let Some(m) = exact {
+            if let Some(t) = self.dispatch_method(m, recv, args) {
+                return t;
+            }
+        }
+        // 2) 接收者未定 / 类型未知方法：按方法名候选搜索，与接收者单化成功者胜出
+        let cands = self.method_index.get(name).cloned().unwrap_or_default();
+        for sch in &cands {
+            let sig = self.instantiate(sch);
+            let parts = match &*sig {
+                Ty::Fn { params, ret } => Some((params.clone(), ret.clone())),
+                _ => None,
+            };
+            if let Some((params, ret)) = parts {
+                if params.is_empty() {
+                    continue;
+                }
+                if self.sub.unify(recv, &params[0]).is_ok() {
+                    self.check_call_args(args, &params[1..]);
+                    return ret;
+                }
+            }
+        }
+        // 3) 未命中（外部类型 / FFI / 未实现的分派）：推断参数，返回未知
+        for a in args {
+            self.infer_expr(&a.value);
+        }
+        self.fresh_var()
+    }
+
+    /// 精确分派：统一接收者与 self 参数，检查实参，返回 ret；失败返回 None
+    fn dispatch_method(&mut self, m: MethodSig, recv: &TyRef, args: &[Arg]) -> Option<TyRef> {
+        let sig = self.instantiate(&m.scheme);
+        let parts = match &*sig {
+            Ty::Fn { params, ret } => Some((params.clone(), ret.clone())),
+            _ => None,
+        };
+        let (params, ret) = parts?;
+        if m.has_self && !params.is_empty() {
+            if self.sub.unify(recv, &params[0]).is_err() {
+                return None;
+            }
+            self.check_call_args(args, &params[1..]);
+        } else {
+            self.check_call_args(args, &params);
+        }
+        Some(ret)
+    }
+
+    /// 实参检查：命名参数 v0 按声明顺序位置对应；个数不符报错
+    fn check_call_args(&mut self, args: &[Arg], params: &[TyRef]) {
+        if args.len() != params.len() {
+            self.report(
+                "D0101",
+                format!("调用参数个数不匹配：期望 {} 个，实际 {} 个", params.len(), args.len()),
+            );
+        }
+        for (i, a) in args.iter().enumerate() {
+            let t = self.infer_expr(&a.value);
+            if let Some(p) = params.get(i) {
+                if let Err((x, _)) = self.sub.unify(&t, p) {
+                    self.mismatch("实参类型不匹配", p, &x);
+                }
+            }
+        }
+    }
+
+    /// `?` 的错误通道检查：与当前函数返回类型的 E 单化；不行则解析 From 转换
+    fn check_q_err(&mut self, err: &TyRef) {
+        let Some(ret) = self.cur_ret.clone() else { return };
+        let rr = self.resolve(&ret);
+        let ok_target = match &*rr {
+            Ty::Named { name, args } if name == "Result" && args.len() == 2 => {
+                Some(args[1].clone())
+            }
+            _ => None,
+        };
+        let Some(re) = ok_target else {
+            self.report(
+                "D0103",
+                format!(
+                    "? 需要当前函数返回 Result，但返回类型是 {}",
+                    ty_display(&rr)
+                ),
+            );
+            return;
+        };
+        if self.sub.unify(err, &re).is_ok() {
+            return;
+        }
+        if !self.has_from(err, &re) {
+            self.report(
+                "D0101",
+                format!(
+                    "? 的错误类型 {} 无法转换为 {}（缺少 impl From）",
+                    ty_display(&self.resolve(err)),
+                    ty_display(&re)
+                ),
+            );
+        }
+    }
+
+    /// From 转换解析：impl From[E] for X 的 from(e: E) -> X
+    fn has_from(&mut self, err: &TyRef, re: &TyRef) -> bool {
+        let rer = self.resolve(re);
+        let name = match &*rer {
+            Ty::Named { name, .. } => name.clone(),
+            _ => return false,
+        };
+        let sig = self
+            .methods
+            .get(&name)
+            .and_then(|m| m.get("from"))
+            .map(|m| m.scheme.clone());
+        let Some(sch) = sig else { return false };
+        let s = self.instantiate(&sch);
+        match &*s {
+            Ty::Fn { params, .. } if !params.is_empty() => {
+                self.sub.unify(err, &params[0]).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    fn infer_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> TyRef {
+        match op {
+            BinOp::Or => {
+                let lt = self.infer_expr(lhs);
+                let ltr = self.resolve(&lt);
+                match &*ltr {
+                    Ty::Bool => {
+                        let rt = self.infer_expr(rhs);
+                        if let Err((a, _)) = self.sub.unify(&rt, &tbool()) {
+                            self.mismatch("or 右侧应为 Bool", &tbool(), &a);
+                        }
+                        tbool()
+                    }
+                    // Option 回退默认值：opt or default → T
+                    Ty::Named { name, args }
+                        if name == "Option" && args.len() == 1 =>
+                    {
+                        let rt = self.infer_expr(rhs);
+                        if let Err((a, _)) = self.sub.unify(&rt, &args[0]) {
+                            self.mismatch("or 默认值类型不匹配", &args[0], &a);
+                        }
+                        args[0].clone()
+                    }
+                    _ => {
+                        self.infer_expr(rhs);
+                        self.fresh_var()
+                    }
+                }
+            }
+            BinOp::And => {
+                let lt = self.infer_expr(lhs);
+                let ltr = self.resolve(&lt);
+                if matches!(&*ltr, Ty::Bool) {
+                    let rt = self.infer_expr(rhs);
+                    if let Err((a, _)) = self.sub.unify(&rt, &tbool()) {
+                        self.mismatch("and 右侧应为 Bool", &tbool(), &a);
+                    }
+                } else {
+                    self.infer_expr(rhs);
+                }
+                tbool()
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let lt = self.infer_expr(lhs);
+                let rt = self.infer_expr(rhs);
+                if let Err(_) = self.sub.unify(&lt, &rt) {
+                    self.report(
+                        "D0101",
+                        format!(
+                            "比较两侧类型不一致：{} 与 {}",
+                            ty_display(&self.resolve(&lt)),
+                            ty_display(&self.resolve(&rt))
+                        ),
+                    );
+                }
+                tbool()
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let lt = self.infer_expr(lhs);
+                let rt = self.infer_expr(rhs);
+                let ltr = self.resolve(&lt);
+                let rtr = self.resolve(&rt);
+                let ok = matches!(
+                    (&*ltr, &*rtr),
+                    (Ty::Int, Ty::Int)
+                        | (Ty::Float, Ty::Float)
+                        | (Ty::Int, Ty::Float)
+                        | (Ty::Float, Ty::Int)
+                        | (Ty::String, Ty::String)
+                        | (Ty::Var(_), _)
+                        | (_, Ty::Var(_))
+                        | (Ty::Unknown, _)
+                        | (_, Ty::Unknown)
+                );
+                if !ok {
+                    self.report(
+                        "D0101",
+                        format!(
+                            "比较不支持 {} 与 {}",
+                            ty_display(&ltr),
+                            ty_display(&rtr)
+                        ),
+                    );
+                }
+                tbool()
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                let lt = self.infer_expr(lhs);
+                let rt = self.infer_expr(rhs);
+                let ltr = self.resolve(&lt);
+                let rtr = self.resolve(&rt);
+                match (&*ltr, &*rtr) {
+                    (Ty::Int, Ty::Int) => tint(),
+                    (Ty::Float, Ty::Float)
+                    | (Ty::Int, Ty::Float)
+                    | (Ty::Float, Ty::Int) => tfloat(),
+                    // 未定变量：向另一侧的数值类型收敛（无注解时默认 Int）
+                    (Ty::Var(_) | Ty::Unknown, Ty::Int) | (Ty::Int, Ty::Var(_) | Ty::Unknown) => {
+                        self.sub.unify(&ltr, &tint()).ok();
+                        self.sub.unify(&rtr, &tint()).ok();
+                        tint()
+                    }
+                    (Ty::Var(_) | Ty::Unknown, Ty::Float)
+                    | (Ty::Float, Ty::Var(_) | Ty::Unknown) => {
+                        self.sub.unify(&ltr, &tfloat()).ok();
+                        self.sub.unify(&rtr, &tfloat()).ok();
+                        tfloat()
+                    }
+                    (Ty::Var(_) | Ty::Unknown, _) | (_, Ty::Var(_) | Ty::Unknown) => {
+                        self.sub.unify(&ltr, &tint()).ok();
+                        self.sub.unify(&rtr, &tint()).ok();
+                        tint()
+                    }
+                    (Ty::String, Ty::String) if op == BinOp::Add => tstring(),
+                    _ => {
+                        self.report(
+                            "D0101",
+                            format!(
+                                "运算符不支持 {} 与 {}",
+                                ty_display(&ltr),
+                                ty_display(&rtr)
+                            ),
+                        );
+                        self.fresh_var()
+                    }
+                }
+            }
+        }
+    }
+}

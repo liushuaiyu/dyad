@@ -1,0 +1,9 @@
+[package]
+name = "dyad-check"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad 类型检查与 HM 推断原型"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }
+dyad-diagnostics = { path = "../diagnostics" }

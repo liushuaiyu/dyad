@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 dyad-syntax = { path = "../syntax" }
 dyad-diagnostics = { path = "../diagnostics" }
+dyad-check = { path = "../check" }

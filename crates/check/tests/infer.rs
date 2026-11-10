@@ -1,0 +1,193 @@
+//! HM 推断原型单元测试：闭包参数 / let / 泛型调用 / spawn-join / 错误报告
+
+use dyad_check::check_detailed;
+
+/// 解析 + 检查，返回（诊断, 绑定类型表, notes），解析失败 panic
+fn check_src(src: &str) -> (Vec<String>, std::collections::HashMap<String, String>, Vec<String>) {
+    let prog = dyad_syntax::parse(src).expect("解析失败");
+    let (diags, bindings, notes) = check_detailed(&prog);
+    (
+        diags.iter().map(|d| d.code.to_string()).collect(),
+        bindings,
+        notes,
+    )
+}
+
+#[test]
+fn let_infer_basic() {
+    let (diags, b, _) = check_src(
+        "fn f() -> Int:\n    let x = 1\n    return x + 2\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.x"], "Int");
+}
+
+#[test]
+fn let_with_annotation_checks() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    let x: Int = \"hi\"\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn closure_param_inferred_from_body() {
+    let (diags, b, _) = check_src(
+        "fn f():\n    let g = fn(a) { a + 1 }\n    let h = g\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.a"], "Int");
+    assert_eq!(b["f.h"], "fn(Int) -> Int");
+}
+
+#[test]
+fn closure_param_inferred_from_generic_method() {
+    let (diags, b, _) = check_src(
+        "fn f(xs: List[String]):\n    let r = xs.map(fn(s) { s.len() })\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    // 闭包参数 s 由 List.map 的方案实例化统一为元素类型 String
+    assert_eq!(b["f.s"], "String");
+    assert_eq!(b["f.r"], "List[Int]");
+}
+
+#[test]
+fn generic_call_tuple_destructure() {
+    let (diags, b, _) = check_src(
+        "fn f() -> (Int, String):\n    return (1, \"a\")\n\nfn g():\n    let (n, s) = f()\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["g.n"], "Int");
+    assert_eq!(b["g.s"], "String");
+}
+
+#[test]
+fn spawn_join_channel_types() {
+    let (diags, b, _) = check_src(
+        "fn job() -> Result[Int, String]:\n    return Ok(1)\n\nfn f() -> Result[Int, JoinError[String]]:\n    let t = spawn job()\n    match t.join():\n        case Ok(n):\n            return Ok(n)\n        case Err(e):\n            return Err(e)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.t"], "Task[Int, String]");
+    assert_eq!(b["f.n"], "Int");
+    assert_eq!(b["f.e"], "JoinError[String]");
+}
+
+#[test]
+fn join_timeout_elapsed_variant() {
+    let (diags, b, _) = check_src(
+        "fn f() -> Result[Int, JoinError[String]]:\n    let t = spawn 1\n    match t.join_timeout(30s):\n        case Ok(n) => return Ok(n)\n        case Err(Elapsed()) => return Err(Elapsed())\n        case Err(Failed(e)) => return Err(e)\n        case Err(Cancelled) => return Err(Cancelled)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.e"], "JoinError[String]");
+}
+
+#[test]
+fn question_requires_result() {
+    let (diags, _, _) = check_src(
+        "fn f() -> Int:\n    return 5?\n",
+    );
+    assert_eq!(diags, vec!["D0103"]);
+}
+
+#[test]
+fn question_propagates_with_from_conversion() {
+    let (diags, _, _) = check_src(
+        "enum E2:\n    Wrapped(E1)\n\nimpl From[E1] for E2:\n    fn from(e: E1) -> E2:\n        return E2.Wrapped(e)\n\nfn inner() -> Result[Int, E1]:\n    return Ok(1)\n\nfn outer() -> Result[Int, E2]:\n    let n = inner()?\n    return Ok(n)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn condition_must_be_bool() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    if 1:\n        return\n",
+    );
+    assert_eq!(diags, vec!["D0104"]);
+}
+
+#[test]
+fn binary_type_mismatch() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    let x = 1 + \"a\"\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn struct_field_check_and_infer() {
+    let (diags, b, _) = check_src(
+        "struct P:\n    x: Int\n\nfn f():\n    let p = P(x: 1)\n    let y = p.x\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.y"], "Int");
+}
+
+#[test]
+fn struct_field_type_mismatch() {
+    let (diags, _, _) = check_src(
+        "struct P:\n    x: Int\n\nfn f():\n    let p = P(x: \"a\")\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn struct_missing_field() {
+    let (diags, _, _) = check_src(
+        "struct P:\n    x: Int\n\nfn f():\n    let p = P(y: 1)\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn arg_count_mismatch() {
+    let (diags, _, _) = check_src(
+        "fn f(a: Int, b: Int) -> Int:\n    return a + b\n\nfn g():\n    f(1)\n",
+    );
+    assert!(diags.iter().any(|c| c == "D0101"));
+}
+
+#[test]
+fn guard_let_unwraps_option() {
+    let (diags, b, _) = check_src(
+        "fn f(o: String?):\n    guard let s = o else:\n        return\n    let n = s\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.s"], "String");
+    assert_eq!(b["f.n"], "String");
+}
+
+#[test]
+fn option_or_fallback() {
+    let (diags, b, _) = check_src(
+        "fn f():\n    let d = env.get(\"X\") or \"cpu\"\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.d"], "String");
+}
+
+#[test]
+fn for_loop_elem_type() {
+    let (diags, b, _) = check_src(
+        "fn f(xs: List[String]):\n    for x in xs:\n        let y = x\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.x"], "String");
+    assert_eq!(b["f.y"], "String");
+}
+
+#[test]
+fn match_arm_patterns_bind_enum_payload() {
+    let (diags, b, _) = check_src(
+        "enum E:\n    Bad(String)\n\nfn f(e: E) -> String:\n    return match e:\n        case Bad(m) => m\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.m"], "String");
+}
+
+#[test]
+fn assign_type_mismatch() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    let mut x = 1\n    x = \"a\"\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
