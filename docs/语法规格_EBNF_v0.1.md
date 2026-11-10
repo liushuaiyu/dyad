@@ -1,0 +1,294 @@
+# 语言语法规格 v0.1（EBNF）
+
+> 地位：**词法与语法的权威定义**。语义规则见各决策表（示例 1/2/3），本文与其互为验收标准。
+> 验收方式：parser 快照测试——三个示例（[1](../examples/示例1_HTTP_API.md) / [2](../examples/示例2_PyTorch推理管线.md) / [3](../examples/示例3_并发任务.md)）的目标代码必须零错误解析，所有偏离本文的写法必须报错。
+> 日期：2026-11-10　|　取代示例 1 §3 的迷你骨架
+
+---
+
+## 1. 词汇约定
+
+### 1.1 缩进与换行（Python 式规则）
+
+```
+NEWLINE        语句分隔符；在 ( ) [ ] { } 内部被抑制
+INDENT / DEDENT 由缩进栈推导；仅在语句块级别生效，括号内不生效
+```
+
+- 语句块以 `:` + NEWLINE + INDENT 开始，DEDENT 结束
+- 一行一条语句，无 `;`
+- 空行与纯注释行不产生 INDENT/DEDENT
+- **花括号 `{ }` 仅允许出现在表达式位置（闭包体，§7.5）；语句块一律缩进**
+
+### 1.2 注释
+
+```
+COMMENT      = "#" 非换行字符* ;         行注释，到行尾
+DOC_COMMENT  = "##" 非换行字符* ;        文档注释，附着于紧随其后的 item/字段/变体
+                                            （仅允许空行间隔；进 LSP 与 AI 导出）
+```
+
+### 1.3 保留字（21 个 + 保留命名空间）
+
+```
+keyword = "use" | "struct" | "must" | "enum" | "impl" | "fn" | "self"
+        | "let" | "mut" | "guard" | "else" | "if" | "return" | "match"
+        | "case" | "in" | "and" | "or" | "as" | "defer" | "spawn" ;
+```
+
+| 附加保留 | 说明 |
+|----------|------|
+| `py` | `use` 路径首段保留命名空间，专指 Python FFI（决策 #16） |
+| `_` | 通配模式，不可作绑定名 |
+
+**标准预导入名**（非保留字，但同文件内不可遮蔽）：`Ok Err None true false Int Float Bool String Duration List Map Task JoinError Channel Semaphore Result Option` 及 `zip exit log env fs csv json`。
+
+### 1.4 标识符
+
+```
+IDENT = 低字母 { 字母 | 数字 | "_" } ;    (* snake_case；类型名同规则 *)
+```
+
+---
+
+## 2. 词法单元
+
+```
+INT_LIT      = digit { digit | "_" } ;
+FLOAT_LIT    = digit { digit } "." digit { digit } ;
+DURATION_LIT = (INT_LIT | FLOAT_LIT) ( "ms" | "s" | "m" | "h" ) ;    (* → Duration，决策 #34 *)
+
+STRING       = '"' { STRING_CHAR | INTERP } '"' ;
+INTERP       = "{" expr "}" ;    (* 语义限制：插值内不可含 '"'、换行、嵌套字符串字面量 *)
+
+RANGE_OP     = ".." | "..=" ;    (* a..b 开区间 / a..=b 闭区间 / a.. 无上界 *)
+
+operator     = "->" | "=>" | "?" | ".." | "..=" | "=" | "==" | "!="
+             | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/"
+             | "+=" | "-=" | "*=" | "/="
+             | "(" | ")" | "[" | "]" | "{" | "}" | ":" | "," | "." ;
+```
+
+---
+
+## 3. 程序与声明
+
+```
+program    = { item } ;
+
+item       = doc_comment? ( use_decl | struct_def | enum_def | impl_def | fn_def ) ;
+
+(* ── 导入（决策 #3 / #16） ─────────────────────────────── *)
+use_decl   = "use" use_path [ "as" IDENT ]               (* use py.torch as torch *)
+           | "use" use_path "." "{" IDENT { "," IDENT } [","] "}" ;   (* use std.http.{Server, Status} *)
+use_path   = path_seg { "." path_seg } ;
+path_seg   = IDENT ;    (* 首段为 "py" 时整条路径按 FFI 解析，类型来自 .dyi 接口文件 *)
+
+(* ── 结构体 + must 约束（决策 #4） ─────────────────────── *)
+struct_def = "struct" IDENT ":" INDENT field { NEWLINE field } DEDENT ;
+field      = IDENT ":" type [ "must" constraint { "," constraint } ] ;
+constraint = path [ "(" arg { "," arg } ")" ] ;   (* len(1..=50) / fs.exists / one_of("cpu","cuda") *)
+
+(* ── 代数类型枚举（决策 #7；泛型枚举见 JoinError[E]） ──── *)
+enum_def   = "enum" IDENT [ type_params ] ":" INDENT variant { NEWLINE variant } DEDENT ;
+variant    = IDENT [ "(" type { "," type } ")" ] ;    (* 载荷可选；无载荷变体可省略括号匹配 *)
+
+(* ── impl：数据与行为分离（决策 #8） ───────────────────── *)
+impl_def   = "impl" impl_target ":" INDENT { fn_def } DEDENT ;
+impl_target= IDENT [ type_args ]                      (* 固有方法   impl ApiError: *)
+           | "From" "[" type "]" "for" IDENT ;        (* 转换       impl From[PyError] for PipelineError: *)
+                                                        (* v0.1 仅内建 trait From 可实现；自定义 trait 见待定项 *)
+
+(* ── 函数（决策：具名函数与闭包同一 fn 关键字） ────────── *)
+fn_def     = "fn" IDENT [ type_params ] "(" params ")" [ "->" type ] block ;
+params     = [ param { "," param } ] [","] ;
+param      = "self"                        (* impl 方法首参，隐式类型 *)
+           | IDENT ":" type [ "=" expr ] ; (* 默认值参数 → 路由 query 映射（示例 1 决策 #15） *)
+type_params= "[" IDENT { "," IDENT } "]" ; (* 泛型界（where/must bound）为待定项，v0.1 不解析 *)
+```
+
+**语义注记**：v0.1 不允许嵌套具名函数；模块级 `fn` 是唯一具名函数形式。
+
+---
+
+## 4. 类型表达式
+
+```
+type        = type_atom [ "?" ] ;          (* T? = Option[T]；禁止叠用 T?? *)
+type_atom   = path [ type_args ]           (* Int / std.List / Result *)
+            | tuple_or_group               (* 1 元 = 分组；2+ 元 = 元组（决策 #24） *)
+            | fn_type ;                    (* 函数类型，用于 std 签名 *)
+path        = path_seg { "." path_seg } ;
+type_args   = "[" type { "," type } "]" ;  (* Result[T, E] / List[User] *)
+tuple_or_group = "(" type ")" | "(" type "," type { "," type } ")" [","] ;
+fn_type     = "fn" "(" [ type { "," type } ] ")" [ "->" type ] ;   (* fn() -> Result[T, E] *)
+```
+
+内建泛型：`Result[T, E]`（错误处理）、`List[T]`、`Map[K, V]`、`Task[T, E]`、`JoinError[E]`、`Channel[T]`、`Semaphore`、`Mutex[T]`（API 待定）。
+
+---
+
+## 5. 模式
+
+```
+pattern         = wildcard | binding | tuple_pat | variant_pat | literal_pat ;
+wildcard        = "_" ;
+binding         = IDENT ;
+tuple_pat       = "(" pattern "," pattern { "," pattern } ")" ;   (* let (ids, mask) = ... *)
+variant_pat     = path [ "(" [ pattern { "," pattern } ] ")" ] ;
+                  (* NotFound(_) / Ok(labels) / Failed(e) *)
+                  (* 无载荷变体括号可省：case Err(Cancelled) 与 case Err(Cancelled()) 等价 *)
+literal_pat     = INT_LIT | FLOAT_LIT | STRING | "true" | "false" ;
+```
+
+---
+
+## 6. 语句
+
+```
+block       = ":" NEWLINE INDENT { stmt } DEDENT ;
+
+stmt        = let_stmt | guard_stmt | if_stmt | for_stmt | return_stmt
+            | defer_stmt | assign_stmt | expr_stmt ;
+
+let_stmt    = "let" [ "mut" ] pattern "=" expr ;        (* mut 显式可变（决策 #21） *)
+guard_stmt  = "guard" [ "let" pattern "=" ] expr "else" block ;
+if_stmt     = "if" expr block [ "else" ( if_stmt | block ) ] ;
+for_stmt    = "for" pattern "in" expr block ;           (* 唯一循环结构（决策 #22） *)
+return_stmt = "return" [ expr ] ;
+defer_stmt  = "defer" expr ;                            (* 作用域退出 LIFO 执行（决策 #20） *)
+assign_stmt = lvalue ( "=" | "+=" | "-=" | "*=" | "/=" ) expr ;   (* 复合赋值仅数值类型（决策 #35） *)
+lvalue      = path ;                                     (* v0.1：仅具名绑定与字段链 *)
+expr_stmt   = expr ;
+```
+
+**guard 语义**（编译期强制）：
+- `guard expr` → expr 必须为 `Bool`
+- `guard let p = expr` → expr 必须为 `Option[T]`（决策：`?` 不作用于 Option）
+- else 块必须发散（以 `return` / `exit` 结束），否则编译错误
+
+**`?` 语义**：仅作用于 `Result[T, E]`；错误类型经 `From` 转换并入外围函数错误类型；无 `From` 则编译错误。**`?` 不作用于 `Option`**（用 `guard let` / `or`）。
+
+---
+
+## 7. 表达式
+
+### 7.1 优先级（低 → 高）
+
+| 级 | 运算符 | 说明 |
+|----|--------|------|
+| 1 | `or` | 双语义（决策 #23）：左操作数 `Bool` → 短路布尔；左操作数 `T?` → None 回退。混用即编译错 |
+| 2 | `and` | 短路布尔 |
+| 3 | `== != < <= > >=` | 不可链式（`a < b < c` 禁止） |
+| 4 | `.. ..=` | 范围构造（值类型 `Range`） |
+| 5 | `+ -` | |
+| 6 | `* /` | |
+| 7 | 前缀 `-` | |
+| 8 | 后缀 | 调用 / 方法 / 字段 / 索引 / `?` / 泛型方法（见 7.3，同层左结合） |
+
+### 7.2 产生式
+
+```
+expr        = spawn_expr | closure | match_expr | or_expr ;
+spawn_expr  = "spawn" ( call_tail | closure ) ;
+              (* call_tail = 紧随的调用表达式：spawn run_one(cfg, sem, p)
+                 参数在 spawn 时求值；等价于 spawn fn() { run_one(cfg, sem, p) } *)
+
+or_expr     = and_expr { "or" and_expr } ;
+and_expr    = cmp_expr { "and" cmp_expr } ;
+cmp_expr    = range_expr [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) range_expr ] ;
+range_expr  = add_expr [ ( ".." | "..=" ) add_expr ] ;
+add_expr    = mul_expr { ( "+" | "-" ) mul_expr } ;
+mul_expr    = unary { ( "*" | "/" ) unary } ;
+unary       = "-" unary | postfix ;
+postfix     = primary { postfix_op } ;
+postfix_op  = "." IDENT [ type_args ] [ call_args ]     (* 方法带类型实参：.as[Tensor]() *)
+            | "(" call_args ")"                          (* 调用 *)
+            | "[" expr "]"                               (* 索引：row["text"] / enc["input_ids"] *)
+            | "?" ;                                      (* Result 传播 *)
+primary     = INT_LIT | FLOAT_LIT | DURATION_LIT | STRING
+            | "true" | "false" | "None"
+            | list_literal
+            | "(" expr ")" | tuple_literal
+            | path
+            | closure | match_expr | spawn_expr ;
+```
+
+### 7.3 调用参数（决策 #12 / #26）
+
+```
+call_args   = [ arg { "," arg } ] [","] ;
+arg         = expr | IDENT ":" expr ;    (* 命名参数必须在位置参数之后 *)
+```
+
+尾随逗号在 `call_args / params / list_literal / use 选择块` 中合法。
+
+### 7.4 match 表达式（决策 #25）
+
+```
+match_expr  = "match" expr ":" INDENT match_arm { NEWLINE match_arm } DEDENT ;
+match_arm   = "case" pattern "=>" expr          (* 单表达式臂 *)
+            | "case" pattern block ;            (* 多语句臂 *)
+```
+
+语义：穷尽性检查强制（含 `JoinError` 的 `Cancelled` 等变体——示例 3 的取消路径保证）。
+
+### 7.5 闭包（决策：示例 3 §2 定案）
+
+```
+closure       = "fn" "(" [ closure_param { "," closure_param } ] [","] ")" closure_body ;
+closure_param = IDENT [ ":" type ] ;            (* 类型省略 → 上下文推断 *)
+closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位置；
+                                                   体为单个表达式时隐式返回，多语句需显式 return *)
+```
+
+捕获规则（编译期强制）：仅可捕获**不可变绑定**；`let mut` 捕获即编译错误；跨任务共享可变状态用 `Channel[T]`。
+
+---
+
+## 8. 语义约束速查表
+
+| 结构 | 编译期/运行时约束 | 出处 |
+|------|-------------------|------|
+| `?` | 仅 Result；需 From 转换 | 示例 1/2 |
+| `guard` | else 必须发散；let 形式限 Option | 示例 1 |
+| `must` | 校验在 FFI/路由边界自动执行，失败 → 422/校验错误 | 示例 1 |
+| `defer` | 作用域退出 LIFO；不捕获返回值 | 示例 2 |
+| `spawn` | 仅捕获不可变绑定；Task 未 join → 编译错；join 一次性 | 示例 3 |
+| `join_timeout` | 到点取消任务；Elapsed/Cancelled 必须被匹配 | 示例 3 |
+| 路由装配 | `AppState` 注入 / `{name}` 路径参数同名同型 / 默认值 → query / must struct → body，全部编译期检查 | 示例 1 |
+| FFI | `.dyi` 声明 `throws` → 调用返回 Result；未声明类型 → 不透明 `Py` + `.as[T]()` 运行期下转 | 示例 2 |
+
+---
+
+## 9. v0.1 明确不支持清单
+
+**永久禁止**（定位声明主张 #3）：宏、装饰器/属性语法、运算符重载、隐式类型转换、隐式控制流、`import *`、一行多语句。
+
+**暂缓未定**（出现即报"尚未支持"编译错误）：`while`、`Map`/`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句）、自定义 trait 定义、`not`/位运算、`select`、字符串格式化插值 `{x:.2f}`。
+
+---
+
+## 10. 遗留待定项索引（汇总自三个示例）
+
+1. 缩进 vs 大括号——唯一重大可反悔项，判据：Phase 1 错误恢复质量
+2. `guard let` vs 统一 `?` + From[Option]
+3. `or` 双语义是否拆分（Bool 布尔 / Option 回退 → 可能引入 `orelse`）
+4. `must` 约束 std 函数清单与自定义约束
+5. `.dyi` 接口文件语法规格、stub 缓存与版本锁定
+6. 大数组零拷贝（buffer protocol / DLPack）
+7. `Mutex[T]` 借用语义（v0.2，先 Channel）
+8. `Channel[T]` 与 `select`（示例 4）
+9. 尾闭包糖
+10. 泛型界语法（`T must Comparable`）
+11. `Semaphore.acquire` 取消感知
+12. 任务树观测 API（AI Agent 并发诊断）
+13. 元组 vs 小 struct 的边界（>3 字段强制 struct？）
+
+---
+
+## 11. 下一步（Phase 1 入口）
+
+1. 以本规格实现 lexer（INDENT/DEDENT + 全部 token）
+2. 递归下降 + Pratt 解析器（优先级表 §7.1 为准）
+3. 快照测试：三个示例源码 → AST 快照；错误用例 → 诊断快照（含"怎么改"建议，定位主张 #1）

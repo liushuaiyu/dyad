@@ -1,0 +1,11 @@
+# Rust
+/target/
+Cargo.lock
+
+# 编辑器
+.vscode/
+.idea/
+
+# 系统文件
+Thumbs.db
+.DS_Store
