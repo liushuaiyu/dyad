@@ -153,6 +153,12 @@ impl<'a> Lexer<'a> {
             // 注释行（## 文档注释 token 化，# 行注释跳过）
             Some(b'#') => {
                 let doc = self.peek2() == Some(b'#');
+                if doc {
+                    // 文档注释行按代码行处理缩进事件：
+                    // 保证 DEDENT 先于 DOC_COMMENT 发射，parser 才能把
+                    // 文档注释正确附着到下一个 item（而非上一块的内部）
+                    self.adjust_indent(w)?;
+                }
                 let (l, c) = (self.line, self.col);
                 self.bump();
                 if doc {
@@ -177,24 +183,30 @@ impl<'a> Lexer<'a> {
 
             // 代码行：缩进事件
             Some(_) => {
-                let top = *self.indents.last().unwrap();
-                if w > top {
-                    self.indents.push(w);
-                    self.emit(Tk::Indent, "", self.line, 1);
-                } else if w < top {
-                    while *self.indents.last().unwrap() > w {
-                        self.indents.pop();
-                        self.emit(Tk::Dedent, "", self.line, 1);
-                    }
-                    if *self.indents.last().unwrap() != w {
-                        return Err(self.err(format!(
-                            "不一致的缩进：当前 {w} 空格，不匹配任何上级缩进层级"
-                        )));
-                    }
-                }
+                self.adjust_indent(w)?;
                 Ok(Bol::Code)
             }
         }
+    }
+
+    /// 缩进层级调整：发射 INDENT / DEDENT
+    fn adjust_indent(&mut self, w: usize) -> Result<(), LexError> {
+        let top = *self.indents.last().unwrap();
+        if w > top {
+            self.indents.push(w);
+            self.emit(Tk::Indent, "", self.line, 1);
+        } else if w < top {
+            while *self.indents.last().unwrap() > w {
+                self.indents.pop();
+                self.emit(Tk::Dedent, "", self.line, 1);
+            }
+            if *self.indents.last().unwrap() != w {
+                return Err(self.err(format!(
+                    "不一致的缩进：当前 {w} 空格，不匹配任何上级缩进层级"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 单个 token 的词法
@@ -450,6 +462,7 @@ fn keyword(t: &str) -> Option<Tk> {
         "as" => Tk::As,
         "defer" => Tk::Defer,
         "spawn" => Tk::Spawn,
+        "for" => Tk::For,
         _ => return None,
     })
 }

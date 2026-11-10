@@ -41,6 +41,8 @@ pub enum Tk {
     As,
     Defer,
     Spawn,
+    /// for（v0.1.1 修订：规格 §1.3 原漏列，§6 for_stmt 需要）
+    For,
 
     // ── 标识符 ──
     Ident,

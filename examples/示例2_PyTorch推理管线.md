@@ -86,9 +86,9 @@ fn run_pipeline(cfg: Config, input_path: String) -> Result[List[Label], Pipeline
     guard rows.len() > 0 else:
         return Err(PipelineError.Empty(input_path))
 
-    var out: List[Label] = []             # 默认不可变，mut 显式声明
+    let mut out: List[Label] = []             # 默认不可变，mut 显式声明
     for batch in rows.chunks(cfg.batch_size):
-        var texts: List[String] = []
+        let mut texts: List[String] = []
         for row in batch:
             guard let text = row["text"] else:
                 return Err(PipelineError.BadData("missing 'text' in {row}"))

@@ -28,13 +28,15 @@ DOC_COMMENT  = "##" 非换行字符* ;        文档注释，附着于紧随其�
                                             （仅允许空行间隔；进 LSP 与 AI 导出）
 ```
 
-### 1.3 保留字（21 个 + 保留命名空间）
+### 1.3 保留字（22 个 + 保留命名空间）
 
 ```
 keyword = "use" | "struct" | "must" | "enum" | "impl" | "fn" | "self"
         | "let" | "mut" | "guard" | "else" | "if" | "return" | "match"
-        | "case" | "in" | "and" | "or" | "as" | "defer" | "spawn" ;
+        | "case" | "in" | "and" | "or" | "as" | "defer" | "spawn" | "for" ;
 ```
+
+> v0.1.1 修订：`for` 原漏列（§6 for_stmt 需要），补入。
 
 | 附加保留 | 说明 |
 |----------|------|
@@ -151,7 +153,9 @@ block       = ":" NEWLINE INDENT { stmt } DEDENT ;
 stmt        = let_stmt | guard_stmt | if_stmt | for_stmt | return_stmt
             | defer_stmt | assign_stmt | expr_stmt ;
 
-let_stmt    = "let" [ "mut" ] pattern "=" expr ;        (* mut 显式可变（决策 #21） *)
+let_stmt    = "let" [ "mut" ] pattern [ ":" type ] "=" expr ;
+            (* mut 显式可变（决策 #21）；v0.1.1 修订：补充可选类型标注，
+               示例 2/3 使用（let mut out: List[Label] = []） *)
 guard_stmt  = "guard" [ "let" pattern "=" ] expr "else" block ;
 if_stmt     = "if" expr block [ "else" ( if_stmt | block ) ] ;
 for_stmt    = "for" pattern "in" expr block ;           (* 唯一循环结构（决策 #22） *)
@@ -292,3 +296,14 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 1. 以本规格实现 lexer（INDENT/DEDENT + 全部 token）
 2. 递归下降 + Pratt 解析器（优先级表 §7.1 为准）
 3. 快照测试：三个示例源码 → AST 快照；错误用例 → 诊断快照（含"怎么改"建议，定位主张 #1）
+
+## 12. v0.1.1 修订记录（随 parser 实现确立，2026-11-10）
+
+| # | 修订 | 原因 |
+|---|------|------|
+| 1 | §1.3 补入保留字 `for`（共 22 个） | 原 §1.3 漏列，但 §6 for_stmt 需要 |
+| 2 | §6 let_stmt 支持可选类型标注 `[":" type]` | 示例 2/3 使用 `let mut out: List[Label] = []` |
+| 3 | §7.5 闭包体：v0.1 仅支持空体或单表达式体；多语句体暂不支持（列为待定项） | lexer 在 `{ }` 内抑制 NEWLINE（§1.1），多语句无分隔符；恢复需重议 §1.1 的 `{}` 规则 |
+| 4 | §7.4 match 表达式臂的 `=> expr` 允许 `return expr`（作为臂内表达式） | 示例 3 使用（`case Err(Elapsed()) => return Err(...)`） |
+| 5 | 示例 2/3 的 `var` 写法统一为 `let mut`（决策 #21） | 文档笔误，`var` 从未是语言关键字 |
+| 6 | postfix 方法名允许保留字 `as`（仅当后跟 `[`，即 `.as[T]()` 下转语法） | 示例 2 使用；`as` 在此充当泛型方法名，其余语境仍是保留字 |

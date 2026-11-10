@@ -1,0 +1,6 @@
+fn status(self) -> Status:
+    return match self:
+        case NotFound(_)   => Status.NotFound
+        case BadRequest(_):
+            log.info("bad")
+            return Status.BadRequest

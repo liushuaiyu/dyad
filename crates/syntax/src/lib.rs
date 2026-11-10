@@ -6,8 +6,12 @@
 //!
 //! 验收标准：三个 Phase 0 示例（examples/*.dyad）必须零错误词法解析。
 
+pub mod ast;
 pub mod lexer;
+pub mod parser;
 pub mod token;
 
+pub use ast::*;
 pub use lexer::{lex, LexError, LexResult};
+pub use parser::{parse, parse_tokens, ParseError};
 pub use token::{Tk, Token};

@@ -1,0 +1,1158 @@
+//! 解析器：递归下降 + Pratt（优先级表 = 规格 §7.1）
+//!
+//! token 流来自 lexer（含 INDENT/DEDENT/NEWLINE 结构）。
+//! 错误信息带"怎么改"建议（定位主张 #1，诊断框架 v0 的雏形）。
+
+use crate::ast::*;
+use crate::lexer::lex;
+use crate::token::{Tk, Token};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseError {
+    pub line: usize,
+    pub col: usize,
+    pub msg: String,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "语法错误 {}:{}: {}", self.line, self.col, self.msg)
+    }
+}
+
+impl From<crate::lexer::LexError> for ParseError {
+    fn from(e: crate::lexer::LexError) -> Self {
+        ParseError { line: e.line, col: e.col, msg: e.msg }
+    }
+}
+
+/// 源码 → token 流 → AST（一步到位的便捷入口）
+pub fn parse(src: &str) -> Result<Program, ParseError> {
+    let toks = lex(src)?;
+    parse_tokens(toks)
+}
+
+/// token 流 → AST
+pub fn parse_tokens(toks: Vec<Token>) -> Result<Program, ParseError> {
+    Parser::new(toks).program()
+}
+
+struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(toks: Vec<Token>) -> Self {
+        Parser { toks, pos: 0 }
+    }
+
+    // ── 基础工具 ────────────────────────────────────────────
+
+    fn peek(&self) -> &Token {
+        &self.toks[self.pos.min(self.toks.len() - 1)]
+    }
+
+    fn peek2_kind(&self) -> Tk {
+        self.toks.get(self.pos + 1).map_or(Tk::Eof, |t| t.kind)
+    }
+
+    fn at(&self, k: Tk) -> bool {
+        self.peek().kind == k
+    }
+
+    fn at2(&self, k: Tk) -> bool {
+        self.peek2_kind() == k
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn eat(&mut self, k: Tk) -> bool {
+        if self.at(k) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, k: Tk) -> Result<Token, ParseError> {
+        if self.at(k) {
+            Ok(self.bump())
+        } else {
+            let t = self.peek();
+            Err(ParseError {
+                line: t.line,
+                col: t.col,
+                msg: format!("此处应为 {:?}，实际是 '{}'", k, t.text),
+            })
+        }
+    }
+
+    fn err_here(&self, msg: impl Into<String>) -> ParseError {
+        let t = self.peek();
+        ParseError { line: t.line, col: t.col, msg: msg.into() }
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.eat(Tk::Newline) {}
+    }
+
+    /// 收集连续的文档注释（附着到下一个 item/字段/fn）
+    fn collect_docs(&mut self) -> Vec<String> {
+        let mut docs = Vec::new();
+        while self.at(Tk::DocComment) {
+            docs.push(self.bump().text);
+        }
+        docs
+    }
+
+    /// 语句结束：必须换行；以缩进块收尾的语句（if/guard/for/match）可省略
+    fn end_of_stmt(&mut self, block_ended: bool) -> Result<(), ParseError> {
+        if self.eat(Tk::Newline) {
+            return Ok(());
+        }
+        if block_ended {
+            return Ok(());
+        }
+        if matches!(self.peek().kind, Tk::Dedent | Tk::Eof) {
+            return Ok(());
+        }
+        Err(self.err_here("语句后应为换行"))
+    }
+
+    /// `:` NEWLINE INDENT <elem>* DEDENT，元素由 f 解析（不吞换行）
+    fn indented_block<T>(
+        &mut self,
+        mut f: impl FnMut(&mut Parser) -> Result<T, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
+        self.expect(Tk::Newline)?;
+        self.expect(Tk::Indent)?;
+        let mut out = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.eat(Tk::Dedent) {
+                break;
+            }
+            out.push(f(self)?);
+        }
+        Ok(out)
+    }
+
+    /// 语句块：`:` NEWLINE INDENT stmt* DEDENT
+    fn std_block(&mut self) -> Result<Block, ParseError> {
+        self.expect(Tk::Colon)?;
+        self.plain_block()
+    }
+
+    /// 仅块体：NEWLINE INDENT stmt* DEDENT（冒号已由调用方消费，如 match 块臂）
+    fn plain_block(&mut self) -> Result<Block, ParseError> {
+        self.expect(Tk::Newline)?;
+        self.expect(Tk::Indent)?;
+        let mut stmts = Vec::new();
+        loop {
+            self.collect_docs(); // 函数体内的文档注释按注释处理
+            self.skip_newlines();
+            if self.eat(Tk::Dedent) {
+                break;
+            }
+            if self.at(Tk::Eof) {
+                return Err(self.err_here("块未闭合：缺少对应的 DEDENT（缩进不一致？）"));
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(Block { stmts, tail: None })
+    }
+
+    // ── 程序与顶层声明 ──────────────────────────────────────
+
+    fn program(&mut self) -> Result<Program, ParseError> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_newlines();
+            let docs = self.collect_docs();
+            if self.at(Tk::Eof) {
+                break;
+            }
+            let item = match self.peek().kind {
+                Tk::Use => Item::Use(self.parse_use(docs)?),
+                Tk::Struct => Item::Struct(self.parse_struct(docs)?),
+                Tk::Enum => Item::Enum(self.parse_enum(docs)?),
+                Tk::Impl => Item::Impl(self.parse_impl(docs)?),
+                Tk::Fn => Item::Fn(self.parse_fn(docs)?),
+                k => {
+                    return Err(self.err_here(format!(
+                        "顶层此处应为声明（use/struct/enum/impl/fn），实际是 '{k:?}'"
+                    )))
+                }
+            };
+            items.push(item);
+        }
+        Ok(Program { items })
+    }
+
+    fn parse_use(&mut self, doc: Vec<String>) -> Result<UseDecl, ParseError> {
+        self.expect(Tk::Use)?;
+        let mut path = vec![self.expect(Tk::Ident)?.text];
+        let mut selective = None;
+        loop {
+            if !self.at(Tk::Dot) {
+                break;
+            }
+            // use x.{A, B}：选择性导入
+            if self.at2(Tk::LBrace) {
+                self.bump(); // Dot
+                self.bump(); // LBrace
+                let mut sel = Vec::new();
+                loop {
+                    if self.eat(Tk::RBrace) {
+                        break;
+                    }
+                    sel.push(self.expect(Tk::Ident)?.text);
+                    if !self.eat(Tk::Comma) {
+                        self.expect(Tk::RBrace)?;
+                        break;
+                    }
+                }
+                selective = Some(sel);
+                break;
+            }
+            self.bump(); // Dot
+            path.push(self.expect(Tk::Ident)?.text);
+        }
+        let alias = if self.eat(Tk::As) { Some(self.expect(Tk::Ident)?.text) } else { None };
+        self.end_of_stmt(false)?;
+        let is_py = path.first().map_or(false, |s| s == "py");
+        Ok(UseDecl { doc, is_py, path, alias, selective })
+    }
+
+    fn parse_struct(&mut self, doc: Vec<String>) -> Result<StructDef, ParseError> {
+        self.expect(Tk::Struct)?;
+        let name = self.expect(Tk::Ident)?.text;
+        self.expect(Tk::Colon)?;
+        let fields = self.indented_block(|p| {
+            let fdoc = p.collect_docs();
+            let fname = p.expect(Tk::Ident)?.text;
+            p.expect(Tk::Colon)?;
+            let ty = p.parse_type()?;
+            let mut constraints = Vec::new();
+            while p.eat(Tk::Must) {
+                constraints.push(p.parse_constraint()?);
+            }
+            p.end_of_stmt(false)?;
+            Ok(Field { doc: fdoc, name: fname, ty, constraints })
+        })?;
+        Ok(StructDef { doc, name, fields })
+    }
+
+    /// must 路径[(参数...)]，如 `must len(1..=50)` / `must fs.exists`
+    fn parse_constraint(&mut self) -> Result<Constraint, ParseError> {
+        let mut path = vec![self.expect(Tk::Ident)?.text];
+        while self.at(Tk::Dot) && self.peek2_kind() == Tk::Ident {
+            self.bump();
+            path.push(self.expect(Tk::Ident)?.text);
+        }
+        let args = if self.eat(Tk::LParen) {
+            let a = self.parse_args()?;
+            self.expect(Tk::RParen)?;
+            a.into_iter().map(|arg| arg.value).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Constraint { path, args })
+    }
+
+    fn parse_enum(&mut self, doc: Vec<String>) -> Result<EnumDef, ParseError> {
+        self.expect(Tk::Enum)?;
+        let name = self.expect(Tk::Ident)?.text;
+        let type_params = self.parse_type_params()?;
+        self.expect(Tk::Colon)?;
+        let variants = self.indented_block(|p| {
+            let vname = p.expect(Tk::Ident)?.text;
+            let payload = if p.eat(Tk::LParen) {
+                let ts = p.parse_type_list()?;
+                p.expect(Tk::RParen)?;
+                ts
+            } else {
+                Vec::new()
+            };
+            p.end_of_stmt(false)?;
+            Ok(Variant { name: vname, payload })
+        })?;
+        Ok(EnumDef { doc, name, type_params, variants })
+    }
+
+    /// [T, E] 泛型参数列表（fn / enum）
+    fn parse_type_params(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut tps = Vec::new();
+        if self.eat(Tk::LBracket) {
+            loop {
+                if self.eat(Tk::RBracket) {
+                    break;
+                }
+                tps.push(self.expect(Tk::Ident)?.text);
+                if !self.eat(Tk::Comma) {
+                    self.expect(Tk::RBracket)?;
+                    break;
+                }
+            }
+        }
+        Ok(tps)
+    }
+
+    fn parse_impl(&mut self, doc: Vec<String>) -> Result<ImplDef, ParseError> {
+        self.expect(Tk::Impl)?;
+        let target = if self.at(Tk::Ident) && self.peek().text == "From" && self.at2(Tk::LBracket) {
+            self.bump(); // From
+            self.expect(Tk::LBracket)?;
+            let from = self.parse_type()?;
+            self.expect(Tk::RBracket)?;
+            self.expect(Tk::For)?;
+            let for_name = self.expect(Tk::Ident)?.text;
+            ImplTarget::From { from, for_name }
+        } else {
+            let name = self.expect(Tk::Ident)?.text;
+            let type_args = if self.eat(Tk::LBracket) {
+                let ts = self.parse_type_list()?;
+                self.expect(Tk::RBracket)?;
+                ts
+            } else {
+                Vec::new()
+            };
+            ImplTarget::Inherent { name, type_args }
+        };
+        self.expect(Tk::Colon)?;
+        let fns = self.indented_block(|p| {
+            let fdoc = p.collect_docs();
+            p.parse_fn(fdoc)
+        })?;
+        Ok(ImplDef { doc, target, fns })
+    }
+
+    fn parse_fn(&mut self, doc: Vec<String>) -> Result<FnDef, ParseError> {
+        self.expect(Tk::Fn)?;
+        let name = self.expect(Tk::Ident)?.text;
+        let type_params = self.parse_type_params()?;
+
+        self.expect(Tk::LParen)?;
+        let mut params = Vec::new();
+        loop {
+            if self.eat(Tk::RParen) {
+                break;
+            }
+            if self.eat(Tk::Comma) {
+                continue;
+            }
+            if self.eat(Tk::SelfKw) {
+                params.push(Param {
+                    self_: true,
+                    name: "self".into(),
+                    ty: Type::Path { path: vec![], args: vec![] },
+                    default: None,
+                });
+            } else {
+                let pname = self.expect(Tk::Ident)?.text;
+                self.expect(Tk::Colon)?;
+                let ty = self.parse_type()?;
+                let default = if self.eat(Tk::Eq) { Some(self.parse_expr()?) } else { None };
+                params.push(Param { self_: false, name: pname, ty, default });
+            }
+            if !self.eat(Tk::Comma) {
+                self.expect(Tk::RParen)?;
+                break;
+            }
+        }
+
+        let ret = if self.eat(Tk::Arrow) { Some(self.parse_type()?) } else { None };
+        let body = self.std_block()?;
+        Ok(FnDef { doc, name, type_params, params, ret, body })
+    }
+
+    // ── 类型表达式 ──────────────────────────────────────────
+
+    fn parse_type(&mut self) -> Result<Type, ParseError> {
+        let t = self.parse_type_atom()?;
+        if self.eat(Tk::Question) {
+            Ok(Type::Option(Box::new(t)))
+        } else {
+            Ok(t)
+        }
+    }
+
+    fn parse_type_atom(&mut self) -> Result<Type, ParseError> {
+        match self.peek().kind {
+            // fn(T) -> R 函数类型
+            Tk::Fn => {
+                self.bump();
+                self.expect(Tk::LParen)?;
+                let params = self.parse_type_list()?;
+                self.expect(Tk::RParen)?;
+                let ret = if self.eat(Tk::Arrow) {
+                    Some(Box::new(self.parse_type()?))
+                } else {
+                    None
+                };
+                Ok(Type::Fn { params, ret })
+            }
+            // (A, B) 元组 / (A) 透明分组
+            Tk::LParen => {
+                self.bump();
+                let first = self.parse_type()?;
+                if self.eat(Tk::Comma) {
+                    let mut ts = vec![first];
+                    loop {
+                        if self.eat(Tk::RParen) {
+                            break;
+                        }
+                        ts.push(self.parse_type()?);
+                        if !self.eat(Tk::Comma) {
+                            self.expect(Tk::RParen)?;
+                            break;
+                        }
+                    }
+                    Ok(Type::Tuple(ts))
+                } else {
+                    self.expect(Tk::RParen)?;
+                    Ok(first)
+                }
+            }
+            Tk::Ident => {
+                let mut path = vec![self.bump().text];
+                while self.at(Tk::Dot) && self.peek2_kind() == Tk::Ident {
+                    self.bump();
+                    path.push(self.expect(Tk::Ident)?.text);
+                }
+                let args = if self.eat(Tk::LBracket) {
+                    let ts = self.parse_type_list()?;
+                    self.expect(Tk::RBracket)?;
+                    ts
+                } else {
+                    Vec::new()
+                };
+                Ok(Type::Path { path, args })
+            }
+            _ => Err(self.err_here("此处应为类型")),
+        }
+    }
+
+    /// 逗号分隔的类型列表（不含外层括号，允许尾逗号）
+    fn parse_type_list(&mut self) -> Result<Vec<Type>, ParseError> {
+        let mut ts = Vec::new();
+        loop {
+            if self.eat(Tk::Comma) {
+                continue;
+            }
+            if matches!(self.peek().kind, Tk::RParen | Tk::RBracket) {
+                break;
+            }
+            ts.push(self.parse_type()?);
+            if !self.eat(Tk::Comma) {
+                break;
+            }
+        }
+        Ok(ts)
+    }
+
+    // ── 语句 ────────────────────────────────────────────────
+
+    fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let block_ended;
+        let stmt = match self.peek().kind {
+            Tk::Let => {
+                self.bump();
+                let mutable = self.eat(Tk::Mut);
+                let pat = self.parse_pattern(false)?;
+                let ty = if self.eat(Tk::Colon) { Some(self.parse_type()?) } else { None };
+                self.expect(Tk::Eq)?;
+                let value = self.parse_expr()?;
+                block_ended = expr_ends_block(&value);
+                Stmt::Let { pat, mutable, ty, value }
+            }
+            Tk::Guard => {
+                self.bump();
+                let pat = if self.at(Tk::Let) {
+                    self.bump();
+                    let p = self.parse_pattern(false)?;
+                    self.expect(Tk::Eq)?;
+                    Some(p)
+                } else {
+                    None
+                };
+                let expr = self.parse_expr()?;
+                self.expect(Tk::Else)?;
+                let else_body = self.std_block()?;
+                block_ended = true;
+                Stmt::Guard { pat, expr, else_body }
+            }
+            Tk::If => {
+                let s = self.parse_if()?;
+                block_ended = true;
+                s
+            }
+            Tk::For => {
+                self.bump();
+                let pat = self.parse_pattern(false)?;
+                self.expect(Tk::In)?;
+                let iter = self.parse_expr()?;
+                let body = self.std_block()?;
+                block_ended = true;
+                Stmt::For { pat, iter, body }
+            }
+            Tk::Return => {
+                self.bump();
+                let value = if matches!(self.peek().kind, Tk::Newline | Tk::Dedent | Tk::Eof) {
+                    None
+                } else {
+                    Some(Box::new(self.parse_expr()?))
+                };
+                block_ended = value.as_ref().map_or(false, |e| expr_ends_block(e));
+                Stmt::Return(value)
+            }
+            Tk::Defer => {
+                self.bump();
+                let e = self.parse_expr()?;
+                block_ended = expr_ends_block(&e);
+                Stmt::Defer(Box::new(e))
+            }
+            _ => {
+                let e = self.parse_expr()?;
+                match self.peek().kind {
+                    Tk::Eq | Tk::PlusEq | Tk::MinusEq | Tk::StarEq | Tk::SlashEq => {
+                        let op = match self.peek().kind {
+                            Tk::PlusEq => AssignOp::PlusEq,
+                            Tk::MinusEq => AssignOp::MinusEq,
+                            Tk::StarEq => AssignOp::StarEq,
+                            Tk::SlashEq => AssignOp::SlashEq,
+                            _ => AssignOp::Eq,
+                        };
+                        self.bump();
+                        let value = self.parse_expr()?;
+                        block_ended = expr_ends_block(&value);
+                        Stmt::Assign { target: e, op, value }
+                    }
+                    _ => {
+                        block_ended = expr_ends_block(&e);
+                        Stmt::Expr(e)
+                    }
+                }
+            }
+        };
+        self.end_of_stmt(block_ended)?;
+        Ok(stmt)
+    }
+
+    fn parse_if(&mut self) -> Result<Stmt, ParseError> {
+        self.expect(Tk::If)?;
+        let cond = self.parse_expr()?;
+        let then = self.std_block()?;
+        let else_ = if self.eat(Tk::Else) {
+            if self.at(Tk::If) {
+                Some(ElseBranch::If(Box::new(self.parse_if()?)))
+            } else {
+                Some(ElseBranch::Block(self.std_block()?))
+            }
+        } else {
+            None
+        };
+        Ok(Stmt::If { cond, then, else_ })
+    }
+
+    /// 模式。allow_variant=true（match 语境）允许 路径(载荷) 变体模式。
+    fn parse_pattern(&mut self, allow_variant: bool) -> Result<Pattern, ParseError> {
+        match self.peek().kind {
+            Tk::LParen => {
+                self.bump();
+                let mut ps = Vec::new();
+                loop {
+                    if self.eat(Tk::RParen) {
+                        break;
+                    }
+                    ps.push(self.parse_pattern(true)?);
+                    if !self.eat(Tk::Comma) {
+                        self.expect(Tk::RParen)?;
+                        break;
+                    }
+                }
+                if ps.len() == 1 {
+                    Ok(ps.pop().unwrap()) // (x) = 括号绑定
+                } else {
+                    Ok(Pattern::Tuple(ps))
+                }
+            }
+            Tk::Ident | Tk::SelfKw => {
+                let text = self.bump().text;
+                if allow_variant && (self.at(Tk::Dot) || self.at(Tk::LParen)) {
+                    let mut path = vec![text];
+                    while self.at(Tk::Dot) && self.peek2_kind() == Tk::Ident {
+                        self.bump();
+                        path.push(self.expect(Tk::Ident)?.text);
+                    }
+                    let payloads = if self.eat(Tk::LParen) {
+                        let mut ps = Vec::new();
+                        loop {
+                            if self.eat(Tk::RParen) {
+                                break;
+                            }
+                            ps.push(self.parse_pattern(true)?);
+                            if !self.eat(Tk::Comma) {
+                                self.expect(Tk::RParen)?;
+                                break;
+                            }
+                        }
+                        Some(ps)
+                    } else {
+                        None
+                    };
+                    Ok(Pattern::Variant { path, payloads })
+                } else {
+                    match text.as_str() {
+                        "_" => Ok(Pattern::Wildcard),
+                        "true" => Ok(Pattern::Literal(Lit::Bool(true))),
+                        "false" => Ok(Pattern::Literal(Lit::Bool(false))),
+                        _ => Ok(Pattern::Binding(text)),
+                    }
+                }
+            }
+            Tk::Int => Ok(Pattern::Literal(Lit::Int(self.bump().text))),
+            Tk::Float => Ok(Pattern::Literal(Lit::Float(self.bump().text))),
+            Tk::Str => Ok(Pattern::Literal(Lit::Str(self.bump().text))),
+            _ => Err(self.err_here("此处应为模式（绑定 / 元组 / 变体 / 字面量 / _）")),
+        }
+    }
+
+    // ── 表达式：Pratt ───────────────────────────────────────
+
+    fn parse_expr(&mut self) -> Result<Expr, ParseError> {
+        self.parse_binary(1)
+    }
+
+    /// 优先级：or(1) < and(2) < cmp(3,不可链) < range(4,不可链) < +-(5) < */(6) < 一元-(7) < 后缀(8)
+    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let k = self.peek().kind;
+            // range（优先级 4，不可链）：`a..b` / `a..=b` / `a..`（右端可省）
+            if matches!(k, Tk::DotDot | Tk::DotDotEq) {
+                if 4 < min_prec {
+                    break;
+                }
+                let inclusive = k == Tk::DotDotEq;
+                self.bump();
+                let to = if self.starts_expr() {
+                    Some(Box::new(self.parse_binary(5)?))
+                } else {
+                    None // 开区间，如 range(0..)
+                };
+                lhs = Expr::Range { from: Box::new(lhs), to, inclusive };
+                continue;
+            }
+            let (op, prec): (BinOp, u8) = match k {
+                Tk::Or => (BinOp::Or, 1),
+                Tk::And => (BinOp::And, 2),
+                Tk::EqEq => (BinOp::Eq, 3),
+                Tk::Ne => (BinOp::Ne, 3),
+                Tk::Lt => (BinOp::Lt, 3),
+                Tk::Le => (BinOp::Le, 3),
+                Tk::Gt => (BinOp::Gt, 3),
+                Tk::Ge => (BinOp::Ge, 3),
+                Tk::Plus => (BinOp::Add, 5),
+                Tk::Minus => (BinOp::Sub, 5),
+                Tk::Star => (BinOp::Mul, 6),
+                Tk::Slash => (BinOp::Div, 6),
+                _ => break,
+            };
+            if prec < min_prec {
+                break;
+            }
+            self.bump();
+            // cmp 不可链：右操作数以 prec+1 起解析
+            let rhs = self.parse_binary(prec + 1)?;
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            if matches!(
+                self.peek().kind,
+                Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge
+            ) {
+                return Err(self.err_here(
+                    "比较运算符不可链式（如 a < b < c）；请用 and 显式连接",
+                ));
+            }
+        }
+        Ok(lhs)
+    }
+
+    /// 当前 token 能否开始一个表达式
+    fn starts_expr(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            Tk::Int
+                | Tk::Float
+                | Tk::Duration
+                | Tk::Str
+                | Tk::Ident
+                | Tk::SelfKw
+                | Tk::LParen
+                | Tk::LBracket
+                | Tk::Minus
+                | Tk::Fn
+                | Tk::Match
+                | Tk::Spawn
+        )
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, ParseError> {
+        if self.at(Tk::Minus) {
+            self.bump();
+            Ok(Expr::UnaryNeg(Box::new(self.parse_unary()?)))
+        } else {
+            self.parse_postfix()
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
+        let mut e = self.parse_primary()?;
+        loop {
+            match self.peek().kind {
+                Tk::Dot => {
+                    self.bump();
+                    // `.as[T]()` 下转语法：as 是保留字，此处充当泛型方法名
+                    let name = if self.at(Tk::As) && self.at2(Tk::LBracket) {
+                        self.bump();
+                        "as".to_string()
+                    } else {
+                        self.expect(Tk::Ident)?.text
+                    };
+                    let type_args = if self.eat(Tk::LBracket) {
+                        let ts = self.parse_type_list()?;
+                        self.expect(Tk::RBracket)?;
+                        ts
+                    } else {
+                        Vec::new()
+                    };
+                    if self.eat(Tk::LParen) {
+                        let args = self.parse_args()?;
+                        self.expect(Tk::RParen)?;
+                        e = Expr::Method { recv: Box::new(e), name, type_args, args };
+                    } else {
+                        if !type_args.is_empty() {
+                            return Err(self.err_here(
+                                "泛型方法必须带调用括号，如 .as[Tensor]()；若为字段访问请去掉 [T]",
+                            ));
+                        }
+                        e = Expr::Field { recv: Box::new(e), name };
+                    }
+                }
+                Tk::LParen => {
+                    self.bump(); // 吃掉 '('，parse_args 从第一个实参开始
+                    let args = self.parse_args()?;
+                    self.expect(Tk::RParen)?;
+                    e = Expr::Call { callee: Box::new(e), args };
+                }
+                Tk::LBracket => {
+                    self.bump();
+                    let idx = self.parse_expr()?;
+                    self.expect(Tk::RBracket)?;
+                    e = Expr::Index { recv: Box::new(e), idx: Box::new(idx) };
+                }
+                Tk::Question => {
+                    self.bump();
+                    e = Expr::Question(Box::new(e));
+                }
+                _ => break,
+            }
+        }
+        Ok(e)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        match self.peek().kind {
+            Tk::Int => Ok(Expr::Int(self.bump().text)),
+            Tk::Float => Ok(Expr::Float(self.bump().text)),
+            Tk::Duration => Ok(Expr::Duration(self.bump().text)),
+            Tk::Str => {
+                let raw = self.bump().text;
+                Ok(Expr::Str(self.split_interp(&raw)?))
+            }
+            Tk::SelfKw => {
+                self.bump();
+                Ok(Expr::Path(vec!["self".into()]))
+            }
+            Tk::Ident => {
+                let tok = self.bump();
+                match tok.text.as_str() {
+                    "true" => Ok(Expr::Bool(true)),
+                    "false" => Ok(Expr::Bool(false)),
+                    "None" => Ok(Expr::NoneLit),
+                    _ => {
+                        let mut path = vec![tok.text];
+                        while self.at(Tk::Dot) && self.peek2_kind() == Tk::Ident {
+                            self.bump();
+                            path.push(self.expect(Tk::Ident)?.text);
+                        }
+                        Ok(Expr::Path(path))
+                    }
+                }
+            }
+            Tk::LParen => {
+                self.bump();
+                if self.eat(Tk::RParen) {
+                    return Ok(Expr::Tuple(vec![]));
+                }
+                let first = self.parse_expr()?;
+                if self.eat(Tk::Comma) {
+                    let mut es = vec![first];
+                    loop {
+                        if self.eat(Tk::RParen) {
+                            break;
+                        }
+                        es.push(self.parse_expr()?);
+                        if !self.eat(Tk::Comma) {
+                            self.expect(Tk::RParen)?;
+                            break;
+                        }
+                    }
+                    Ok(Expr::Tuple(es))
+                } else {
+                    self.expect(Tk::RParen)?;
+                    Ok(first) // (e) 透明分组
+                }
+            }
+            Tk::LBracket => {
+                self.bump();
+                let mut es = Vec::new();
+                loop {
+                    if self.eat(Tk::RBracket) {
+                        break;
+                    }
+                    es.push(self.parse_expr()?);
+                    if !self.eat(Tk::Comma) {
+                        self.expect(Tk::RBracket)?;
+                        break;
+                    }
+                }
+                Ok(Expr::List(es))
+            }
+            Tk::Fn => self.parse_closure(),
+            Tk::Match => self.parse_match(),
+            Tk::Spawn => {
+                self.bump();
+                let target = if self.at(Tk::Fn) {
+                    self.parse_closure()?
+                } else {
+                    self.parse_postfix()?
+                };
+                Ok(Expr::Spawn(Box::new(target)))
+            }
+            _ => Err(self.err_here("此处应为表达式")),
+        }
+    }
+
+    /// 调用 / 约束 / 命名结构的实参列表（不含外层括号）
+    fn parse_args(&mut self) -> Result<Vec<Arg>, ParseError> {
+        let mut args = Vec::new();
+        let mut seen_named = false;
+        loop {
+            if self.eat(Tk::Comma) {
+                continue; // 尾逗号 / 连续逗号
+            }
+            if self.at(Tk::RParen) {
+                break;
+            }
+            if self.at(Tk::Ident) && self.at2(Tk::Colon) {
+                seen_named = true;
+                let name = self.bump().text;
+                self.expect(Tk::Colon)?;
+                let value = self.parse_expr()?;
+                args.push(Arg { name: Some(name), value });
+            } else {
+                if seen_named {
+                    return Err(self.err_here("位置参数不能出现在命名参数之后；请调整参数顺序"));
+                }
+                let value = self.parse_expr()?;
+                args.push(Arg { name: None, value });
+            }
+            if !self.eat(Tk::Comma) {
+                break;
+            }
+        }
+        Ok(args)
+    }
+
+    /// match 表达式（规格 §7.4）
+    fn parse_match(&mut self) -> Result<Expr, ParseError> {
+        self.expect(Tk::Match)?;
+        let scrutinee = self.parse_binary(1)?;
+        self.expect(Tk::Colon)?;
+        self.expect(Tk::Newline)?;
+        self.expect(Tk::Indent)?;
+        let mut arms = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.eat(Tk::Dedent) {
+                break;
+            }
+            self.expect(Tk::Case)?;
+            let pat = self.parse_pattern(true)?;
+            let body = if self.eat(Tk::FatArrow) {
+                // 臂内表达式允许 return（规格修订 #4）
+                if self.at(Tk::Return) {
+                    self.bump();
+                    let value = if matches!(self.peek().kind, Tk::Newline | Tk::Dedent) {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_binary(1)?))
+                    };
+                    MatchBody::Expr(Expr::Return(value))
+                } else {
+                    MatchBody::Expr(self.parse_binary(1)?)
+                }
+            } else {
+                self.expect(Tk::Colon)?;
+                MatchBody::Block(self.plain_block()?)
+            };
+            arms.push(MatchArm { pat, body });
+        }
+        Ok(Expr::Match { scrutinee: Box::new(scrutinee), arms })
+    }
+
+    /// 闭包（v0.1：空体或单表达式体；多语句体见规格修订 #3）
+    fn parse_closure(&mut self) -> Result<Expr, ParseError> {
+        self.expect(Tk::Fn)?;
+        self.expect(Tk::LParen)?;
+        let mut params = Vec::new();
+        loop {
+            if self.eat(Tk::RParen) {
+                break;
+            }
+            if self.eat(Tk::Comma) {
+                continue;
+            }
+            let name = self.expect(Tk::Ident)?.text;
+            if self.eat(Tk::Colon) {
+                self.parse_type()?; // 可选类型标注，推断为准
+            }
+            params.push(name);
+            if !self.eat(Tk::Comma) {
+                self.expect(Tk::RParen)?;
+                break;
+            }
+        }
+        self.expect(Tk::LBrace)?;
+        if self.eat(Tk::RBrace) {
+            return Ok(Expr::Closure { params, body: Block { stmts: vec![], tail: None } });
+        }
+        if matches!(
+            self.peek().kind,
+            Tk::Let | Tk::Guard | Tk::If | Tk::For | Tk::Return | Tk::Defer
+        ) {
+            return Err(self.err_here(
+                "闭包体 v0.1 仅支持空体或单表达式体（{ } 内不支持多语句）；\
+                 需要多语句请用具名函数或提取函数",
+            ));
+        }
+        let tail = self.parse_binary(1)?;
+        self.expect(Tk::RBrace)?;
+        Ok(Expr::Closure { params, body: Block { stmts: vec![], tail: Some(Box::new(tail)) } })
+    }
+
+    /// 字符串插值切分：`"user {id} done"` → [Lit("user "), Interp(id), Lit(" done")]
+    fn split_interp(&self, raw: &str) -> Result<Vec<StrPart>, ParseError> {
+        let mut parts = Vec::new();
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut lit_start = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if lit_start < i {
+                    parts.push(StrPart::Lit(raw[lit_start..i].to_string()));
+                }
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'}' {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return Err(ParseError { line: self.peek().line, col: self.peek().col, msg: "字符串插值未闭合：缺少 '}'".into() });
+                }
+                let inner = &raw[i + 1..j];
+                if inner.contains('{') || inner.contains('"') || inner.contains('\n') {
+                    return Err(ParseError { line: self.peek().line, col: self.peek().col, msg: "插值内不允许嵌套花括号、字符串或换行".into() });
+                }
+                let expr = interp_expr(inner)?;
+                parts.push(StrPart::Interp(Box::new(expr)));
+                i = j + 1;
+                lit_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if lit_start < raw.len() {
+            parts.push(StrPart::Lit(raw[lit_start..].to_string()));
+        }
+        Ok(parts)
+    }
+}
+
+/// 插值子表达式：独立 lexer + parser 解析
+fn interp_expr(inner: &str) -> Result<Expr, ParseError> {
+    let toks = lex(inner)?;
+    let mut p = Parser::new(toks);
+    let e = p.parse_binary(1)?;
+    // 子 lexer 的 finish() 会为无换行结尾的输入补发 NEWLINE，跳过它
+    while p.eat(Tk::Newline) {}
+    p.expect(Tk::Eof)?;
+    Ok(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ok(src: &str) -> Program {
+        parse(src).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn closure_single_expr() {
+        let p = parse_ok("fn f():\n    let g = fn(p) { spawn run_one(cfg, p) }\n");
+        let f = match &p.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        match &f.body.stmts[0] {
+            Stmt::Let { value: Expr::Closure { params, body }, .. } => {
+                assert_eq!(params, &["p".to_string()]);
+                assert!(body.tail.is_some());
+            }
+            _ => panic!("应为闭包"),
+        }
+    }
+
+    #[test]
+    fn named_args_must_follow_positional() {
+        let toks = lex("fn f():\n    log.info(a, b: 1, c)\n").unwrap();
+        let err = parse_tokens(toks).unwrap_err();
+        assert!(err.msg.contains("命名参数"));
+    }
+
+    #[test]
+    fn chained_comparison_rejected() {
+        let toks = lex("fn f():\n    if a < b < c:\n        return 1\n").unwrap();
+        let err = parse_tokens(toks).unwrap_err();
+        assert!(err.msg.contains("不可链式"));
+    }
+
+    #[test]
+    fn let_with_type_annotation() {
+        let p = parse_ok("fn f():\n    let mut out: List[Label] = []\n");
+        let f = match &p.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        assert!(matches!(&f.body.stmts[0], Stmt::Let { mutable: true, .. }));
+    }
+
+    #[test]
+    fn interp_parts() {
+        let p = parse_ok("fn f():\n    log.info(\"{summary.ok} ok, {summary.failed} failed\")\n");
+        let f = match &p.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        let s = match &f.body.stmts[0] {
+            Stmt::Expr(Expr::Call { args, .. }) => match &args[0].value {
+                Expr::Str(parts) => parts.clone(),
+                _ => panic!("应为 Str"),
+            },
+            _ => panic!("应为调用"),
+        };
+        assert_eq!(s.len(), 4); // Interp, Lit(" ok, "), Interp, Lit(" failed")
+    }
+
+    #[test]
+    fn match_arms_expr_and_block() {
+        let src = "\
+fn status(self) -> Status:
+    return match self:
+        case NotFound(_)   => Status.NotFound
+        case BadRequest(_):
+            log.info(\"bad\")
+            return Status.BadRequest
+";
+        let p = parse_ok(src);
+        let f = match &p.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        match &f.body.stmts[0] {
+            Stmt::Return(Some(e)) => match e.as_ref() {
+                Expr::Match { arms, .. } => {
+                    assert_eq!(arms.len(), 2);
+                    assert!(matches!(arms[0].body, MatchBody::Expr(_)));
+                    assert!(matches!(arms[1].body, MatchBody::Block(_)));
+                }
+                _ => panic!("应为 match"),
+            },
+            _ => panic!("应为 return"),
+        }
+    }
+
+    #[test]
+    fn spawn_call_and_closure() {
+        let src = "\
+fn main():
+    let t = spawn fn() { run_pipeline(cfg, p) }
+    let u = spawn run_one(cfg, p)
+";
+        parse_ok(src);
+    }
+
+    #[test]
+    fn struct_fields_with_must() {
+        let src = "\
+struct CreateUser:
+    name  : String   must len(1..=50)
+    age   : Int?     must range(0..=150)
+";
+        let p = parse_ok(src);
+        let s = match &p.items[0] {
+            Item::Struct(s) => s,
+            _ => panic!("应为 struct"),
+        };
+        assert_eq!(s.fields.len(), 2);
+        assert_eq!(s.fields[0].constraints.len(), 1);
+    }
+
+    #[test]
+    fn impl_from() {
+        let src = "\
+impl From[PyError] for PipelineError:
+    fn from(e: PyError) -> PipelineError:
+        return PipelineError.Py(e)
+";
+        let p = parse_ok(src);
+        match &p.items[0] {
+            Item::Impl(i) => {
+                assert!(matches!(i.target, ImplTarget::From { .. }));
+                assert_eq!(i.fns.len(), 1);
+            }
+            _ => panic!("应为 impl"),
+        }
+    }
+
+    #[test]
+    fn range_open_and_tuple_destructure() {
+        let src = "\
+fn f():
+    guard let (a, b) = pair() else:
+        return None
+    for x in range(0..):
+        return x
+";
+        parse_ok(src);
+    }
+}
