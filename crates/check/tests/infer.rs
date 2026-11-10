@@ -191,3 +191,88 @@ fn assign_type_mismatch() {
     );
     assert_eq!(diags, vec!["D0101"]);
 }
+
+// ── match 穷尽性（D0105）────────────────────────────────────
+
+#[test]
+fn match_not_exhaustive_enum() {
+    let (diags, _, _) = check_src(
+        "enum E:\n    Bad(String)\n    Good\n\nfn f(e: E) -> String:\n    return match e:\n        case Bad(m) => m\n",
+    );
+    assert_eq!(diags, vec!["D0105"]);
+}
+
+#[test]
+fn match_wildcard_covers_all() {
+    let (diags, _, _) = check_src(
+        "enum E:\n    Bad(String)\n    Good\n\nfn f(e: E) -> String:\n    return match e:\n        case Bad(m) => m\n        case _ => \"ok\"\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn match_exhaustive_enum_no_diag() {
+    let (diags, _, _) = check_src(
+        "enum E:\n    Bad(String)\n    Good\n\nfn f(e: E) -> String:\n    return match e:\n        case Bad(m) => m\n        case Good => \"ok\"\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn match_option_exhaustive() {
+    let (diags, _, _) = check_src(
+        "fn f(o: String?) -> String:\n    return match o:\n        case Some(s) => s\n        case None => \"\"\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn match_option_missing_none() {
+    let (diags, _, _) = check_src(
+        "fn f(o: String?) -> String:\n    return match o:\n        case Some(s) => s\n",
+    );
+    assert_eq!(diags, vec!["D0105"]);
+}
+
+#[test]
+fn match_join_error_nested_missing() {
+    // Err 已覆盖，但其载荷 JoinError 的子模式缺 Cancelled → 嵌套缺失 "Err.Cancelled"
+    let (diags, _, _) = check_src(
+        "fn f() -> Result[Int, JoinError[String]]:\n    let t = spawn 1\n    match t.join():\n        case Ok(n) => return Ok(n)\n        case Err(Elapsed()) => return Err(Elapsed())\n        case Err(Failed(e)) => return Err(e)\n",
+    );
+    assert_eq!(diags, vec!["D0105"]);
+}
+
+#[test]
+fn match_join_error_nested_exhaustive() {
+    let (diags, _, _) = check_src(
+        "fn f() -> Result[Int, JoinError[String]]:\n    let t = spawn 1\n    match t.join():\n        case Ok(n) => return Ok(n)\n        case Err(Elapsed()) => return Err(Elapsed())\n        case Err(Failed(e)) => return Err(e)\n        case Err(Cancelled) => return Err(Cancelled)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+// ── T? 叠用（D0106）────────────────────────────────────────
+
+#[test]
+fn option_type_stacking_rejected() {
+    let (diags, _, _) = check_src(
+        "fn f(o: (String?)?):\n    return\n",
+    );
+    assert_eq!(diags, vec!["D0106"]);
+}
+
+#[test]
+fn option_explicit_stacking_rejected() {
+    let (diags, _, _) = check_src(
+        "fn f(o: Option[String?]):\n    return\n",
+    );
+    assert_eq!(diags, vec!["D0106"]);
+}
+
+#[test]
+fn option_single_ok() {
+    let (diags, _, _) = check_src(
+        "fn f(o: String?) -> Int:\n    guard let s = o else:\n        return 0\n    return s.len()\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}

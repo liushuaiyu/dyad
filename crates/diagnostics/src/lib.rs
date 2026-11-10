@@ -24,6 +24,8 @@
 //! | D0102  | 未知名称（预留：v0 推断原型不触发）      |
 //! | D0103  | `?` 仅作用于 Result                     |
 //! | D0104  | if/guard 条件应为 Bool                  |
+//! | D0105  | match 不穷尽                            |
+//! | D0106  | `T?` 不可叠用（Option[Option[T]]）      |
 
 /// 诊断严重度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +135,8 @@ pub fn hint_for(code: &str) -> &'static str {
         "D0102" => "检查拼写；未导入的模块先 use；未定义的变量先 let 绑定",
         "D0103" => "? 只能用在 Result[T, E] 上；可空值（T?）请用 guard let 解包，或用 or 提供默认值",
         "D0104" => "if/guard 的条件必须是 Bool；可空值请先用 guard let 解包再比较",
+        "D0105" => "补齐缺失变体的 case，或加 `case _` 通配兜底；join 的 JoinError 必须覆盖 Elapsed/Failed/Cancelled",
+        "D0106" => "Option[Option[T]] 无法表达，去掉一层 ?；需要区分三层状态请定义 enum",
         _ => "详见 docs/语法规格_EBNF_v0.1.md",
     }
 }
@@ -183,7 +187,8 @@ mod tests {
     fn every_documented_code_has_hint() {
         for code in [
             "D0001", "D0002", "D0003", "D0004", "D0005", "D0006", "D0007", "D0008", "D0009",
-            "D0010", "D0011", "D0012", "D0013", "D0101", "D0102", "D0103", "D0104",
+            "D0010", "D0011", "D0012", "D0013", "D0101", "D0102", "D0103", "D0104", "D0105",
+            "D0106",
         ] {
             assert!(!hint_for(code).is_empty(), "{code} 缺 hint");
         }

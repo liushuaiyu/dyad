@@ -10,7 +10,7 @@
 //! 原型限制（刻意从宽，均记录在 `notes`）：
 //! - 未知名称 / 外部方法不报 D0102，一律按"未知类型"参与推断（FFI、.dyi 未就绪）
 //! - AST 尚无 span，诊断位置暂为 0:0，消息带 `[函数名]` 上下文
-//! - match 穷尽性、捕获规则、join 一次性检查是后续待办项
+//! - 捕获规则、join 一次性检查是后续待办项
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -43,6 +43,9 @@ pub struct Checker {
     pub bindings: HashMap<String, TyRef>,
     /// 宽容降级的记录（非诊断）
     pub notes: Vec<String>,
+    /// D0106 去重：原型无 span，声明收集与函数体检查会对同一类型 conv 两次，
+    /// 按内层类型显示串去重避免重复报告
+    stack_option_seen: std::collections::HashSet<String>,
 }
 
 impl Checker {
@@ -61,6 +64,7 @@ impl Checker {
             diags: Vec::new(),
             bindings: HashMap::new(),
             notes: Vec::new(),
+            stack_option_seen: std::collections::HashSet::new(),
         };
         c.add_builtins();
         c
@@ -252,15 +256,37 @@ impl Checker {
                         _ => {}
                     }
                 }
+                // Option[X] 与 X? 等价，同样做叠用检查
+                if path.len() == 1 && path[0].as_str() == "Option" && args.len() == 1 {
+                    return self.conv_option(args.into_iter().next().unwrap());
+                }
                 named(&path.join("."), args)
             }
-            Type::Option(inner) => named("Option", vec![self.conv_type(inner)]),
+            Type::Option(inner) => {
+                let it = self.conv_type(inner);
+                self.conv_option(it)
+            }
             Type::Tuple(ts) => tuple_ty(ts.iter().map(|t| self.conv_type(t)).collect()),
             Type::Fn { params, ret } => fn_ty(
                 params.iter().map(|t| self.conv_type(t)).collect(),
                 ret.as_ref().map_or_else(tunit, |r| self.conv_type(r)),
             ),
         }
+    }
+
+    /// 构造 Option[T]，禁止 T? 叠用（D0106）：Option[Option[T]] 无法表达
+    fn conv_option(&mut self, inner: TyRef) -> TyRef {
+        let resolved = self.resolve(&inner);
+        if matches!(&*resolved, Ty::Named { name, .. } if name == "Option") {
+            let key = ty_display(&resolved);
+            if self.stack_option_seen.insert(key) {
+                self.report(
+                    "D0106",
+                    "T? 不可叠用：Option[Option[T]] 无法表达，需要区分三层状态请定义 enum",
+                );
+            }
+        }
+        named("Option", vec![inner])
     }
 
     // ── 声明收集与函数检查 ──────────────────────────────────
@@ -510,24 +536,7 @@ impl Checker {
             Pattern::Binding(name) => {
                 // 规格约定：match 中裸 Ident 若为 scrutinee 枚举的无载荷变体
                 // （如 JoinError 的 Cancelled），按变体匹配处理，不产生绑定
-                let tr = self.resolve(ty);
-                let is_variant = match &*tr {
-                    Ty::Named { name: en, args } => {
-                        let builtin_empty = match (en.as_str(), args.len()) {
-                            ("JoinError", 1) => matches!(name.as_str(), "Elapsed" | "Cancelled"),
-                            ("Option", 1) => name == "None",
-                            _ => false,
-                        };
-                        builtin_empty
-                            || self
-                                .enums
-                                .get(en)
-                                .and_then(|vs| vs.iter().find(|(n, _)| n == name))
-                                .is_some_and(|(_, p)| p.is_empty())
-                    }
-                    _ => false,
-                };
-                if !is_variant {
+                if !self.is_empty_variant_name(ty, name) {
                     self.bind_local(name, ty.clone());
                 }
             }
@@ -677,6 +686,129 @@ impl Checker {
                 }
             }
         }
+    }
+
+    // ── match 穷尽性（D0105）───────────────────────────────
+
+    /// 裸 Ident 是否为该类型的无载荷变体（内建枚举按 scrutinee 实参特判）
+    fn is_empty_variant_name(&self, ty: &TyRef, name: &str) -> bool {
+        match &*self.resolve(ty) {
+            Ty::Named { name: en, args } => {
+                let builtin_empty = match (en.as_str(), args.len()) {
+                    ("JoinError", 1) => matches!(name, "Elapsed" | "Cancelled"),
+                    ("Option", 1) => name == "None",
+                    _ => false,
+                };
+                builtin_empty
+                    || self
+                        .enums
+                        .get(en)
+                        .and_then(|vs| vs.iter().find(|(n, _)| n == name))
+                        .is_some_and(|(_, p)| p.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// scrutinee 类型 → 变体列表（内建泛型枚举按实参展开，声明枚举查表）。
+    /// 类型未知 / 非枚举时返回 None，穷尽性检查宽容跳过。
+    fn variants_of(&self, ty: &TyRef) -> Option<Vec<(String, Vec<TyRef>)>> {
+        match &*self.resolve(ty) {
+            Ty::Named { name, args } => match (name.as_str(), args.len()) {
+                ("Result", 2) => Some(vec![
+                    ("Ok".into(), vec![args[0].clone()]),
+                    ("Err".into(), vec![args[1].clone()]),
+                ]),
+                ("Option", 1) => Some(vec![
+                    ("Some".into(), vec![args[0].clone()]),
+                    ("None".into(), vec![]),
+                ]),
+                ("JoinError", 1) => Some(vec![
+                    ("Elapsed".into(), vec![]),
+                    ("Failed".into(), vec![args[0].clone()]),
+                    ("Cancelled".into(), vec![]),
+                ]),
+                _ => self.enums.get(name).cloned(),
+            },
+            _ => None,
+        }
+    }
+
+    /// 穷尽性检查：返回缺失变体名（嵌套子模式缺失带前缀，如 "Err.Failed"）。
+    /// None = scrutinee 类型无法判定，宽容跳过（原型不做误报）。
+    fn missing_variants(&self, ty: &TyRef, pats: &[&Pattern]) -> Option<Vec<String>> {
+        let variants = self.variants_of(ty)?;
+        let mut covered = vec![false; variants.len()];
+        // 同一变体各臂的载荷子模式聚合后再递归检查（如 Err(Elapsed())/Err(Failed(e))
+        // 共同穷尽 JoinError，单看某一臂会误报）
+        let mut sub_pats: Vec<Vec<Vec<&Pattern>>> =
+            variants.iter().map(|(_, tys)| vec![Vec::new(); tys.len()]).collect();
+        let mut wildcard = false;
+
+        for p in pats {
+            match p {
+                Pattern::Wildcard => wildcard = true,
+                Pattern::Binding(name) => {
+                    if self.is_empty_variant_name(ty, name) {
+                        if let Some(i) = variants.iter().position(|(n, _)| n == name) {
+                            covered[i] = true;
+                        }
+                    } else {
+                        wildcard = true;
+                    }
+                }
+                Pattern::Variant { path, payloads } => {
+                    let last = path.last().cloned().unwrap_or_default();
+                    if let Some(i) = variants.iter().position(|(n, _)| *n == last) {
+                        covered[i] = true;
+                        let tys = &variants[i].1;
+                        if let Some(ps) = payloads {
+                            if ps.len() == tys.len() {
+                                for (j, sp) in ps.iter().enumerate() {
+                                    sub_pats[i][j].push(sp);
+                                }
+                            }
+                        }
+                    }
+                    // 未命中任何变体：类型不符已在 bind_variant_pattern 报过，这里宽容跳过
+                }
+                // 字面量 / 元组模式的穷尽性无法静态判定，按通配处理
+                Pattern::Literal(_) | Pattern::Tuple(_) => wildcard = true,
+            }
+        }
+
+        if wildcard {
+            return Some(vec![]);
+        }
+
+        let mut missing: Vec<String> = Vec::new();
+        for (i, (vn, tys)) in variants.iter().enumerate() {
+            if !covered[i] {
+                missing.push(vn.clone());
+                continue;
+            }
+            // 已覆盖变体：递归检查载荷子模式的穷尽性
+            for (j, t) in tys.iter().enumerate() {
+                let subs: Vec<&Pattern> = sub_pats[i][j].clone();
+                if subs.is_empty() {
+                    continue;
+                }
+                let general = subs.iter().any(|p| match p {
+                    Pattern::Wildcard | Pattern::Literal(_) | Pattern::Tuple(_) => true,
+                    Pattern::Binding(n) => !self.is_empty_variant_name(t, n),
+                    Pattern::Variant { .. } => false,
+                });
+                if general {
+                    continue;
+                }
+                if let Some(m) = self.missing_variants(t, &subs) {
+                    for item in m {
+                        missing.push(format!("{}.{}", vn, item));
+                    }
+                }
+            }
+        }
+        Some(missing)
     }
 
     // ── 表达式 ──────────────────────────────────────────────
@@ -869,6 +1001,16 @@ impl Checker {
             }
             Expr::Match { scrutinee, arms } => {
                 let st = self.infer_expr(scrutinee);
+                // 穷尽性检查（D0105）：类型可判定时要求覆盖全部变体
+                let pats: Vec<&Pattern> = arms.iter().map(|a| &a.pat).collect();
+                if let Some(missing) = self.missing_variants(&st, &pats) {
+                    if !missing.is_empty() {
+                        self.report(
+                            "D0105",
+                            format!("match 不穷尽：缺少变体 {}", missing.join("、")),
+                        );
+                    }
+                }
                 let mut acc: Option<TyRef> = None;
                 for arm in arms {
                     self.scopes.push(HashMap::new());
