@@ -1,0 +1,89 @@
+# main.dyad ─ 示例 1：用户管理 API
+# 设计目标：Python 开发者 10 秒读懂；校验零样板；错误显式且编译期安全
+
+## 用户管理服务。类型同时充当 JSON Schema、校验规则与 API 文档，
+## AI 助手可根据本文件直接生成客户端与测试代码。
+
+use std.env
+use std.http.{Server, Status}
+use std.log
+use appdb.UserRepo                # Python FFI：直接复用现有 ORM/DB 库
+
+# ── 类型即规约：校验规则内建在类型里 ──────────────────────────
+
+## 创建用户的请求体。校验失败自动返回 422，无需手写 if 检查。
+struct CreateUser:
+    name  : String   must len(1..=50)
+    email : String   must format(Email)
+    age   : Int?     must range(0..=150)
+
+## 对外暴露的用户模型。
+struct User:
+    id    : Int
+    name  : String
+    email : String
+    age   : Int?
+
+# ── 错误：代数类型 + 显式 Result ─────────────────────────────
+
+enum ApiError:
+    NotFound(String)
+    Conflict(String)
+    BadRequest(String)
+
+## 方法不塞进 struct，而是用 impl 附加——数据与行为分离，无继承。
+impl ApiError:
+    ## HTTP 状态映射。Server 发现错误类型实现了 status() 即自动接管响应。
+    fn status(self) -> Status:
+        return match self:
+            case NotFound(_)   => Status.NotFound
+            case Conflict(_)   => Status.Conflict
+            case BadRequest(_) => Status.BadRequest
+
+# ── 依赖：显式状态，无全局单例 ───────────────────────────────
+
+struct AppState:
+    repo: UserRepo
+
+# ── 处理函数：普通函数，无装饰器 ─────────────────────────────
+# 注册到路由时，Server 按参数类型在编译期装配：
+#   * AppState          ← server.state 注入
+#   * {name} 路径参数   ← 按名匹配同名参数（类型必须可解析，否则编译错误）
+#   * 有默认值的参数    ← query 参数
+#   * 带 must 的 struct ← JSON body，校验规则来自 must 子句
+
+## 按 ID 查询用户。
+fn get_user(state: AppState, id: Int) -> Result[User, ApiError]:
+    guard let user = state.repo.find(id) else:
+        return Err(ApiError.NotFound("user {id} not found"))
+    return Ok(user)
+
+## 分页列出用户。page/size 有默认值 → 自动成为 query 参数。
+fn list_users(state: AppState, page: Int = 1, size: Int = 20) -> Result[List[User], ApiError]:
+    guard page >= 1 else:
+        return Err(ApiError.BadRequest("page must be >= 1"))
+    return Ok(state.repo.list(page, size))
+
+## 创建用户。body: CreateUser → 自动 JSON 反序列化 + must 校验。
+fn create_user(state: AppState, body: CreateUser) -> Result[User, ApiError]:
+    if state.repo.email_taken(body.email):
+        return Err(ApiError.Conflict("email {body.email} already registered"))
+
+    ## DbError 经 impl From[DbError] for ApiError 自动转换，? 直接传播
+    let user = state.repo.insert(name: body.name, email: body.email, age: body.age)?
+    log.info("user {user.id} created")
+    return Ok(user)
+
+# ── 组装：一切显式，无魔法 ───────────────────────────────────
+
+fn main():
+    let state = AppState(
+        repo: UserRepo.connect(env.required("DATABASE_URL")),
+    )
+
+    let server = Server(addr: ":8000", state: state)
+    server.get ("/users/{id}", get_user)
+    server.get ("/users",      list_users)
+    server.post("/users",      create_user)
+
+    server.run()   # 每请求一个绿色线程；无 async/await，无函数染色

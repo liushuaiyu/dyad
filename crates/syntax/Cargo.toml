@@ -1,0 +1,7 @@
+[package]
+name = "dyad-syntax"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad 语言前端：lexer / parser / AST"
+
+[dependencies]

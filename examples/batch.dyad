@@ -1,0 +1,85 @@
+# batch.dyad ─ 示例 3：并发批量推理（限流 8 / 单文件超时 30s / 单文件失败不影响整体）
+
+use std.env
+use std.fs
+use std.concurrent.{Task, Semaphore, JoinError}
+use std.log
+
+## 错误可嵌套：本例错误 = 超时 | 示例 2 的管线错误
+enum JobError:
+    TimedOut(String)
+    Pipeline(PipelineError)
+
+impl JobError:
+    fn message(self) -> String:
+        return match self:
+            case TimedOut(p) => "timeout: {p}"
+            case Pipeline(e) => e.message()
+
+# ── 单文件任务体：闭包与 join_timeout 的完整示范 ─────────────
+
+## 捕获规则（编译期检查）：cfg / sem / path 均为不可变绑定 → 可捕获。
+## 若是 let mut 绑定则直接编译错误（v0.1 从严；共享可变状态走 Channel）。
+fn run_one(cfg: Config, sem: Semaphore, path: String) -> Result[List[Label], JobError]:
+    let permit = sem.acquire()                # 限流：最多 8 个任务同时推理
+    defer permit.release()
+
+    ## spawn 两种等价写法：
+    ##   spawn run_one_like_call(...)      ← 调用表达式糖，参数在 spawn 时求值
+    ##   spawn fn() { ... }                ← 闭包，参数捕获
+    let t = spawn fn() { run_pipeline(cfg, path) }
+
+    ## join_timeout：到点即取消任务并返回 Elapsed；join 强制穷尽匹配，
+    ## Cancelled 分支不可省略 —— 取消路径由编译器保证被处理。
+    match t.join_timeout(30s):
+        case Ok(labels)      => return Ok(labels)
+        case Err(Elapsed())  => return Err(JobError.TimedOut(path))
+        case Err(Failed(e))  => return Err(JobError.Pipeline(e))
+        case Err(Cancelled)  => return Err(JobError.Pipeline(PipelineError.BadData("cancelled")))
+
+# ── 主流程：fan-out / join / 容错汇总 ────────────────────────
+
+fn main():
+    let cfg   = Config(
+        model_path: env.required("MODEL_PATH"),
+        device:     env.get("DEVICE") or "cpu",
+        batch_size: 64,
+    )
+    let files = fs.glob(env.required("INPUT_GLOB"))
+    guard files.len() > 0 else:
+        log.error("no input files")
+        exit(1)
+
+    let sem = Semaphore(8)
+
+    ## 闭包即函数：fn(p) { spawn ... } 单表达式体，隐式返回。
+    ## p 的类型从 files: List[String] 推断，无需标注。
+    let tasks = files.map(fn(p) { spawn run_one(cfg, sem, p) })
+
+    var ok_files  = 0
+    var ok_labels = 0
+    var failed: List[String] = []
+
+    ## 逐个 join：单文件失败只记录，不取消兄弟任务（容错模式）。
+    ## 若要"全有或全无"，改用 join_all(tasks)? —— 任一 Err 即取消其余并返回。
+    for (path, t) in zip(files, tasks):
+        match t.join():
+            case Ok(labels):
+                ok_files  += 1
+                ok_labels += labels.len()
+            case Err(e):
+                failed.push("{path}: {e.message()}")
+                log.warn("file failed, continuing: {path}")
+
+    let summary = Summary(ok: ok_files, failed: failed.len(), labels: ok_labels)
+    log.info("{summary.ok} ok, {summary.failed} failed, {summary.labels} labels")
+    guard failed.len() == 0 else:
+        exit(1)
+
+# ── 结构化并发保证（运行时 + 编译期共同强制） ─────────────────
+# * main 返回 / 提前退出 / panic 时：所有未 join 的 Task 被取消并等待结束
+# * 取消在挂起点（IO / FFI / join / Channel）强制注入 Err(Cancelled)，
+#   任务体不可捕获、不可忽略 —— 不存在"僵尸任务"
+# * 编译期检查：spawn 出的 Task 从未 join → 编译错误（任务无处泄漏）
+# * join 一次性：同一 Task join 两次 → 编译错误
+# * 无 async/await 关键字：同步风格写并发，挂起点由运行时自动识别

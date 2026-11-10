@@ -1,0 +1,92 @@
+//! Token 定义 —— 与 docs/语法规格_EBNF_v0.1.md §1~§2 一一对应
+
+/// token 种类
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tk {
+    // ── 结构 ──
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
+
+    // ── 字面量 ──
+    Int,
+    Float,
+    Duration,
+    /// 字符串原始内容（含插值占位 `{expr}`，插值切分由 parser 处理）
+    Str,
+    /// `##` 文档注释（附着于下一个 item）
+    DocComment,
+
+    // ── 保留字（21 个，规格 §1.3） ──
+    Use,
+    Struct,
+    Must,
+    Enum,
+    Impl,
+    Fn,
+    /// self
+    SelfKw,
+    Let,
+    Mut,
+    Guard,
+    Else,
+    If,
+    Return,
+    Match,
+    Case,
+    In,
+    And,
+    Or,
+    As,
+    Defer,
+    Spawn,
+
+    // ── 标识符 ──
+    Ident,
+
+    // ── 符号 ──
+    /// ->
+    Arrow,
+    /// =>
+    FatArrow,
+    /// ?（Result 传播）
+    Question,
+    /// ..
+    DotDot,
+    /// ..=
+    DotDotEq,
+    Eq,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Dot,
+}
+
+/// 单个 token：种类 + 原文 + 位置（1-based 行列）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: Tk,
+    pub text: String,
+    pub line: usize,
+    pub col: usize,
+}

@@ -1,0 +1,13 @@
+//! dyad-syntax：Dyad 语言前端
+//!
+//! 模块划分：
+//! - `token`：token 类型定义（对应 EBNF 规格 §1~§2）
+//! - `lexer`：词法分析器（缩进栈 + 全部 token）
+//!
+//! 验收标准：三个 Phase 0 示例（examples/*.dyad）必须零错误词法解析。
+
+pub mod lexer;
+pub mod token;
+
+pub use lexer::{lex, LexError, LexResult};
+pub use token::{Tk, Token};
