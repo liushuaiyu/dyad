@@ -276,3 +276,116 @@ fn option_single_ok() {
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
+
+// ── 变体构造器参数校验 ─────────────────────────────────────
+
+#[test]
+fn some_ctor_arg_count_checked() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    let x = Some(1, 2)\n",
+    );
+    assert!(diags.iter().any(|c| c == "D0101"));
+}
+
+#[test]
+fn some_ctor_type_inferred() {
+    let (diags, b, _) = check_src(
+        "fn f(s: String):\n    let o = Some(s)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.o"], "Option[String]");
+}
+
+#[test]
+fn elapsed_ctor_rejects_payload() {
+    let (diags, _, _) = check_src(
+        "fn f() -> Result[Int, JoinError[String]]:\n    return Err(Elapsed(1))\n",
+    );
+    assert!(diags.iter().any(|c| c == "D0101"));
+}
+
+#[test]
+fn failed_ctor_payload_type_checked() {
+    let (diags, _, _) = check_src(
+        "fn f() -> Result[Int, JoinError[String]]:\n    return Err(Failed(1))\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn declared_enum_ctor_arg_type_checked() {
+    let (diags, _, _) = check_src(
+        "enum JobError:\n    TimedOut(String)\n\nfn f() -> Result[Int, JobError]:\n    return Err(JobError.TimedOut(1))\n",
+    );
+    assert!(diags.iter().any(|c| c == "D0101"));
+}
+
+#[test]
+fn declared_enum_ctor_ok() {
+    let (diags, _, _) = check_src(
+        "enum JobError:\n    TimedOut(String)\n\nfn f() -> Result[Int, JobError]:\n    return Err(JobError.TimedOut(\"slow\"))\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+// ── 闭包捕获规则（D0107）───────────────────────────────────
+
+#[test]
+fn closure_capture_mut_binding_rejected() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    let mut x = 1\n    let g = fn() { x + 1 }\n",
+    );
+    assert_eq!(diags, vec!["D0107"]);
+}
+
+#[test]
+fn closure_capture_immutable_ok() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    let x = 1\n    let g = fn() { x + 1 }\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn closure_param_shadows_outer_mut_ok() {
+    // 闭包参数与外层 mut 绑定同名：参数在自己的作用域，不算捕获
+    let (diags, _, _) = check_src(
+        "fn f():\n    let mut x = 1\n    let g = fn(x) { x + 1 }\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn closure_capture_mut_via_field_chain() {
+    // 捕获通过字段链首段触发：state 为 mut → 报错
+    let (diags, _, _) = check_src(
+        "struct S:\n    n: Int\n\nfn f():\n    let mut s = S(n: 1)\n    let g = fn() { s.n }\n",
+    );
+    assert_eq!(diags, vec!["D0107"]);
+}
+
+// ── join 一次性（D0108）────────────────────────────────────
+
+#[test]
+fn task_join_twice_rejected() {
+    let (diags, _, _) = check_src(
+        "fn f() -> Result[Int, JoinError[String]]:\n    let t = spawn 1\n    let a = t.join()\n    let b = t.join()\n    return Ok(1)\n",
+    );
+    assert_eq!(diags, vec!["D0108"]);
+}
+
+#[test]
+fn task_join_timeout_twice_rejected() {
+    let (diags, _, _) = check_src(
+        "fn f():\n    let t = spawn 1\n    let a = t.join_timeout(30s)\n    let b = t.join_timeout(60s)\n",
+    );
+    assert_eq!(diags, vec!["D0108"]);
+}
+
+#[test]
+fn task_join_once_ok() {
+    let (diags, _, _) = check_src(
+        "fn f() -> Result[Int, JoinError[String]]:\n    let t = spawn 1\n    match t.join():\n        case Ok(n) => return Ok(n)\n        case Err(e) => return Err(e)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}

@@ -6,11 +6,12 @@
 //! - 泛型调用（List/Map/Result/Option/Task/JoinError 内建方案实例化）
 //! - spawn/join 通道类型（`spawn e → Task[T, E]`，`join → Result[T, JoinError[E]]`）
 //! - `?` 传播与 From 转换解析（impl From[E] for X）
+//! - 闭包捕获规则（D0107：仅可捕获不可变绑定）与 join 一次性检查（D0108）
 //!
 //! 原型限制（刻意从宽，均记录在 `notes`）：
 //! - 未知名称 / 外部方法不报 D0102，一律按"未知类型"参与推断（FFI、.dyi 未就绪）
 //! - AST 尚无 span，诊断位置暂为 0:0，消息带 `[函数名]` 上下文
-//! - 捕获规则、join 一次性检查是后续待办项
+//! - join 一次性检查（D0108）仅跟踪简单变量接收者；spawn 后未 join 的提示待 CFG 就绪
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -21,11 +22,31 @@ use dyad_syntax::Program;
 
 use crate::types::*;
 
+/// 内建枚举变体的无前缀构造器：名称 → (载荷个数, 结果枚举名)。
+/// Ok/Err 已注册为具名内建函数，不在此列。
+fn builtin_ctor(name: &str) -> Option<(usize, &'static str)> {
+    match name {
+        "Some" | "None" => Some((usize::from(name == "Some"), "Option")),
+        "Failed" => Some((1, "JoinError")),
+        "Elapsed" | "Cancelled" => Some((0, "JoinError")),
+        _ => None,
+    }
+}
+
 pub struct Checker {
     pub sub: Subst,
     var_counter: u32,
     /// 词法作用域栈（变量 → 类型）
     scopes: Vec<HashMap<String, TyRef>>,
+    /// 与 scopes 平行的可变性标记栈（let mut 绑定 → true），供 D0107 捕获检查
+    mut_scopes: Vec<HashMap<String, bool>>,
+    /// D0107：闭包体推断时记录闭包进入前的 scope 层数，
+    /// 引用更早（外层）且为 mut 的绑定即捕获违规
+    capture_base: Option<usize>,
+    /// D0107 去重：同一闭包内同一被捕获变量只报一次
+    captured_reported: std::collections::HashSet<String>,
+    /// D0108："{函数}.{变量}" → join/join_timeout 调用次数
+    join_counts: HashMap<String, usize>,
     /// 具名函数与内建函数方案
     fns: HashMap<String, Scheme>,
     /// struct 字段表
@@ -54,6 +75,10 @@ impl Checker {
             sub: Subst::default(),
             var_counter: 0,
             scopes: Vec::new(),
+            mut_scopes: Vec::new(),
+            capture_base: None,
+            captured_reported: std::collections::HashSet::new(),
+            join_counts: HashMap::new(),
             fns: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
@@ -376,39 +401,95 @@ impl Checker {
     fn check_fn(&mut self, f: &FnDef, self_ty: Option<TyRef>) {
         self.cur_fn = f.name.clone();
         self.scopes.push(HashMap::new());
+        self.mut_scopes.push(HashMap::new());
         for p in &f.params {
             let ty = if p.self_ {
                 self_ty.clone().unwrap_or_else(|| self.fresh_var())
             } else {
                 self.conv_type(&p.ty)
             };
-            self.bind_local(&p.name, ty);
+            self.bind_local(&p.name, ty, false);
         }
         self.cur_ret = Some(f.ret.as_ref().map_or_else(tunit, |t| self.conv_type(t)));
         self.infer_block(&f.body);
         self.cur_ret = None;
         self.scopes.pop();
+        self.mut_scopes.pop();
     }
 
-    fn bind_local(&mut self, name: &str, ty: TyRef) {
+    fn bind_local(&mut self, name: &str, ty: TyRef, mutable: bool) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.into(), ty.clone());
+        }
+        if let Some(ms) = self.mut_scopes.last_mut() {
+            ms.insert(name.into(), mutable);
         }
         self.bindings
             .insert(format!("{}.{}", self.cur_fn, name), ty);
     }
 
     fn lookup_var(&self, name: &str) -> Option<TyRef> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|s| s.get(name).cloned())
+        self.lookup_var_at(name).map(|(_, t)| t)
+    }
+
+    /// 查找变量并返回所在 scope 层号（供 D0107 判定是否来自闭包外层）
+    fn lookup_var_at(&self, name: &str) -> Option<(usize, TyRef)> {
+        for (i, s) in self.scopes.iter().enumerate().rev() {
+            if let Some(t) = s.get(name) {
+                return Some((i, t.clone()));
+            }
+        }
+        None
+    }
+
+    /// D0107：闭包体内引用了外层 let mut 绑定 → 编译错误（v0.1 从严）
+    fn note_capture(&mut self, name: &str, scope_idx: usize) {
+        let Some(base) = self.capture_base else { return };
+        if scope_idx >= base {
+            return;
+        }
+        let is_mut = self
+            .mut_scopes
+            .get(scope_idx)
+            .and_then(|m| m.get(name))
+            .copied()
+            .unwrap_or(false);
+        if !is_mut {
+            return;
+        }
+        if self.captured_reported.insert(name.to_string()) {
+            self.report(
+                "D0107",
+                format!("闭包捕获了 let mut 绑定 {}（v0.1 闭包仅可捕获不可变绑定）", name),
+            );
+        }
+    }
+
+    /// D0108：同一 Task 变量的 join/join_timeout 只允许调用一次（结果一次性消费）
+    fn note_join(&mut self, name: &str, recv_resolved: &TyRef, recv_var: Option<&str>) {
+        if !matches!(name, "join" | "join_timeout") {
+            return;
+        }
+        if !matches!(&**recv_resolved, Ty::Named { name: n, .. } if n == "Task") {
+            return;
+        }
+        let Some(var) = recv_var else { return };
+        let key = format!("{}.{}", self.cur_fn, var);
+        let cnt = self.join_counts.entry(key).or_insert(0);
+        *cnt += 1;
+        if *cnt == 2 {
+            self.report(
+                "D0108",
+                format!("Task 变量 {} 只能 join 一次：结果是一次性消费的，请保存第一次 join 的 Result 复用", var),
+            );
+        }
     }
 
     // ── 语句 ────────────────────────────────────────────────
 
     fn infer_block(&mut self, b: &Block) -> TyRef {
         self.scopes.push(HashMap::new());
+        self.mut_scopes.push(HashMap::new());
         for s in &b.stmts {
             self.check_stmt(s);
         }
@@ -417,12 +498,13 @@ impl Checker {
             .as_ref()
             .map_or_else(tunit, |e| self.infer_expr(e));
         self.scopes.pop();
+        self.mut_scopes.pop();
         ty
     }
 
     fn check_stmt(&mut self, s: &Stmt) {
         match s {
-            Stmt::Let { pat, ty, value, .. } => {
+            Stmt::Let { pat, ty, value, mutable, .. } => {
                 let vt = self.infer_expr(value);
                 let vt = if let Some(t) = ty {
                     let at = self.conv_type(t);
@@ -435,7 +517,7 @@ impl Checker {
                 } else {
                     vt
                 };
-                self.bind_pattern(pat, &vt);
+                self.bind_pattern(pat, &vt, *mutable);
             }
             Stmt::Guard { pat, expr, else_body } => {
                 let et = self.infer_expr(expr);
@@ -455,7 +537,7 @@ impl Checker {
                         Ty::Var(_) | Ty::Unknown => self.fresh_var(),
                         _ => etr.clone(),
                     };
-                    self.bind_pattern(p, &bt);
+                    self.bind_pattern(p, &bt, false);
                 } else if !matches!(&*etr, Ty::Bool | Ty::Var(_) | Ty::Unknown) {
                     self.report(
                         "D0104",
@@ -494,7 +576,7 @@ impl Checker {
                     Ty::Var(_) | Ty::Unknown => self.fresh_var(),
                     _ => itr.clone(),
                 };
-                self.bind_pattern(pat, &elem);
+                self.bind_pattern(pat, &elem, false);
                 self.infer_block(body);
             }
             Stmt::Return(v) => {
@@ -530,14 +612,14 @@ impl Checker {
 
     // ── 模式 ────────────────────────────────────────────────
 
-    fn bind_pattern(&mut self, p: &Pattern, ty: &TyRef) {
+    fn bind_pattern(&mut self, p: &Pattern, ty: &TyRef, mutable: bool) {
         match p {
             Pattern::Wildcard => {}
             Pattern::Binding(name) => {
                 // 规格约定：match 中裸 Ident 若为 scrutinee 枚举的无载荷变体
                 // （如 JoinError 的 Cancelled），按变体匹配处理，不产生绑定
                 if !self.is_empty_variant_name(ty, name) {
-                    self.bind_local(name, ty.clone());
+                    self.bind_local(name, ty.clone(), mutable);
                 }
             }
             Pattern::Tuple(ps) => {
@@ -545,13 +627,13 @@ impl Checker {
                 match &*tr {
                     Ty::Tuple(ts) if ts.len() == ps.len() => {
                         for (p2, t2) in ps.iter().zip(ts) {
-                            self.bind_pattern(p2, t2);
+                            self.bind_pattern(p2, t2, mutable);
                         }
                     }
                     Ty::Var(_) | Ty::Unknown => {
                         for p2 in ps {
                             let v = self.fresh_var();
-                            self.bind_pattern(p2, &v);
+                            self.bind_pattern(p2, &v, mutable);
                         }
                     }
                     _ => {
@@ -563,13 +645,13 @@ impl Checker {
                         ));
                         for p2 in ps {
                             let v = self.fresh_var();
-                            self.bind_pattern(p2, &v);
+                            self.bind_pattern(p2, &v, mutable);
                         }
                     }
                 }
             }
             Pattern::Variant { path, payloads } => {
-                self.bind_variant_pattern(path, payloads.as_deref(), ty);
+                self.bind_variant_pattern(path, payloads.as_deref(), ty, mutable);
             }
             Pattern::Literal(l) => {
                 let lt = match l {
@@ -591,6 +673,7 @@ impl Checker {
         path: &[String],
         payloads: Option<&[Pattern]>,
         ty: &TyRef,
+        mutable: bool,
     ) {
         let tr = self.resolve(ty);
         let (enum_name, args) = match &*tr {
@@ -600,7 +683,7 @@ impl Checker {
                 if let Some(ps) = payloads {
                     for p in ps {
                         let v = self.fresh_var();
-                        self.bind_pattern(p, &v);
+                        self.bind_pattern(p, &v, mutable);
                     }
                 }
                 return;
@@ -647,7 +730,7 @@ impl Checker {
                         if let Some(ps) = payloads {
                             for p in ps {
                                 let v = self.fresh_var();
-                                self.bind_pattern(p, &v);
+                                self.bind_pattern(p, &v, mutable);
                             }
                         }
                         return;
@@ -669,11 +752,11 @@ impl Checker {
                     );
                     for p in ps {
                         let v = self.fresh_var();
-                        self.bind_pattern(p, &v);
+                        self.bind_pattern(p, &v, mutable);
                     }
                 } else {
                     for (p, t) in ps.iter().zip(&payload) {
-                        self.bind_pattern(p, t);
+                        self.bind_pattern(p, t, mutable);
                     }
                 }
             }
@@ -898,7 +981,11 @@ impl Checker {
                         );
                     }
                 }
-                self.infer_method_call(&rt, name, args)
+                let recv_var = match &**recv {
+                    Expr::Path(segs) if segs.len() == 1 => Some(segs[0].as_str()),
+                    _ => None,
+                };
+                self.infer_method_call(&rt, name, args, recv_var)
             }
             Expr::Call { callee, args } => match &**callee {
                 Expr::Path(segs) => self.infer_call_path(segs, args),
@@ -1014,12 +1101,14 @@ impl Checker {
                 let mut acc: Option<TyRef> = None;
                 for arm in arms {
                     self.scopes.push(HashMap::new());
-                    self.bind_pattern(&arm.pat, &st);
+                    self.mut_scopes.push(HashMap::new());
+                    self.bind_pattern(&arm.pat, &st, false);
                     let bt = match &arm.body {
                         MatchBody::Expr(x) => self.infer_expr(x),
                         MatchBody::Block(b) => self.infer_block(b),
                     };
                     self.scopes.pop();
+                    self.mut_scopes.pop();
                     acc = Some(match acc {
                         None => bt,
                         Some(prev) => {
@@ -1042,12 +1131,19 @@ impl Checker {
             Expr::Closure { params, body } => {
                 let ps: Vec<TyRef> =
                     params.iter().map(|_| self.fresh_var()).collect();
+                // D0107：记录闭包边界，体内引用边界之外（外层）的 mut 绑定即捕获违规
+                let prev_base = self.capture_base;
+                self.capture_base = Some(self.scopes.len());
+                self.captured_reported.clear();
                 self.scopes.push(HashMap::new());
+                self.mut_scopes.push(HashMap::new());
                 for (n, t) in params.iter().zip(&ps) {
-                    self.bind_local(n, t.clone());
+                    self.bind_local(n, t.clone(), false);
                 }
                 let ret = self.infer_block(body);
                 self.scopes.pop();
+                self.mut_scopes.pop();
+                self.capture_base = prev_base;
                 fn_ty(ps, ret)
             }
             Expr::Spawn(inner) => {
@@ -1110,19 +1206,29 @@ impl Checker {
     fn infer_path(&mut self, segs: &[String]) -> TyRef {
         if segs.len() == 1 {
             let name = &segs[0];
-            if let Some(t) = self.lookup_var(name) {
+            if let Some((idx, t)) = self.lookup_var_at(name) {
+                self.note_capture(name, idx);
                 return t;
             }
             let sch = self.fns.get(name).cloned();
             if let Some(sch) = sch {
                 return self.instantiate(&sch);
             }
+            // 内建枚举空载荷变体的裸引用（如 Err(Cancelled) 的实参）
+            match name.as_str() {
+                "None" => return named("Option", vec![self.fresh_var()]),
+                "Elapsed" | "Cancelled" => {
+                    return named("JoinError", vec![self.fresh_var()])
+                }
+                _ => {}
+            }
             // 未知名称：宽容按未知类型处理（v0 不触发 D0102，见模块文档）
             return self.fresh_var();
         }
         // 变量前缀 + 字段链（state.repo / summary.ok）
-        let first = self.lookup_var(&segs[0]);
-        if let Some(mut ty) = first {
+        let first = self.lookup_var_at(&segs[0]);
+        if let Some((idx, mut ty)) = first {
+            self.note_capture(&segs[0], idx);
             for name in &segs[1..] {
                 ty = self.field_access(&ty, name);
             }
@@ -1175,6 +1281,31 @@ impl Checker {
                     return ret;
                 }
             }
+            // 内建枚举变体构造（无 Enum. 前缀形式）：Some/None/Failed/Elapsed/Cancelled
+            if let Some((n_payload, enum_kind)) = builtin_ctor(name) {
+                if args.len() != n_payload {
+                    self.report(
+                        "D0101",
+                        format!(
+                            "变体 {} 构造参数个数不匹配：期望 {} 个，实际 {} 个",
+                            name,
+                            n_payload,
+                            args.len()
+                        ),
+                    );
+                }
+                let mut payload: Option<TyRef> = None;
+                for (i, a) in args.iter().enumerate() {
+                    let t = self.infer_expr(&a.value);
+                    if i == 0 && n_payload == 1 {
+                        payload = Some(t);
+                    }
+                }
+                return match enum_kind {
+                    "Option" => named("Option", vec![payload.unwrap_or_else(|| self.fresh_var())]),
+                    _ => named("JoinError", vec![payload.unwrap_or_else(|| self.fresh_var())]),
+                };
+            }
             // 未知调用目标：推断参数，返回未知
             for a in args {
                 self.infer_expr(&a.value);
@@ -1209,7 +1340,9 @@ impl Checker {
         // 方法分派：接收者 = 路径前缀，末段 = 方法名
         let recv = self.infer_path(&segs[..segs.len() - 1]);
         let name = segs.last().cloned().unwrap_or_default();
-        self.infer_method_call(&recv, &name, args)
+        // `t.join()` 这类简单变量接收者：供 D0108 按绑定名跟踪 join 次数
+        let recv_var = if segs.len() == 2 { Some(segs[0].as_str()) } else { None };
+        self.infer_method_call(&recv, &name, args, recv_var)
     }
 
     fn check_struct_lit(&mut self, sname: &str, fields: &[(String, TyRef)], args: &[Arg]) -> TyRef {
@@ -1246,8 +1379,16 @@ impl Checker {
         named(sname, vec![])
     }
 
-    fn infer_method_call(&mut self, recv: &TyRef, name: &str, args: &[Arg]) -> TyRef {
+    fn infer_method_call(
+        &mut self,
+        recv: &TyRef,
+        name: &str,
+        args: &[Arg],
+        recv_var: Option<&str>,
+    ) -> TyRef {
         let rtr = self.resolve(recv);
+        // D0108：Task 变量的 join/join_timeout 次数跟踪（仅简单变量接收者）
+        self.note_join(name, &rtr, recv_var);
         // 1) 接收者类型已知：精确查方法表
         let exact = ty_key(&rtr)
             .and_then(|k| self.methods.get(&k))

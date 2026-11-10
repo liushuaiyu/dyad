@@ -26,6 +26,8 @@
 //! | D0104  | if/guard 条件应为 Bool                  |
 //! | D0105  | match 不穷尽                            |
 //! | D0106  | `T?` 不可叠用（Option[Option[T]]）      |
+//! | D0107  | 闭包捕获 let mut 绑定                   |
+//! | D0108  | Task 重复 join（结果一次性消费）        |
 
 /// 诊断严重度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +139,8 @@ pub fn hint_for(code: &str) -> &'static str {
         "D0104" => "if/guard 的条件必须是 Bool；可空值请先用 guard let 解包再比较",
         "D0105" => "补齐缺失变体的 case，或加 `case _` 通配兜底；join 的 JoinError 必须覆盖 Elapsed/Failed/Cancelled",
         "D0106" => "Option[Option[T]] 无法表达，去掉一层 ?；需要区分三层状态请定义 enum",
+        "D0107" => "闭包仅可捕获不可变绑定：去掉该变量的 mut（改为 let），或把用到它的逻辑提取为具名函数",
+        "D0108" => "join/join_timeout 一次性消费任务结果：把第一次 join 的 Result 存进变量复用，不要对同一 Task 再次 join",
         _ => "详见 docs/语法规格_EBNF_v0.1.md",
     }
 }
@@ -188,7 +192,7 @@ mod tests {
         for code in [
             "D0001", "D0002", "D0003", "D0004", "D0005", "D0006", "D0007", "D0008", "D0009",
             "D0010", "D0011", "D0012", "D0013", "D0101", "D0102", "D0103", "D0104", "D0105",
-            "D0106",
+            "D0106", "D0107", "D0108",
         ] {
             assert!(!hint_for(code).is_empty(), "{code} 缺 hint");
         }
