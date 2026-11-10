@@ -1,0 +1,7 @@
+[package]
+name = "dyad-interp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }

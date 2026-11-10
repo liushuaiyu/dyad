@@ -1,0 +1,39 @@
+# demo_api.dyad ─ 示例 1 去 FFI 简化版：用户查询（解释器里程碑验收）
+#
+# 覆盖点：enum + impl 方法、struct 字面量（命名参数）、guard、`?` 传播、
+# match 穷尽匹配、字符串插值、defer、for 迭代、log。
+
+enum ApiError:
+    NotFound(Int)
+    BadData(String)
+
+impl ApiError:
+    fn message(self) -> String:
+        return match self:
+            case NotFound(id) => "user {id} not found"
+            case BadData(msg) => "bad data: {msg}"
+
+struct User:
+    id: Int
+    name: String
+
+## 模拟存储：1/2 有记录，其余 NotFound；id <= 0 视为坏请求
+fn lookup(id: Int) -> Result[User, ApiError]:
+    guard id > 0 else:
+        return Err(ApiError.BadData("id must be positive"))
+    if id == 1:
+        return Ok(User(id: 1, name: "Ada"))
+    if id == 2:
+        return Ok(User(id: 2, name: "Grace"))
+    return Err(ApiError.NotFound(id))
+
+fn get_user(id: Int) -> Result[String, ApiError]:
+    let u = lookup(id)?
+    defer log.info("served user {u.id}")
+    return Ok("hello, {u.name}")
+
+fn main():
+    for id in [1, 2, 3, -5]:
+        match get_user(id):
+            case Ok(msg) => log.info("ok: {msg}")
+            case Err(e)  => log.error("fail: {e.message()}")

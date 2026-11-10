@@ -12,3 +12,4 @@ path = "src/main.rs"
 dyad-syntax = { path = "../syntax" }
 dyad-diagnostics = { path = "../diagnostics" }
 dyad-check = { path = "../check" }
+dyad-interp = { path = "../interp" }
