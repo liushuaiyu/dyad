@@ -81,6 +81,11 @@ impl Parser {
         t
     }
 
+    /// 当前 token 的源码位置（AST 节点 span 采集点）
+    fn span_here(&self) -> Span {
+        Span { line: self.peek().line, col: self.peek().col }
+    }
+
     fn eat(&mut self, k: Tk) -> bool {
         if self.at(k) {
             self.bump();
@@ -349,6 +354,7 @@ impl Parser {
     }
 
     fn parse_fn(&mut self, doc: Vec<String>) -> Result<FnDef, ParseError> {
+        let sp = self.span_here();
         self.expect(Tk::Fn)?;
         let name = self.expect(Tk::Ident)?.text;
         let type_params = self.parse_type_params()?;
@@ -384,7 +390,7 @@ impl Parser {
 
         let ret = if self.eat(Tk::Arrow) { Some(self.parse_type()?) } else { None };
         let body = self.std_block()?;
-        Ok(FnDef { doc, name, type_params, params, ret, body })
+        Ok(FnDef { doc, span: sp, name, type_params, params, ret, body })
     }
 
     // ── 类型表达式 ──────────────────────────────────────────
@@ -476,6 +482,7 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         let block_ended;
+        let sp = self.span_here();
         let stmt = match self.peek().kind {
             Tk::Let => {
                 self.bump();
@@ -485,7 +492,7 @@ impl Parser {
                 self.expect(Tk::Eq)?;
                 let value = self.parse_expr()?;
                 block_ended = expr_ends_block(&value);
-                Stmt::Let { pat, mutable, ty, value }
+                Stmt::Let { pat, mutable, ty, value, span: sp }
             }
             Tk::Guard => {
                 self.bump();
@@ -501,7 +508,7 @@ impl Parser {
                 self.expect(Tk::Else)?;
                 let else_body = self.std_block()?;
                 block_ended = true;
-                Stmt::Guard { pat, expr, else_body }
+                Stmt::Guard { pat, expr, else_body, span: sp }
             }
             Tk::If => {
                 let s = self.parse_if()?;
@@ -515,7 +522,7 @@ impl Parser {
                 let iter = self.parse_expr()?;
                 let body = self.std_block()?;
                 block_ended = true;
-                Stmt::For { pat, iter, body }
+                Stmt::For { pat, iter, body, span: sp }
             }
             Tk::Return => {
                 self.bump();
@@ -525,13 +532,13 @@ impl Parser {
                     Some(Box::new(self.parse_expr()?))
                 };
                 block_ended = value.as_ref().map_or(false, |e| expr_ends_block(e));
-                Stmt::Return(value)
+                Stmt::Return(value, sp)
             }
             Tk::Defer => {
                 self.bump();
                 let e = self.parse_expr()?;
                 block_ended = expr_ends_block(&e);
-                Stmt::Defer(Box::new(e))
+                Stmt::Defer(Box::new(e), sp)
             }
             _ => {
                 let e = self.parse_expr()?;
@@ -547,11 +554,11 @@ impl Parser {
                         self.bump();
                         let value = self.parse_expr()?;
                         block_ended = expr_ends_block(&value);
-                        Stmt::Assign { target: e, op, value }
+                        Stmt::Assign { target: e, op, value, span: sp }
                     }
                     _ => {
                         block_ended = expr_ends_block(&e);
-                        Stmt::Expr(e)
+                        Stmt::Expr(e, sp)
                     }
                 }
             }
@@ -561,6 +568,7 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
+        let sp = self.span_here();
         self.expect(Tk::If)?;
         let cond = self.parse_expr()?;
         let then = self.std_block()?;
@@ -573,7 +581,7 @@ impl Parser {
         } else {
             None
         };
-        Ok(Stmt::If { cond, then, else_ })
+        Ok(Stmt::If { cond, then, else_, span: sp })
     }
 
     /// 模式。allow_variant=true（match 语境）允许 路径(载荷) 变体模式。
@@ -647,6 +655,7 @@ impl Parser {
 
     /// 优先级：or(1) < and(2) < cmp(3,不可链) < range(4,不可链) < +-(5) < */(6) < 一元-(7) < 后缀(8)
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
+        let start = self.span_here();
         let mut lhs = self.parse_unary()?;
         loop {
             let k = self.peek().kind;
@@ -662,7 +671,7 @@ impl Parser {
                 } else {
                     None // 开区间，如 range(0..)
                 };
-                lhs = Expr::Range { from: Box::new(lhs), to, inclusive };
+                lhs = Expr::Range { from: Box::new(lhs), to, inclusive, span: start };
                 continue;
             }
             let (op, prec): (BinOp, u8) = match k {
@@ -686,7 +695,7 @@ impl Parser {
             self.bump();
             // cmp 不可链：右操作数以 prec+1 起解析
             let rhs = self.parse_binary(prec + 1)?;
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), span: start };
             if matches!(
                 self.peek().kind,
                 Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge
@@ -721,8 +730,9 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
         if self.at(Tk::Minus) {
+            let sp = self.span_here();
             self.bump();
-            Ok(Expr::UnaryNeg(Box::new(self.parse_unary()?)))
+            Ok(Expr::UnaryNeg { inner: Box::new(self.parse_unary()?), span: sp })
         } else {
             self.parse_postfix()
         }
@@ -731,6 +741,7 @@ impl Parser {
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let mut e = self.parse_primary()?;
         loop {
+            let sp = self.span_here();
             match self.peek().kind {
                 Tk::Dot => {
                     self.bump();
@@ -751,7 +762,7 @@ impl Parser {
                     if self.eat(Tk::LParen) {
                         let args = self.parse_args()?;
                         self.expect(Tk::RParen)?;
-                        e = Expr::Method { recv: Box::new(e), name, type_args, args };
+                        e = Expr::Method { recv: Box::new(e), name, type_args, args, span: sp };
                     } else {
                         if !type_args.is_empty() {
                             return Err(self.err_code(
@@ -759,24 +770,24 @@ impl Parser {
                                 "泛型方法必须带调用括号，如 .as[Tensor]()；若为字段访问请去掉 [T]",
                             ));
                         }
-                        e = Expr::Field { recv: Box::new(e), name };
+                        e = Expr::Field { recv: Box::new(e), name, span: sp };
                     }
                 }
                 Tk::LParen => {
                     self.bump(); // 吃掉 '('，parse_args 从第一个实参开始
                     let args = self.parse_args()?;
                     self.expect(Tk::RParen)?;
-                    e = Expr::Call { callee: Box::new(e), args };
+                    e = Expr::Call { callee: Box::new(e), args, span: sp };
                 }
                 Tk::LBracket => {
                     self.bump();
                     let idx = self.parse_expr()?;
                     self.expect(Tk::RBracket)?;
-                    e = Expr::Index { recv: Box::new(e), idx: Box::new(idx) };
+                    e = Expr::Index { recv: Box::new(e), idx: Box::new(idx), span: sp };
                 }
                 Tk::Question => {
                     self.bump();
-                    e = Expr::Question(Box::new(e));
+                    e = Expr::Question { inner: Box::new(e), span: sp };
                 }
                 _ => break,
             }
@@ -855,13 +866,14 @@ impl Parser {
             Tk::Fn => self.parse_closure(),
             Tk::Match => self.parse_match(),
             Tk::Spawn => {
+                let sp = self.span_here();
                 self.bump();
                 let target = if self.at(Tk::Fn) {
                     self.parse_closure()?
                 } else {
                     self.parse_postfix()?
                 };
-                Ok(Expr::Spawn(Box::new(target)))
+                Ok(Expr::Spawn { inner: Box::new(target), span: sp })
             }
             _ => Err(self.err_here("此处应为表达式")),
         }
@@ -903,6 +915,7 @@ impl Parser {
 
     /// match 表达式（规格 §7.4）
     fn parse_match(&mut self) -> Result<Expr, ParseError> {
+        let sp = self.span_here();
         self.expect(Tk::Match)?;
         let scrutinee = self.parse_binary(1)?;
         self.expect(Tk::Colon)?;
@@ -919,13 +932,14 @@ impl Parser {
             let body = if self.eat(Tk::FatArrow) {
                 // 臂内表达式允许 return（规格修订 #4）
                 if self.at(Tk::Return) {
+                    let rsp = self.span_here();
                     self.bump();
                     let value = if matches!(self.peek().kind, Tk::Newline | Tk::Dedent) {
                         None
                     } else {
                         Some(Box::new(self.parse_binary(1)?))
                     };
-                    MatchBody::Expr(Expr::Return(value))
+                    MatchBody::Expr(Expr::Return { value, span: rsp })
                 } else {
                     MatchBody::Expr(self.parse_binary(1)?)
                 }
@@ -935,11 +949,12 @@ impl Parser {
             };
             arms.push(MatchArm { pat, body });
         }
-        Ok(Expr::Match { scrutinee: Box::new(scrutinee), arms })
+        Ok(Expr::Match { scrutinee: Box::new(scrutinee), arms, span: sp })
     }
 
     /// 闭包（v0.1：空体或单表达式体；多语句体见规格修订 #3）
     fn parse_closure(&mut self) -> Result<Expr, ParseError> {
+        let sp = self.span_here();
         self.expect(Tk::Fn)?;
         self.expect(Tk::LParen)?;
         let mut params = Vec::new();
@@ -962,7 +977,7 @@ impl Parser {
         }
         self.expect(Tk::LBrace)?;
         if self.eat(Tk::RBrace) {
-            return Ok(Expr::Closure { params, body: Block { stmts: vec![], tail: None } });
+            return Ok(Expr::Closure { params, body: Block { stmts: vec![], tail: None }, span: sp });
         }
         if matches!(
             self.peek().kind,
@@ -976,7 +991,7 @@ impl Parser {
         }
         let tail = self.parse_binary(1)?;
         self.expect(Tk::RBrace)?;
-        Ok(Expr::Closure { params, body: Block { stmts: vec![], tail: Some(Box::new(tail)) } })
+        Ok(Expr::Closure { params, body: Block { stmts: vec![], tail: Some(Box::new(tail)) }, span: sp })
     }
 
     /// 字符串插值切分：`"user {id} done"` → [Lit("user "), Interp(id), Lit(" done")]
@@ -1043,7 +1058,7 @@ mod tests {
             _ => panic!("应为 fn"),
         };
         match &f.body.stmts[0] {
-            Stmt::Let { value: Expr::Closure { params, body }, .. } => {
+            Stmt::Let { value: Expr::Closure { params, body, .. }, .. } => {
                 assert_eq!(params, &["p".to_string()]);
                 assert!(body.tail.is_some());
             }
@@ -1083,11 +1098,14 @@ mod tests {
             _ => panic!("应为 fn"),
         };
         let s = match &f.body.stmts[0] {
-            Stmt::Expr(Expr::Call { args, .. }) => match &args[0].value {
-                Expr::Str(parts) => parts.clone(),
-                _ => panic!("应为 Str"),
+            Stmt::Expr(e, _) => match e {
+                Expr::Call { args, .. } => match &args[0].value {
+                    Expr::Str(parts) => parts.clone(),
+                    _ => panic!("应为 Str"),
+                },
+                _ => panic!("应为调用"),
             },
-            _ => panic!("应为调用"),
+            _ => panic!("应为表达式语句"),
         };
         assert_eq!(s.len(), 4); // Interp, Lit(" ok, "), Interp, Lit(" failed")
     }
@@ -1108,7 +1126,7 @@ fn status(self) -> Status:
             _ => panic!("应为 fn"),
         };
         match &f.body.stmts[0] {
-            Stmt::Return(Some(e)) => match e.as_ref() {
+            Stmt::Return(Some(e), _) => match e.as_ref() {
                 Expr::Match { arms, .. } => {
                     assert_eq!(arms.len(), 2);
                     assert!(matches!(arms[0].body, MatchBody::Expr(_)));

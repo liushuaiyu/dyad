@@ -33,6 +33,37 @@ fn builtin_ctor(name: &str) -> Option<(usize, &'static str)> {
     }
 }
 
+/// 带位置的 Expr 变体 → span；未接入 span 的变体（字面量/路径等）返回 ZERO_SPAN
+fn expr_span(e: &Expr) -> Span {
+    match e {
+        Expr::Field { span, .. }
+        | Expr::Method { span, .. }
+        | Expr::Call { span, .. }
+        | Expr::Index { span, .. }
+        | Expr::Question { span, .. }
+        | Expr::UnaryNeg { span, .. }
+        | Expr::Binary { span, .. }
+        | Expr::Range { span, .. }
+        | Expr::Match { span, .. }
+        | Expr::Closure { span, .. }
+        | Expr::Spawn { span, .. }
+        | Expr::Return { span, .. } => *span,
+        _ => ZERO_SPAN,
+    }
+}
+
+/// 语句 span（check_stmt 采集点）
+fn stmt_span(s: &Stmt) -> Span {
+    match s {
+        Stmt::Let { span, .. }
+        | Stmt::Guard { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::Assign { span, .. } => *span,
+        Stmt::Return(_, sp) | Stmt::Defer(_, sp) | Stmt::Expr(_, sp) => *sp,
+    }
+}
+
 pub struct Checker {
     pub sub: Subst,
     var_counter: u32,
@@ -59,6 +90,8 @@ pub struct Checker {
     method_index: HashMap<String, Vec<Scheme>>,
     cur_ret: Option<TyRef>,
     cur_fn: String,
+    /// 当前诊断位置：语句级 span，infer_expr 内被更内层的带 span 表达式覆盖
+    cur_span: Span,
     pub diags: Vec<Diagnostic>,
     /// 绑定日志："{函数}.{变量}" → 类型（测试与调试用，check 结束时统一解析）
     pub bindings: HashMap<String, TyRef>,
@@ -86,6 +119,7 @@ impl Checker {
             method_index: HashMap::new(),
             cur_ret: None,
             cur_fn: String::new(),
+            cur_span: ZERO_SPAN,
             diags: Vec::new(),
             bindings: HashMap::new(),
             notes: Vec::new(),
@@ -111,11 +145,12 @@ impl Checker {
     }
 
     fn report(&mut self, code: &'static str, msg: impl Into<String>) {
-        // TODO(AST span)：位置信息待 AST 携带行列后接入（Phase 1 后续项）
+        // span 来源：语句级 cur_span（check_stmt/infer_expr 维护）；
+        // AST 未接入 span 的场景保持 0:0
         self.diags.push(dyad_diagnostics::diagnostic(
             code,
-            0,
-            0,
+            self.cur_span.line,
+            self.cur_span.col,
             format!("[{}] {}", self.cur_fn, msg.into()),
         ));
     }
@@ -342,6 +377,7 @@ impl Checker {
                     self.enums.insert(e.name.clone(), variants);
                 }
                 Item::Fn(f) => {
+                    self.cur_span = f.span;
                     let sch = self.fn_scheme(f, None);
                     self.fns.insert(f.name.clone(), sch);
                 }
@@ -400,6 +436,7 @@ impl Checker {
 
     fn check_fn(&mut self, f: &FnDef, self_ty: Option<TyRef>) {
         self.cur_fn = f.name.clone();
+        self.cur_span = f.span;
         self.scopes.push(HashMap::new());
         self.mut_scopes.push(HashMap::new());
         for p in &f.params {
@@ -503,6 +540,7 @@ impl Checker {
     }
 
     fn check_stmt(&mut self, s: &Stmt) {
+        self.cur_span = stmt_span(s);
         match s {
             Stmt::Let { pat, ty, value, mutable, .. } => {
                 let vt = self.infer_expr(value);
@@ -519,7 +557,7 @@ impl Checker {
                 };
                 self.bind_pattern(pat, &vt, *mutable);
             }
-            Stmt::Guard { pat, expr, else_body } => {
+            Stmt::Guard { pat, expr, else_body, .. } => {
                 let et = self.infer_expr(expr);
                 let etr = self.resolve(&et);
                 if let Some(p) = pat {
@@ -546,7 +584,7 @@ impl Checker {
                 }
                 self.infer_block(else_body);
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, .. } => {
                 let ct = self.infer_expr(cond);
                 let ctr = self.resolve(&ct);
                 if !matches!(&*ctr, Ty::Bool | Ty::Var(_) | Ty::Unknown) {
@@ -564,7 +602,7 @@ impl Checker {
                     None => {}
                 }
             }
-            Stmt::For { pat, iter, body } => {
+            Stmt::For { pat, iter, body, .. } => {
                 let it = self.infer_expr(iter);
                 let itr = self.resolve(&it);
                 let elem = match &*itr {
@@ -579,10 +617,10 @@ impl Checker {
                 self.bind_pattern(pat, &elem, false);
                 self.infer_block(body);
             }
-            Stmt::Return(v) => {
+            Stmt::Return(v, _) => {
                 self.check_return(v.as_deref());
             }
-            Stmt::Defer(e) => {
+            Stmt::Defer(e, _) => {
                 self.infer_expr(e);
             }
             Stmt::Assign { target, value, .. } => {
@@ -592,7 +630,7 @@ impl Checker {
                     self.mismatch("赋值类型不匹配", &tt, &a);
                 }
             }
-            Stmt::Expr(e) => {
+            Stmt::Expr(e, _) => {
                 self.infer_expr(e);
             }
         }
@@ -897,6 +935,18 @@ impl Checker {
     // ── 表达式 ──────────────────────────────────────────────
 
     fn infer_expr(&mut self, e: &Expr) -> TyRef {
+        // 表达式级 span：带位置的变体提升 cur_span，让嵌套结构的诊断落在自身行
+        let saved = self.cur_span;
+        let sp = expr_span(e);
+        if sp.line != 0 {
+            self.cur_span = sp;
+        }
+        let t = self.infer_expr_inner(e);
+        self.cur_span = saved;
+        t
+    }
+
+    fn infer_expr_inner(&mut self, e: &Expr) -> TyRef {
         match e {
             Expr::Int(_) => tint(),
             Expr::Float(_) => tfloat(),
@@ -938,7 +988,7 @@ impl Checker {
                 tuple_ty(items.iter().map(|x| self.infer_expr(x)).collect())
             }
             Expr::Path(segs) => self.infer_path(segs),
-            Expr::Field { recv, name } => {
+            Expr::Field { recv, name, .. } => {
                 let rt = self.infer_expr(recv);
                 let rtr = self.resolve(&rt);
                 let field: Option<TyRef> = match &*rtr {
@@ -966,7 +1016,7 @@ impl Checker {
                     }
                 }
             }
-            Expr::Method { recv, name, type_args, args } => {
+            Expr::Method { recv, name, type_args, args, .. } => {
                 let rt = self.infer_expr(recv);
                 // Py 句柄显式下转：enc.as[Tensor]() → Result[Tensor, PyError]
                 if name == "as" && !type_args.is_empty() {
@@ -987,7 +1037,7 @@ impl Checker {
                 };
                 self.infer_method_call(&rt, name, args, recv_var)
             }
-            Expr::Call { callee, args } => match &**callee {
+            Expr::Call { callee, args, .. } => match &**callee {
                 Expr::Path(segs) => self.infer_call_path(segs, args),
                 other => {
                     let ct = self.infer_expr(other);
@@ -1010,7 +1060,7 @@ impl Checker {
                     }
                 }
             },
-            Expr::Index { recv, idx } => {
+            Expr::Index { recv, idx, .. } => {
                 let rt = self.infer_expr(recv);
                 let it = self.infer_expr(idx);
                 let rtr = self.resolve(&rt);
@@ -1034,7 +1084,7 @@ impl Checker {
                     _ => self.fresh_var(),
                 }
             }
-            Expr::Question(inner) => {
+            Expr::Question { inner, .. } => {
                 let t = self.infer_expr(inner);
                 let tr = self.resolve(&t);
                 match &*tr {
@@ -1054,7 +1104,7 @@ impl Checker {
                     }
                 }
             }
-            Expr::UnaryNeg(inner) => {
+            Expr::UnaryNeg { inner, .. } => {
                 let t = self.infer_expr(inner);
                 let tr = self.resolve(&t);
                 match &*tr {
@@ -1072,7 +1122,7 @@ impl Checker {
                     }
                 }
             }
-            Expr::Binary { op, lhs, rhs } => self.infer_binary(*op, lhs, rhs),
+            Expr::Binary { op, lhs, rhs, .. } => self.infer_binary(*op, lhs, rhs),
             Expr::Range { from, to, .. } => {
                 let f = self.infer_expr(from);
                 if let Err((a, _)) = self.sub.unify(&f, &tint()) {
@@ -1086,7 +1136,7 @@ impl Checker {
                 }
                 named("Range", vec![tint()])
             }
-            Expr::Match { scrutinee, arms } => {
+            Expr::Match { scrutinee, arms, .. } => {
                 let st = self.infer_expr(scrutinee);
                 // 穷尽性检查（D0105）：类型可判定时要求覆盖全部变体
                 let pats: Vec<&Pattern> = arms.iter().map(|a| &a.pat).collect();
@@ -1128,7 +1178,7 @@ impl Checker {
                 }
                 acc.unwrap_or_else(tunit)
             }
-            Expr::Closure { params, body } => {
+            Expr::Closure { params, body, .. } => {
                 let ps: Vec<TyRef> =
                     params.iter().map(|_| self.fresh_var()).collect();
                 // D0107：记录闭包边界，体内引用边界之外（外层）的 mut 绑定即捕获违规
@@ -1146,7 +1196,7 @@ impl Checker {
                 self.capture_base = prev_base;
                 fn_ty(ps, ret)
             }
-            Expr::Spawn(inner) => {
+            Expr::Spawn { inner, .. } => {
                 let t = self.infer_expr(inner);
                 let tr = self.resolve(&t);
                 // 任务体返回 Result[T, E] → Task[T, E]（错误交给 JoinError 承载）
@@ -1173,7 +1223,7 @@ impl Checker {
                 };
                 named("Task", vec![val, err])
             }
-            Expr::Return(v) => self.check_return(v.as_deref()),
+            Expr::Return { value, .. } => self.check_return(value.as_deref()),
         }
     }
 

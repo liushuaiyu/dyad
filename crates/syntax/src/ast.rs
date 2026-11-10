@@ -5,6 +5,16 @@
 //! - 闭包体仅支持空体或单表达式体
 //! - match 表达式臂允许 `return expr`（Expr::Return）
 
+/// 源码位置（1 起始行列）。诊断定位用；line==0 表示未知（ZERO_SPAN）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+}
+
+/// 未知位置占位（原型限制：个别未接入 span 的节点仍报 0:0）
+pub const ZERO_SPAN: Span = Span { line: 0, col: 0 };
+
 /// 顶层程序：item 序列
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -84,6 +94,7 @@ pub enum ImplTarget {
 #[derive(Debug, Clone)]
 pub struct FnDef {
     pub doc: Vec<String>,
+    pub span: Span,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<Param>,
@@ -115,30 +126,35 @@ pub enum Stmt {
         mutable: bool,
         ty: Option<Type>,
         value: Expr,
+        span: Span,
     },
     Guard {
         pat: Option<Pattern>,
         expr: Expr,
         else_body: Block,
+        span: Span,
     },
     If {
         cond: Expr,
         then: Block,
         else_: Option<ElseBranch>,
+        span: Span,
     },
     For {
         pat: Pattern,
         iter: Expr,
         body: Block,
+        span: Span,
     },
-    Return(Option<Box<Expr>>),
-    Defer(Box<Expr>),
+    Return(Option<Box<Expr>>, Span),
+    Defer(Box<Expr>, Span),
     Assign {
         target: Expr,
         op: AssignOp,
         value: Expr,
+        span: Span,
     },
-    Expr(Expr),
+    Expr(Expr, Span),
 }
 
 #[derive(Debug, Clone)]
@@ -193,24 +209,24 @@ pub enum Expr {
     Tuple(Vec<Expr>),
     /// 路径：a.b.c（无调用的点链）
     Path(Vec<String>),
-    Field { recv: Box<Expr>, name: String },
+    Field { recv: Box<Expr>, name: String, span: Span },
     /// recv.name / recv.name[T](args)
-    Method { recv: Box<Expr>, name: String, type_args: Vec<Type>, args: Vec<Arg> },
-    Call { callee: Box<Expr>, args: Vec<Arg> },
-    Index { recv: Box<Expr>, idx: Box<Expr> },
+    Method { recv: Box<Expr>, name: String, type_args: Vec<Type>, args: Vec<Arg>, span: Span },
+    Call { callee: Box<Expr>, args: Vec<Arg>, span: Span },
+    Index { recv: Box<Expr>, idx: Box<Expr>, span: Span },
     /// 后缀 ?（Result/Option 传播）
-    Question(Box<Expr>),
+    Question { inner: Box<Expr>, span: Span },
     /// 前缀 -
-    UnaryNeg(Box<Expr>),
-    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
-    Range { from: Box<Expr>, to: Option<Box<Expr>>, inclusive: bool },
-    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm> },
+    UnaryNeg { inner: Box<Expr>, span: Span },
+    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr>, span: Span },
+    Range { from: Box<Expr>, to: Option<Box<Expr>>, inclusive: bool, span: Span },
+    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm>, span: Span },
     /// fn(p) { expr }（v0.1：空体或单表达式体）
-    Closure { params: Vec<String>, body: Block },
+    Closure { params: Vec<String>, body: Block, span: Span },
     /// spawn 调用 / spawn 闭包
-    Spawn(Box<Expr>),
+    Spawn { inner: Box<Expr>, span: Span },
     /// match 表达式臂内的 return（规格修订 #4）
-    Return(Option<Box<Expr>>),
+    Return { value: Option<Box<Expr>>, span: Span },
 }
 
 #[derive(Debug, Clone)]

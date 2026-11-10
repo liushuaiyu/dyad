@@ -1,6 +1,7 @@
 //! HM 推断原型单元测试：闭包参数 / let / 泛型调用 / spawn-join / 错误报告
 
 use dyad_check::check_detailed;
+use dyad_diagnostics::Diagnostic;
 
 /// 解析 + 检查，返回（诊断, 绑定类型表, notes），解析失败 panic
 fn check_src(src: &str) -> (Vec<String>, std::collections::HashMap<String, String>, Vec<String>) {
@@ -11,6 +12,12 @@ fn check_src(src: &str) -> (Vec<String>, std::collections::HashMap<String, Strin
         bindings,
         notes,
     )
+}
+
+/// 解析 + 检查，返回完整诊断（位置断言用）
+fn check_full(src: &str) -> Vec<Diagnostic> {
+    let prog = dyad_syntax::parse(src).expect("解析失败");
+    check_detailed(&prog).0
 }
 
 #[test]
@@ -388,4 +395,54 @@ fn task_join_once_ok() {
         "fn f() -> Result[Int, JoinError[String]]:\n    let t = spawn 1\n    match t.join():\n        case Ok(n) => return Ok(n)\n        case Err(e) => return Err(e)\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
+}
+
+// ── 诊断位置（AST span）────────────────────────────────────
+
+#[test]
+fn diag_position_let_stmt() {
+    // let 类型不匹配：指向 let 语句起始（第 2 行第 5 列）
+    let ds = check_full("fn f():\n    let x: Int = \"hi\"\n");
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "D0101");
+    assert_eq!((ds[0].line, ds[0].col), (2, 5));
+}
+
+#[test]
+fn diag_position_call_arg() {
+    // 实参类型不匹配：指向第二处调用的 '('（第 3 行）
+    let ds = check_full("fn f(a: Int):\n    f(1)\n    f(\"x\")\n");
+    assert_eq!(ds.len(), 1);
+    assert_eq!((ds[0].line, ds[0].col), (3, 6));
+}
+
+#[test]
+fn diag_position_match_not_exhaustive() {
+    // match 不穷尽：指向 match 关键字（第 2 行第 12 列）
+    let ds = check_full(
+        "enum E:\n    Bad(String)\n    Good\n\nfn f(e: E) -> String:\n    return match e:\n        case Bad(m) => m\n",
+    );
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "D0105");
+    assert_eq!((ds[0].line, ds[0].col), (6, 12));
+}
+
+#[test]
+fn diag_position_fn_sig_option_stack() {
+    // T? 叠用：签名级诊断指向 fn 定义（第 1 行第 1 列）
+    let ds = check_full("fn f(o: (String?)?):\n    return\n");
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "D0106");
+    assert_eq!((ds[0].line, ds[0].col), (1, 1));
+}
+
+#[test]
+fn diag_position_join_twice() {
+    // 重复 join：指向第二次 join 的 '.'（第 4 行）
+    let ds = check_full(
+        "fn f() -> Result[Int, JoinError[String]]:\n    let t = spawn 1\n    let a = t.join()\n    let b = t.join()\n",
+    );
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "D0108");
+    assert_eq!(ds[0].line, 4);
 }
