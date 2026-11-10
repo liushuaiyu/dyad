@@ -1,0 +1,13 @@
+[package]
+name = "dyad-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad 命令行工具：dyad check 等子命令"
+
+[[bin]]
+name = "dyad"
+path = "src/main.rs"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }
+dyad-diagnostics = { path = "../diagnostics" }

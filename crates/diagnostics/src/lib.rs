@@ -1,0 +1,180 @@
+//! Dyad 结构化诊断框架 v0
+//!
+//! 定位主张 #1：错误信息必须"机器可解析 + 告诉人怎么改"。
+//! 每条诊断 = 错误码 + 严重度 + 位置 + 消息 + 修复建议（hint）。
+//! JSON 输出为手写实现，无外部依赖——供 AI Agent 程序化消费（Phase 2 接入）。
+//!
+//! 错误码表（v0.1）：
+//! | 码     | 含义                                   |
+//! |--------|----------------------------------------|
+//! | D0001  | 非法字符（含 @ 等明确不支持的语法）     |
+//! | D0002  | 字符串未闭合 / 非法转义                 |
+//! | D0003  | 制表符缩进（缩进只允许空格）            |
+//! | D0004  | 不一致的缩进（不匹配任何上级层级）      |
+//! | D0005  | 括号问题（未匹配 / 文件级未闭合）       |
+//! | D0006  | 语法错误（默认：此处应为 X）            |
+//! | D0007  | 比较运算符不可链式                      |
+//! | D0008  | 位置参数出现在命名参数之后              |
+//! | D0009  | 闭包多语句（v0.1 仅单表达式体）         |
+//! | D0010  | 块未闭合（缺 DEDENT）                   |
+//! | D0011  | 语句后应为换行                          |
+//! | D0012  | 泛型方法缺少调用括号                    |
+//! | D0013  | 字符串插值非法（未闭合 / 嵌套）         |
+
+/// 诊断严重度
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+/// 结构化诊断：一条可定位、可解析、带修复建议的错误/警告
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// 错误码，如 "D0007"
+    pub code: &'static str,
+    pub severity: Severity,
+    /// 1 起始行号
+    pub line: usize,
+    /// 1 起始列号
+    pub col: usize,
+    /// 人读消息
+    pub message: String,
+    /// "怎么改"建议
+    pub hint: &'static str,
+}
+
+impl Diagnostic {
+    /// 人读渲染：
+    /// ```text
+    /// D0007 [error] 3:9: 比较运算符不可链式
+    ///   → 用 and 显式连接：a < b and b < c
+    /// ```
+    pub fn render(&self) -> String {
+        let mut s = format!(
+            "{} [{}] {}:{}: {}",
+            self.code,
+            self.severity.as_str(),
+            self.line,
+            self.col,
+            self.message
+        );
+        if !self.hint.is_empty() {
+            s.push_str("\n  → ");
+            s.push_str(self.hint);
+        }
+        s
+    }
+
+    /// JSON 输出（手写转义，无 serde 依赖）
+    /// ```json
+    /// {"code":"D0007","severity":"error","line":3,"col":9,"message":"…","hint":"…"}
+    /// ```
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"code\":\"{}\",\"severity\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"hint\":\"{}\"}}",
+            self.code,
+            self.severity.as_str(),
+            self.line,
+            self.col,
+            json_escape(&self.message),
+            json_escape(self.hint),
+        )
+    }
+}
+
+/// JSON 字符串转义：引号、反斜杠、控制字符
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 每个错误码一条"怎么改"建议
+pub fn hint_for(code: &str) -> &'static str {
+    match code {
+        "D0001" => "Dyad 不支持此字符/语法。装饰器、宏、位运算等见规格 §9 不支持清单；如需元数据请用 doc 注释或显式声明",
+        "D0002" => "检查字符串引号是否配对；转义仅支持 \\\" 与 \\\\",
+        "D0003" => "把制表符替换为空格（建议 4 空格/层）。可运行 dyad fmt 自动修复",
+        "D0004" => "对齐到上级块的某个缩进层级；空行与纯注释行不影响缩进判定",
+        "D0005" => "检查括号是否配对；括号内可自由换行，跨语句的未闭合括号会被拒绝",
+        "D0006" => "对照规格 §3~§7 检查此处语法；若是缩进块问题，确认 ': ' 后新行缩进了 4 空格",
+        "D0007" => "拆成两个比较并用 and 连接，如 a < b and b < c",
+        "D0008" => "把位置参数移到命名参数之前，或将它改为命名参数",
+        "D0009" => "v0.1 闭包仅支持空体或单表达式体；多语句逻辑请提取为具名函数，或改用语句块语法",
+        "D0010" => "块以缩进开始就得以缩进结束；检查是否有行缩进不一致导致 DEDENT 缺失",
+        "D0011" => "一行一条语句；拆到下一行，或用分号语义之外的换行结束本语句",
+        "D0012" => "泛型方法必须调用：写成 .as[Tensor]()；若要访问字段请去掉 [T]",
+        "D0013" => "插值内不允许嵌套 '{'、引号或换行；先计算再拼接，如 \"x=\" + str(v)",
+        _ => "详见 docs/语法规格_EBNF_v0.1.md",
+    }
+}
+
+/// 便捷构造：按码生成完整诊断
+pub fn diagnostic(
+    code: &'static str,
+    line: usize,
+    col: usize,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic {
+        code,
+        severity: Severity::Error,
+        line,
+        col,
+        message: message.into(),
+        hint: hint_for(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_includes_code_position_hint() {
+        let d = diagnostic("D0007", 3, 9, "比较运算符不可链式");
+        let s = d.render();
+        assert!(s.starts_with("D0007 [error] 3:9: 比较运算符不可链式"));
+        assert!(s.contains("→ 拆成两个比较"));
+    }
+
+    #[test]
+    fn json_escapes_quotes_and_newline() {
+        let d = diagnostic("D0006", 1, 1, "此处应为 \"}\"，实际是 '\n'");
+        let j = d.to_json();
+        assert!(j.starts_with("{\"code\":\"D0006\""));
+        assert!(j.contains("\\\"}\\\""));
+        assert!(j.contains("\\n"));
+        // 冒烟：能被 JSON 结构粗校验（首尾花括号、字段齐备）
+        for key in ["\"code\"", "\"severity\"", "\"line\"", "\"col\"", "\"message\"", "\"hint\""] {
+            assert!(j.contains(key), "缺字段 {key}");
+        }
+    }
+
+    #[test]
+    fn every_documented_code_has_hint() {
+        for code in ["D0001", "D0002", "D0003", "D0004", "D0005", "D0006", "D0007", "D0008", "D0009", "D0010", "D0011", "D0012", "D0013"] {
+            assert!(!hint_for(code).is_empty(), "{code} 缺 hint");
+        }
+    }
+}

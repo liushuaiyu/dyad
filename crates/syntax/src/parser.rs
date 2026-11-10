@@ -9,20 +9,28 @@ use crate::token::{Tk, Token};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
+    /// 错误码（dyad-diagnostics 错误码表，如 "D0007"）
+    pub code: &'static str,
     pub line: usize,
     pub col: usize,
     pub msg: String,
 }
 
+impl ParseError {
+    pub fn to_diagnostic(&self) -> dyad_diagnostics::Diagnostic {
+        dyad_diagnostics::diagnostic(self.code, self.line, self.col, self.msg.clone())
+    }
+}
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "语法错误 {}:{}: {}", self.line, self.col, self.msg)
+        write!(f, "[{}] 语法错误 {}:{}: {}", self.code, self.line, self.col, self.msg)
     }
 }
 
 impl From<crate::lexer::LexError> for ParseError {
     fn from(e: crate::lexer::LexError) -> Self {
-        ParseError { line: e.line, col: e.col, msg: e.msg }
+        ParseError { code: e.code, line: e.line, col: e.col, msg: e.msg }
     }
 }
 
@@ -88,6 +96,7 @@ impl Parser {
         } else {
             let t = self.peek();
             Err(ParseError {
+                code: "D0006",
                 line: t.line,
                 col: t.col,
                 msg: format!("此处应为 {:?}，实际是 '{}'", k, t.text),
@@ -96,8 +105,12 @@ impl Parser {
     }
 
     fn err_here(&self, msg: impl Into<String>) -> ParseError {
+        self.err_code("D0006", msg)
+    }
+
+    fn err_code(&self, code: &'static str, msg: impl Into<String>) -> ParseError {
         let t = self.peek();
-        ParseError { line: t.line, col: t.col, msg: msg.into() }
+        ParseError { code, line: t.line, col: t.col, msg: msg.into() }
     }
 
     fn skip_newlines(&mut self) {
@@ -124,7 +137,7 @@ impl Parser {
         if matches!(self.peek().kind, Tk::Dedent | Tk::Eof) {
             return Ok(());
         }
-        Err(self.err_here("语句后应为换行"))
+        Err(self.err_code("D0011", "语句后应为换行"))
     }
 
     /// `:` NEWLINE INDENT <elem>* DEDENT，元素由 f 解析（不吞换行）
@@ -163,7 +176,7 @@ impl Parser {
                 break;
             }
             if self.at(Tk::Eof) {
-                return Err(self.err_here("块未闭合：缺少对应的 DEDENT（缩进不一致？）"));
+                return Err(self.err_code("D0010", "块未闭合：缺少对应的 DEDENT（缩进不一致？）"));
             }
             stmts.push(self.parse_stmt()?);
         }
@@ -678,7 +691,8 @@ impl Parser {
                 self.peek().kind,
                 Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge
             ) {
-                return Err(self.err_here(
+                return Err(self.err_code(
+                    "D0007",
                     "比较运算符不可链式（如 a < b < c）；请用 and 显式连接",
                 ));
             }
@@ -740,7 +754,8 @@ impl Parser {
                         e = Expr::Method { recv: Box::new(e), name, type_args, args };
                     } else {
                         if !type_args.is_empty() {
-                            return Err(self.err_here(
+                            return Err(self.err_code(
+                                "D0012",
                                 "泛型方法必须带调用括号，如 .as[Tensor]()；若为字段访问请去掉 [T]",
                             ));
                         }
@@ -871,7 +886,10 @@ impl Parser {
                 args.push(Arg { name: Some(name), value });
             } else {
                 if seen_named {
-                    return Err(self.err_here("位置参数不能出现在命名参数之后；请调整参数顺序"));
+                    return Err(self.err_code(
+                        "D0008",
+                        "位置参数不能出现在命名参数之后；请调整参数顺序",
+                    ));
                 }
                 let value = self.parse_expr()?;
                 args.push(Arg { name: None, value });
@@ -950,7 +968,8 @@ impl Parser {
             self.peek().kind,
             Tk::Let | Tk::Guard | Tk::If | Tk::For | Tk::Return | Tk::Defer
         ) {
-            return Err(self.err_here(
+            return Err(self.err_code(
+                "D0009",
                 "闭包体 v0.1 仅支持空体或单表达式体（{ } 内不支持多语句）；\
                  需要多语句请用具名函数或提取函数",
             ));
@@ -976,11 +995,11 @@ impl Parser {
                     j += 1;
                 }
                 if j >= bytes.len() {
-                    return Err(ParseError { line: self.peek().line, col: self.peek().col, msg: "字符串插值未闭合：缺少 '}'".into() });
+                    return Err(ParseError { code: "D0013", line: self.peek().line, col: self.peek().col, msg: "字符串插值未闭合：缺少 '}'".into() });
                 }
                 let inner = &raw[i + 1..j];
                 if inner.contains('{') || inner.contains('"') || inner.contains('\n') {
-                    return Err(ParseError { line: self.peek().line, col: self.peek().col, msg: "插值内不允许嵌套花括号、字符串或换行".into() });
+                    return Err(ParseError { code: "D0013", line: self.peek().line, col: self.peek().col, msg: "插值内不允许嵌套花括号、字符串或换行".into() });
                 }
                 let expr = interp_expr(inner)?;
                 parts.push(StrPart::Interp(Box::new(expr)));

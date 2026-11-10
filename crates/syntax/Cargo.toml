@@ -5,3 +5,4 @@ edition = "2021"
 description = "Dyad 语言前端：lexer / parser / AST"
 
 [dependencies]
+dyad-diagnostics = { path = "../diagnostics" }

@@ -11,14 +11,22 @@ use crate::token::{Tk, Token};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LexError {
+    /// 错误码（dyad-diagnostics 错误码表，如 "D0002"）
+    pub code: &'static str,
     pub line: usize,
     pub col: usize,
     pub msg: String,
 }
 
+impl LexError {
+    pub fn to_diagnostic(&self) -> dyad_diagnostics::Diagnostic {
+        dyad_diagnostics::diagnostic(self.code, self.line, self.col, self.msg.clone())
+    }
+}
+
 impl std::fmt::Display for LexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "词法错误 {}:{}: {}", self.line, self.col, self.msg)
+        write!(f, "[{}] 词法错误 {}:{}: {}", self.code, self.line, self.col, self.msg)
     }
 }
 
@@ -106,8 +114,8 @@ impl<'a> Lexer<'a> {
         self.out.push(Token { kind, text: text.into(), line, col });
     }
 
-    fn err(&self, msg: impl Into<String>) -> LexError {
-        LexError { line: self.line, col: self.col, msg: msg.into() }
+    fn err(&self, code: &'static str, msg: impl Into<String>) -> LexError {
+        LexError { code, line: self.line, col: self.col, msg: msg.into() }
     }
 
     // ── 主循环 ──────────────────────────────────────────────
@@ -138,7 +146,7 @@ impl<'a> Lexer<'a> {
             w += 1;
         }
         if self.peek() == Some(b'\t') {
-            return Err(self.err("缩进只允许空格，不允许制表符"));
+            return Err(self.err("D0003", "缩进只允许空格，不允许制表符"));
         }
 
         match self.peek() {
@@ -201,7 +209,7 @@ impl<'a> Lexer<'a> {
                 self.emit(Tk::Dedent, "", self.line, 1);
             }
             if *self.indents.last().unwrap() != w {
-                return Err(self.err(format!(
+                return Err(self.err("D0004", format!(
                     "不一致的缩进：当前 {w} 空格，不匹配任何上级缩进层级"
                 )));
             }
@@ -234,7 +242,7 @@ impl<'a> Lexer<'a> {
                 self.bump();
             }
 
-            b'\t' => return Err(self.err("行内不允许制表符")),
+            b'\t' => return Err(self.err("D0003", "行内不允许制表符")),
 
             // 行中注释（文档注释只在行首由 handle_bol 处理）
             b'#' => {
@@ -304,7 +312,9 @@ impl<'a> Lexer<'a> {
         let s = self.i;
         loop {
             match self.peek() {
-                None | Some(b'\n') | Some(b'\r') => return Err(self.err("字符串未闭合")),
+                None | Some(b'\n') | Some(b'\r') => {
+                    return Err(self.err("D0002", "字符串未闭合"))
+                }
                 Some(b'"') => {
                     let text = self.text_from(s);
                     self.bump(); // 闭引号
@@ -317,7 +327,7 @@ impl<'a> Lexer<'a> {
                         Some(b'"') | Some(b'\\') => {
                             self.bump();
                         }
-                        _ => return Err(self.err("非法转义（v0.1 仅支持 \\\" 与 \\\\）")),
+                        _ => return Err(self.err("D0002", "非法转义（v0.1 仅支持 \\\" 与 \\\\）")),
                     }
                 }
                 Some(_) => {
@@ -376,7 +386,7 @@ impl<'a> Lexer<'a> {
             }
             (Some(b')'), _) => {
                 if self.depth == 0 {
-                    return Err(self.err("未匹配的 ')'"));
+                    return Err(self.err("D0005", "未匹配的 ')'"));
                 }
                 self.depth -= 1;
                 (Tk::RParen, 1)
@@ -387,7 +397,7 @@ impl<'a> Lexer<'a> {
             }
             (Some(b']'), _) => {
                 if self.depth == 0 {
-                    return Err(self.err("未匹配的 ']'"));
+                    return Err(self.err("D0005", "未匹配的 ']'"));
                 }
                 self.depth -= 1;
                 (Tk::RBracket, 1)
@@ -398,7 +408,7 @@ impl<'a> Lexer<'a> {
             }
             (Some(b'}'), _) => {
                 if self.depth == 0 {
-                    return Err(self.err("未匹配的 '}'"));
+                    return Err(self.err("D0005", "未匹配的 '}'"));
                 }
                 self.depth -= 1;
                 (Tk::RBrace, 1)
@@ -408,7 +418,7 @@ impl<'a> Lexer<'a> {
             (Some(b','), _) => (Tk::Comma, 1),
             (Some(b'.'), _) => (Tk::Dot, 1),
 
-            (Some(ch), _) => return Err(self.err(format!("非法字符 '{}'", ch as char))),
+            (Some(ch), _) => return Err(self.err("D0001", format!("非法字符 '{}'", ch as char))),
             (None, _) => unreachable!(),
         };
         for _ in 0..n {
@@ -422,7 +432,7 @@ impl<'a> Lexer<'a> {
     /// EOF 收尾：补 NEWLINE、逐级 DEDENT、发射 EOF
     fn finish(&mut self) -> Result<(), LexError> {
         if self.depth != 0 {
-            return Err(self.err("存在未闭合的括号"));
+            return Err(self.err("D0005", "存在未闭合的括号"));
         }
         if !self.at_bol && self.peek().is_none() {
             let (l, c) = (self.line, self.col);
