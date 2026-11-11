@@ -2,6 +2,9 @@
 /target/
 Cargo.lock
 
+# Python 产物
+__pycache__/
+
 # 编辑器
 .vscode/
 .idea/
