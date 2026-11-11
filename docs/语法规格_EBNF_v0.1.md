@@ -86,7 +86,7 @@ use_decl   = "use" use_path [ "as" IDENT ]               (* use py.torch as torc
 use_path   = path_seg { "." path_seg } ;
 path_seg   = IDENT ;    (* 首段为 "py" 时整条路径按 FFI 解析，类型来自 .dyi 接口文件 *)
 
-(* ── 结构体 + must 约束（决策 #4） ─────────────────────── *)
+(* ── 结构体 + must 约束（决策 #4；挂载点扩展见 RFC-0001 定案：参数=前置/返回=后置） ── *)
 struct_def = "struct" IDENT ":" INDENT field { NEWLINE field } DEDENT ;
 field      = IDENT ":" type [ "must" constraint { "," constraint } ] ;
 constraint = path [ "(" arg { "," arg } ")" ] ;   (* len(1..=50) / fs.exists / one_of("cpu","cuda") *)
@@ -101,11 +101,13 @@ impl_target= IDENT [ type_args ]                      (* 固有方法   impl Api
            | "From" "[" type "]" "for" IDENT ;        (* 转换       impl From[PyError] for PipelineError: *)
                                                         (* v0.1 仅内建 trait From 可实现；自定义 trait 见待定项 *)
 
-(* ── 函数（决策：具名函数与闭包同一 fn 关键字） ────────── *)
-fn_def     = "fn" IDENT [ type_params ] "(" params ")" [ "->" type ] block ;
+(* ── 函数（决策：具名函数与闭包同一 fn 关键字；参数/返回 must 见 RFC-0001 定案） ── *)
+fn_def     = "fn" IDENT [ type_params ] "(" params ")" [ "->" type [ "must" constraint { "," constraint } ] ] block ;
 params     = [ param { "," param } ] [","] ;
 param      = "self"                        (* impl 方法首参，隐式类型 *)
-           | IDENT ":" type [ "=" expr ] ; (* 默认值参数 → 路由 query 映射（示例 1 决策 #15） *)
+           | IDENT ":" type [ "must" constraint { "," constraint } ] [ "=" expr ] ;
+           (* 参数 must 续接逗号仅按约束形态识别（Ident"(" 或 Ident"."），
+              否则 ',' 视为参数分隔符；多约束与下一参数共存时建议换行或单约束 *)
 type_params= "[" IDENT { "," IDENT } "]" ; (* 泛型界（where/must bound）为待定项，v0.1 不解析 *)
 ```
 
@@ -279,7 +281,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 2. `guard let` vs 统一 `?` + From[Option]
 3. `or` 双语义是否拆分（Bool 布尔 / Option 回退 → 可能引入 `orelse`）
 4. `must` 约束 std 函数清单与自定义约束
-5. `.dyi` 接口文件语法规格、stub 缓存与版本锁定
+5. ~~`.dyi` 接口文件语法规格、stub 缓存与版本锁定~~ **已销号**：v0 语法定稿见《接口文件_dyi_v0.md》（stub 缓存与版本锁定延后到 v0.2）
 6. 大数组零拷贝（buffer protocol / DLPack）
 7. `Mutex[T]` 借用语义（v0.2，先 Channel）
 8. `Channel[T]` 与 `select`（示例 4）
@@ -307,3 +309,4 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 | 4 | §7.4 match 表达式臂的 `=> expr` 允许 `return expr`（作为臂内表达式） | 示例 3 使用（`case Err(Elapsed()) => return Err(...)`） |
 | 5 | 示例 2/3 的 `var` 写法统一为 `let mut`（决策 #21） | 文档笔误，`var` 从未是语言关键字 |
 | 6 | postfix 方法名允许保留字 `as`（仅当后跟 `[`，即 `.as[T]()` 下转语法） | 示例 2 使用；`as` 在此充当泛型方法名，其余语境仍是保留字 |
+| 7 | 新增 `use py.<模块> [as 别名]`（v0.1.2，FFI）：`.dyi` 接口文件语法见《接口文件_dyi_v0.md》，诊断码 D0111 | PyO3 FFI 落地（决策 #10 销号、#16~#19） |

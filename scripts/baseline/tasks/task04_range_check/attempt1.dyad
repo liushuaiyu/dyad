@@ -1,0 +1,6 @@
+## 范围检查
+fn in_range(n: Int) -> Bool:
+    return 0 < n < 100
+
+fn main():
+    log.info("in_range={in_range(50)}")

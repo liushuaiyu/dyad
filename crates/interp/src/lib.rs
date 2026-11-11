@@ -4,7 +4,9 @@
 //! 并发（绿色线程调度、join 超时）待字节码 VM 阶段补齐。
 
 mod interp;
+pub mod py;
 mod value;
 
-pub use interp::{Flow, Interp, RunOutcome, SnippetOut};
-pub use value::{display, Value};
+pub use interp::{value_eq, wildcard_match, Flow, Interp, RunOutcome, SnippetOut};
+pub use interp::{apply_binop, csv_read_rows, num_cmp, require_args, unwrap_err};
+pub use value::{display, Value, VmClosureVal};

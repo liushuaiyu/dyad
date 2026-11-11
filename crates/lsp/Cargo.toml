@@ -1,0 +1,12 @@
+[package]
+name = "dyad-lsp"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad LSP 原型：诊断推送 / 悬停 / 跳转定义（tower-lsp，stdio）"
+
+[dependencies]
+tower-lsp = "0.20"
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "io-std", "macros"] }
+dyad-syntax = { path = "../syntax" }
+dyad-diagnostics = { path = "../diagnostics" }
+dyad-check = { path = "../check" }

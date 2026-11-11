@@ -1,0 +1,13 @@
+## 状态机 match
+enum Status:
+    Idle
+    Running
+    Done
+
+fn label(s: Status) -> String:
+    return match s:
+        case Idle => "待机"
+        case Running => "运行中"
+
+fn main():
+    log.info(label(Status.Idle))

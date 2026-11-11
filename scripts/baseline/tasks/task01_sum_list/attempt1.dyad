@@ -1,0 +1,10 @@
+## 列表求和
+fn sum(xs: List[Int]) -> Int:
+    let mut total = 0
+    for x in xs:
+        total += x
+    return total
+
+fn main():
+    let xs = [1, 2, 3, 4]
+    log.info("sum={sum(xs)}")

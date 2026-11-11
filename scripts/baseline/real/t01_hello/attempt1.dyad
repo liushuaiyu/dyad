@@ -1,0 +1,2 @@
+fn main():
+    log.info("hello, Dyad")

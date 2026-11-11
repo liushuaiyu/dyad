@@ -1,0 +1,141 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Dyad",
+  "scopeName": "source.dyad",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#durations"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#annotations"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.dyad",
+          "match": "^\\s*##.*$"
+        },
+        {
+          "name": "comment.line.double-slash.dyad",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.dyad",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.dyad",
+              "match": "\\\\[\"\\\\]"
+            },
+            {
+              "name": "meta.interpolation.dyad",
+              "match": "\\{[^{}]*\\}",
+              "captures": {
+                "0": {
+                  "patterns": [
+                    {
+                      "include": "source.dyad"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.dyad",
+          "match": "\\b(if|else|return|match|case|guard|defer|for|in|spawn)\\b"
+        },
+        {
+          "name": "keyword.declaration.dyad",
+          "match": "\\b(fn|struct|enum|impl|use|let|mut|as|and|or|self|must)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.dyad",
+          "match": "\\?|->|\\.\\.|\\.=|="
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.dyad",
+          "match": "\\b(true|false|None|Ok|Err|Some|Failed|Elapsed|Cancelled)\\b"
+        }
+      ]
+    },
+    "durations": {
+      "patterns": [
+        {
+          "name": "constant.numeric.duration.dyad",
+          "match": "\\b\\d+(\\.\\d+)?(ms|us|ns|s|m|h)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.dyad",
+          "match": "\\b\\d+\\.\\d+\\b|\\b\\d+\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.dyad",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        },
+        {
+          "name": "entity.name.function.dyad",
+          "match": "\\b(fn\\s+)([a-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.dyad"
+            },
+            "2": {
+              "name": "entity.name.function.dyad"
+            }
+          }
+        }
+      ]
+    },
+    "annotations": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.dyad",
+          "match": "\\b(log|env|fs|http|json|csv|str)\\b(\\.[a-zA-Z_][A-Za-z0-9_]*)?"
+        }
+      ]
+    }
+  }
+}

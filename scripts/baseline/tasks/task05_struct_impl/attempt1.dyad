@@ -1,0 +1,12 @@
+## 结构体与方法
+struct Point:
+    x: Int
+    y: Int
+
+impl Point:
+    fn dist2(self) -> Int:
+        return self.x * self.x + self.y * self.y
+
+fn main():
+    let p = Point(x: 3, y: 4)
+    log.info("d2={p.dist2()}")

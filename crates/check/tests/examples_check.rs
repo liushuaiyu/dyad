@@ -1,11 +1,18 @@
 //! 三示例类型检查冒烟测试：零类型诊断 + 关键推断断言
 
-use dyad_check::check_detailed;
+use dyad_check::check_detailed_with_dyi;
+use dyad_syntax::dyi::DyiRegistry;
+use std::path::Path;
+
+fn examples_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("examples")
+}
 
 fn check_file(path: &str) -> (Vec<String>, std::collections::HashMap<String, String>, Vec<String>) {
     let src = std::fs::read_to_string(path).expect("读取示例失败");
     let prog = dyad_syntax::parse(&src).expect("解析失败");
-    let (diags, bindings, notes) = check_detailed(&prog);
+    let dyi = DyiRegistry::load_dir(&examples_dir()).unwrap();
+    let (diags, bindings, notes) = check_detailed_with_dyi(&prog, &dyi);
     (
         diags.iter().map(|d| format!("{} {}", d.code, d.message)).collect(),
         bindings,

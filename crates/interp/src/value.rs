@@ -35,12 +35,17 @@ pub enum Value {
         payload: Vec<Value>,
     },
     Closure(Rc<ClosureVal>),
+    /// 字节码 VM 闭包（dyad-vm 专用：code object 下标 + 捕获快照；解释器不构造）
+    VmClosure(Rc<VmClosureVal>),
     /// 顶层具名函数的引用（可传递、可调用）
     FnRef(String),
     /// 顺序语义：任务已求值完成，直接持有结果
     Task(Box<Value>),
     Semaphore(i32),
     Permit,
+    /// Python FFI 不透明句柄（决策 #18）：use py.<模块> 导入的模块 / 类 / 对象
+    /// （Rc 包装：pyo3 0.27 的 Py<T> 无条件 Clone 已移除，克隆走引用计数）
+    PyHandle(std::rc::Rc<pyo3::Py<pyo3::PyAny>>),
 }
 
 /// 闭包：参数 + 单表达式体 + 定义时的作用域快照（仅可捕获不可变绑定，快照共享 Rc）
@@ -49,6 +54,13 @@ pub struct ClosureVal {
     pub params: Vec<String>,
     pub body: Block,
     pub env: Vec<HashMap<String, Value>>,
+}
+
+/// VM 闭包：定义处 code object 下标 + 捕获值快照（槽位序）
+#[derive(Debug)]
+pub struct VmClosureVal {
+    pub code_idx: u32,
+    pub captures: Vec<Value>,
 }
 
 impl Value {
@@ -160,6 +172,12 @@ pub fn display(v: &Value) -> String {
             format!("{}{}{}{}", from, if *inc { "..=" } else { ".." }, to, "")
         }
         Value::Struct(name, fields) => {
+            // PyError（FFI 异常收敛值，决策 #19）→ "类型: 消息"
+            if name == "PyError" {
+                if let Some(s) = crate::py::py_error_display(v) {
+                    return s;
+                }
+            }
             let inner: Vec<String> = fields
                 .borrow()
                 .iter()
@@ -175,9 +193,10 @@ pub fn display(v: &Value) -> String {
                 format!("{variant}({})", inner.join(", "))
             }
         }
-        Value::Closure(_) | Value::FnRef(_) => "<fn>".into(),
+        Value::Closure(_) | Value::FnRef(_) | Value::VmClosure(_) => "<fn>".into(),
         Value::Task(_) => "<task>".into(),
         Value::Semaphore(n) => format!("Semaphore({n})"),
         Value::Permit => "<permit>".into(),
+        Value::PyHandle(_) => crate::py::repr_display(v),
     }
 }

@@ -4,6 +4,8 @@ use std.env
 use std.fs
 use std.concurrent.{Task, Semaphore, JoinError}
 use std.log
+use infer.{Config, Label, PipelineError, Summary, run_pipeline}
+# ↑ 示例 2 的声明（v0 无模块系统：use 行标注外部依赖，类型检查按外部符号宽容）
 
 ## 错误可嵌套：本例错误 = 超时 | 示例 2 的管线错误
 enum JobError:
@@ -67,9 +69,13 @@ fn main():
             case Ok(labels):
                 ok_files  += 1
                 ok_labels += labels.len()
-            case Err(e):
-                failed.push("{path}: {e.message()}")
+            case Err(Failed(err)):
+                failed.push("{path}: {err.message()}")
                 log.warn("file failed, continuing: {path}")
+            case Err(Elapsed):
+                failed.push("{path}: timeout")
+            case Err(Cancelled):
+                failed.push("{path}: cancelled")
 
     let summary = Summary(ok: ok_files, failed: failed.len(), labels: ok_labels)
     log.info("{summary.ok} ok, {summary.failed} failed, {summary.labels} labels")

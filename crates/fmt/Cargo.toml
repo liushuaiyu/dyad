@@ -1,0 +1,8 @@
+[package]
+name = "dyad-fmt"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad 格式化器：AST → 规范文本渲染器（幂等）"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }

@@ -8,7 +8,7 @@
 //!   无真实并发与 Elapsed 路径
 //! - `exit()` 直接终止，帧内 defer 仍按 LIFO 执行
 //! - List/Map/Struct 内部可变：`push` 等作用于共享底层数据（Python 式）
-//! - 方法调用仅支持位置实参；命名实参用于 struct 字面量与具名函数
+//! - 方法调用：impl 方法支持命名实参（按签名绑定）；内建方法仅位置实参
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,9 +33,75 @@ pub enum Flow {
 
 type Eval = Result<Value, Flow>;
 
+/// 二元运算（VM 与解释器共用，保证语义/文案单一来源）
+pub fn apply_binop(op: BinOp, l: &Value, r: &Value) -> Eval {
+    use BinOp::*;
+    let numeric = |v: &Value| -> Option<(f64, bool)> {
+        match v {
+            Value::Int(n) => Some((*n as f64, true)),
+            Value::Float(f) => Some((*f, false)),
+            _ => None,
+        }
+    };
+    match op {
+        Add => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
+            (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
+            _ => {
+                if let (Some((a, ai)), Some((b, bi))) = (numeric(l), numeric(r)) {
+                    if ai && bi {
+                        return Ok(Value::Int(a as i64 + b as i64));
+                    }
+                    return Ok(Value::Float(a + b));
+                }
+                Err(Flow::Panic(format!(
+                    "不支持的 +：{} 与 {}",
+                    display(l),
+                    display(r)
+                )))
+            }
+        },
+        Sub | Mul | Div | Lt | Le | Gt | Ge => {
+            if let (Some((a, ai)), Some((b, bi))) = (numeric(l), numeric(r)) {
+                match op {
+                    Sub if ai && bi => return Ok(Value::Int(a as i64 - b as i64)),
+                    Mul if ai && bi => return Ok(Value::Int(a as i64 * b as i64)),
+                    Div if ai && bi => return Ok(Value::Int(a as i64 / b as i64)),
+                    Lt => return Ok(Value::Bool(a < b)),
+                    Le => return Ok(Value::Bool(a <= b)),
+                    Gt => return Ok(Value::Bool(a > b)),
+                    Ge => return Ok(Value::Bool(a >= b)),
+                    Sub | Mul | Div => return Ok(Value::Float(a - b)),
+                    _ => {}
+                }
+            }
+            if let (Value::Str(a), Value::Str(b)) = (l, r) {
+                return Ok(Value::Bool(match op {
+                    Lt => a < b,
+                    Le => a <= b,
+                    Gt => a > b,
+                    Ge => a >= b,
+                    _ => return Err(Flow::Panic("字符串不支持算术运算".into())),
+                }));
+            }
+            Err(Flow::Panic(format!(
+                "不支持的运算：{} {:?} {}",
+                display(l),
+                op,
+                display(r)
+            )))
+        }
+        Eq | Ne => {
+            let same = value_eq(l, r);
+            Ok(Value::Bool(if op == Eq { same } else { !same }))
+        }
+        _ => Err(Flow::Panic(format!("不支持的运算符 {op:?}"))),
+    }
+}
+
 /// 未捕获错误的显示值：解包 Result Err / JoinError Failed 的载荷（E.Bad → "Bad"），
 /// None / Elapsed / Cancelled 保持变体本身
-fn unwrap_err(v: Value) -> Value {
+pub fn unwrap_err(v: Value) -> Value {
     match v {
         Value::EnumVariant { enum_name, variant, payload } => {
             if (enum_name == "Result" && variant == "Err")
@@ -52,13 +118,46 @@ fn unwrap_err(v: Value) -> Value {
     }
 }
 
+/// FFI：`?` From 转换判据——err 侧载荷的类型名（Struct 名 / 枚举名）
+fn payload_type_name(v: &Value) -> Option<String> {
+    match v {
+        Value::Struct(name, _) => Some(name.clone()),
+        Value::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
+        _ => None,
+    }
+}
+
+/// FFI：从函数返回类型提取错误类型名（Result[.., E] → E；JoinError[E] → "JoinError"）
+fn err_type_name(ret: &Option<Type>) -> Option<String> {
+    if let Some(Type::Path { path, args }) = ret {
+        match path.last().map(|s| s.as_str()) {
+            Some("Result") if args.len() == 2 => type_last_name(&args[1]),
+            Some("JoinError") if args.len() == 1 => Some("JoinError".to_string()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn type_last_name(t: &Type) -> Option<String> {
+    match t {
+        Type::Path { path, .. } => path.last().cloned(),
+        Type::Option(inner) => type_last_name(inner),
+        _ => None,
+    }
+}
+
 /// 函数调用帧：词法作用域栈 + defer 栈（LIFO）
 struct Frame {
     scopes: Vec<HashMap<String, Value>>,
     defers: Vec<Expr>,
+    /// 当前函数错误类型名（`?` 传播 From 转换判据；None = 顶层/闭包）
+    err_ty: Option<String>,
 }
 
 /// 运行结果
+#[derive(Debug)]
 pub enum RunOutcome {
     /// main 正常返回
     Done(Value),
@@ -85,8 +184,16 @@ pub struct Interp {
     methods: HashMap<String, HashMap<String, Rc<FnDef>>>,
     /// struct 名 → 字段名集合（字面量构造校验）
     structs: HashMap<String, Vec<String>>,
+    /// struct 名 → 字段名 → must 约束（定位主张 #4：契约运行时执行）
+    struct_musts: HashMap<String, HashMap<String, Vec<Constraint>>>,
     /// enum 名 → 变体 → 载荷个数（变体构造校验）
     enums: HashMap<String, Vec<(String, usize)>>,
+    /// FFI：use py.<模块> 绑定（别名 → 模块 PyHandle）
+    py_modules: HashMap<String, Value>,
+    /// FFI：.dyi 注册表（as[T]() 下转的类解析）
+    dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>,
+    /// FFI：use py 模块导入失败的延迟报告（run() 入口检查）
+    import_error: Option<String>,
     /// 函数调用帧栈；会话模式下帧 0 为持久全局帧
     frames: Vec<Frame>,
     /// log 输出记录（测试断言用；info 同时 println，warn/error 同时 eprintln）
@@ -99,11 +206,25 @@ impl Interp {
             fns: HashMap::new(),
             methods: HashMap::new(),
             structs: HashMap::new(),
+            struct_musts: HashMap::new(),
             enums: HashMap::new(),
+            py_modules: HashMap::new(),
+            dyi: std::rc::Rc::new(dyad_syntax::dyi::DyiRegistry::default()),
+            import_error: None,
             frames: Vec::new(),
             logs: Vec::new(),
         };
         it.add_program(prog);
+        it
+    }
+
+    /// 携带 .dyi 注册表构造（FFI：as[T]() 下转解析）
+    pub fn with_dyi(
+        prog: &Program,
+        dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>,
+    ) -> Self {
+        let mut it = Self::new(prog);
+        it.dyi = dyi;
         it
     }
 
@@ -113,8 +234,12 @@ impl Interp {
             fns: HashMap::new(),
             methods: HashMap::new(),
             structs: HashMap::new(),
+            struct_musts: HashMap::new(),
             enums: HashMap::new(),
-            frames: vec![Frame { scopes: vec![HashMap::new()], defers: Vec::new() }],
+            py_modules: HashMap::new(),
+            dyi: std::rc::Rc::new(dyad_syntax::dyi::DyiRegistry::default()),
+            import_error: None,
+            frames: vec![Frame { scopes: vec![HashMap::new()], defers: Vec::new(), err_ty: None }],
             logs: Vec::new(),
         }
     }
@@ -129,6 +254,16 @@ impl Interp {
                 Item::Struct(s) => {
                     self.structs
                         .insert(s.name.clone(), s.fields.iter().map(|f| f.name.clone()).collect());
+                    // 字段 must 约束（仅收集非空的，运行时在构造/赋值点执行）
+                    let mut musts: HashMap<String, Vec<Constraint>> = HashMap::new();
+                    for f in &s.fields {
+                        if !f.constraints.is_empty() {
+                            musts.insert(f.name.clone(), f.constraints.clone());
+                        }
+                    }
+                    if !musts.is_empty() {
+                        self.struct_musts.insert(s.name.clone(), musts);
+                    }
                 }
                 Item::Enum(e) => {
                     self.enums.insert(
@@ -137,10 +272,38 @@ impl Interp {
                     );
                 }
                 Item::Impl(imp) => {
-                    if let ImplTarget::Inherent { name, .. } = &imp.target {
-                        let table = self.methods.entry(name.clone()).or_default();
-                        for f in &imp.fns {
-                            table.insert(f.name.clone(), Rc::new(f.clone()));
+                    match &imp.target {
+                        ImplTarget::Inherent { name, .. } => {
+                            let table = self.methods.entry(name.clone()).or_default();
+                            for f in &imp.fns {
+                                table.insert(f.name.clone(), Rc::new(f.clone()));
+                            }
+                        }
+                        // impl From[PyError] for E：from 注册到 methods[E]["from"]，
+                        // 供 `?` 传播的 From 收敛（决策 #19）；无 self 参数
+                        ImplTarget::From { for_name, .. } => {
+                            let table = self.methods.entry(for_name.clone()).or_default();
+                            for f in &imp.fns {
+                                table.insert(f.name.clone(), Rc::new(f.clone()));
+                            }
+                        }
+                    }
+                }
+                Item::Use(u) if u.is_py && u.path.len() >= 2 => {
+                    // FFI：use py.<模块> [as 别名] → 导入模块绑定（决策 #16）
+                    let module = u.path[1..].join(".");
+                    match crate::py::import_module(&module) {
+                        Ok(v) => {
+                            let alias = u.alias.clone().unwrap_or_else(|| {
+                                u.path.last().cloned().unwrap_or_default()
+                            });
+                            self.py_modules.insert(alias, v);
+                        }
+                        Err(e) => {
+                            self.import_error = Some(format!(
+                                "导入 Python 模块 {module} 失败：{}（检查 PYTHONPATH）",
+                                crate::value::display(&e)
+                            ));
                         }
                     }
                 }
@@ -153,6 +316,9 @@ impl Interp {
 
     /// 调用 main()，返回运行结果（求值内部错误以 Err(String) 报告）
     pub fn run(&mut self) -> Result<RunOutcome, String> {
+        if let Some(e) = &self.import_error {
+            return Err(e.clone());
+        }
         let main = self
             .fns
             .get("main")
@@ -460,11 +626,29 @@ impl Interp {
     /// 赋值目标：变量名 / 字段 / 下标
     fn assign_to(&mut self, target: &Expr, v: Value) -> Eval {
         match target {
-            Expr::Path(segs) if segs.len() == 1 => self.assign_name(&segs[0], v),
+            Expr::Path { segs, .. } if segs.len() == 1 => self.assign_name(&segs[0], v),
+            Expr::Path { segs, .. } => {
+                // 点链并入 Path：c.n 是对路径前缀接收者（eval_path 字段链）的末段字段赋值
+                let r = self.eval_path(&segs[..segs.len() - 1])?;
+                match r {
+                    Value::Struct(sname, fields) => {
+                        // 字段赋值同样过 must 约束（先校验后写入）
+                        self.check_field_musts(&sname, segs.last().unwrap(), &v)?;
+                        fields.borrow_mut().insert(segs.last().unwrap().clone(), v);
+                        Ok(Value::Unit)
+                    }
+                    _ => Err(Flow::Panic(format!(
+                        "不能对非 struct 值赋字段：{}",
+                        display(&r)
+                    ))),
+                }
+            }
             Expr::Field { recv, name, .. } => {
                 let r = self.eval_expr(recv)?;
                 match r {
-                    Value::Struct(_, fields) => {
+                    Value::Struct(sname, fields) => {
+                        // 字段赋值同样过 must 约束（先校验后写入）
+                        self.check_field_musts(&sname, name, &v)?;
                         fields.borrow_mut().insert(name.clone(), v);
                         Ok(Value::Unit)
                     }
@@ -505,31 +689,265 @@ impl Interp {
         }
     }
 
+    // ── must 约束运行时执行（定位主张 #4：契约）────────────────
+
+    /// struct 字面量构造：逐字段执行 must 约束
+    fn check_struct_musts(
+        &mut self,
+        sname: &str,
+        fields: &HashMap<String, Value>,
+    ) -> Result<(), Flow> {
+        for (fname, v) in fields {
+            let musts = self.musts_for(sname, fname);
+            for c in &musts {
+                self.apply_must(sname, fname, v, c)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 字段赋值：执行该字段的 must 约束
+    fn check_field_musts(&mut self, sname: &str, field: &str, v: &Value) -> Result<(), Flow> {
+        for c in self.musts_for(sname, field) {
+            self.apply_must(sname, field, v, &c)?;
+        }
+        Ok(())
+    }
+
+    fn musts_for(&self, sname: &str, field: &str) -> Vec<Constraint> {
+        self.struct_musts
+            .get(sname)
+            .and_then(|m| m.get(field))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 执行单条约束。失败 → Panic（不可捕获的契约违例，显示 must 校验失败）
+    fn apply_must(
+        &mut self,
+        sname: &str,
+        field: &str,
+        v: &Value,
+        c: &Constraint,
+    ) -> Result<(), Flow> {
+        // must 约束整名匹配（fs.exists 等点式路径存为多段 path）
+        let op = c.path.join(".");
+        let op = op.as_str();
+        // 可空字段：None 未提供视为满足；Some(x) 解包后校验（示例 1 age: Int? must range）
+        let v_opt;
+        let v = match v {
+            Value::EnumVariant { variant, payload, .. } if variant == "None" && payload.is_empty() => {
+                return Ok(());
+            }
+            Value::EnumVariant { variant, payload, .. } if variant == "Some" && payload.len() == 1 => {
+                v_opt = &payload[0];
+                &v_opt
+            }
+            v => v,
+        };
+        let fail = |desc: String| -> Flow {
+            Flow::Panic(format!(
+                "must 校验失败：{sname}.{field} 值 {} 不满足 {desc}",
+                display(v)
+            ))
+        };
+        let param_err = |expected: &str, got: &Value| -> Flow {
+            Flow::Panic(format!(
+                "{sname}.{field}: must {op} 参数应为 {expected}，得到 {}",
+                display(got)
+            ))
+        };
+        let (ok, desc) = match op {
+            "len" => {
+                let a = c.args.first().ok_or_else(|| fail("len()".into()))?;
+                match a {
+                    Expr::Range { from, to, inclusive, .. } => {
+                        let lo = self.must_int(from, sname, field, op)?;
+                        let to = to.as_ref().ok_or_else(|| fail("len(下界..上界)".into()))?;
+                        let hi = self.must_int(to, sname, field, op)?;
+                        let n = self.must_len(v, sname, field)?;
+                        let d = if *inclusive {
+                            format!("len({lo}..={hi})")
+                        } else {
+                            format!("len({lo}..{hi})")
+                        };
+                        let ok = if *inclusive { n >= lo && n <= hi } else { n > lo && n < hi };
+                        (ok, d)
+                    }
+                    _ => {
+                        let n = self.must_len(v, sname, field)?;
+                        match self.eval_expr(a)? {
+                            Value::Int(x) => (n == x, format!("len({x})")),
+                            other => return Err(param_err("Int 或区间", &other)),
+                        }
+                    }
+                }
+            }
+            "range" => {
+                // 数值范围约束（规格 §4.4）：支持开区间与无上界；Int/Float
+                let a = c.args.first().ok_or_else(|| fail("range()".into()))?;
+                let Expr::Range { from, to, inclusive, .. } = a else {
+                    let other = self.eval_expr(a)?;
+                    return Err(param_err("区间表达式", &other));
+                };
+                let lo_v = self.eval_expr(from)?;
+                let lo_v = match &lo_v {
+                    Value::Int(_) | Value::Float(_) => lo_v,
+                    other => return Err(param_err("数值下界", other)),
+                };
+                let hi_v = match to.as_ref() {
+                    Some(t) => {
+                        let h = self.eval_expr(t)?;
+                        match &h {
+                            Value::Int(_) | Value::Float(_) => Some(h),
+                            other => return Err(param_err("数值上界", other)),
+                        }
+                    }
+                    None => None,
+                };
+                let ge_lo = num_cmp(v, &lo_v).is_some_and(|o| o != std::cmp::Ordering::Less);
+                let ok = match (&hi_v, *inclusive) {
+                    (Some(hi), true) => {
+                        ge_lo && num_cmp(v, hi).is_some_and(|o| o != std::cmp::Ordering::Greater)
+                    }
+                    (Some(hi), false) => {
+                        ge_lo && num_cmp(v, hi) == Some(std::cmp::Ordering::Less)
+                    }
+                    (None, _) => ge_lo,
+                };
+                let d = match (&hi_v, *inclusive) {
+                    (Some(hi), true) => format!("range({}..={})", display(&lo_v), display(hi)),
+                    (Some(hi), false) => format!("range({}..{})", display(&lo_v), display(hi)),
+                    (None, _) => format!("range({}..)", display(&lo_v)),
+                };
+                (ok, d)
+            }
+            "min" | "max" => {
+                let a = c.args.first().ok_or_else(|| fail(format!("{op}()")))?;
+                let av = self.eval_expr(a)?;
+                let Some(cmp) = num_cmp(v, &av) else {
+                    return Err(param_err("数值", &av));
+                };
+                let ok = if op == "min" {
+                    cmp != std::cmp::Ordering::Less
+                } else {
+                    cmp != std::cmp::Ordering::Greater
+                };
+                (ok, format!("{op}({})", display(&av)))
+            }
+            "one_of" => {
+                let mut opts = Vec::new();
+                let mut hit = false;
+                for a in &c.args {
+                    let av = self.eval_expr(a)?;
+                    if display(&av) == display(v) {
+                        hit = true;
+                    }
+                    opts.push(display(&av));
+                }
+                (hit, format!("one_of({})", opts.join(" | ")))
+            }
+            "format" => {
+                let a = c.args.first().ok_or_else(|| fail("format()".into()))?;
+                // 格式名是裸标识符（format(Email)）或字符串字面量，不参与求值
+                let name = match a {
+                    Expr::Path { segs, .. } if segs.len() == 1 => segs[0].clone(),
+                    Expr::Str { parts, .. }
+                        if matches!(parts.as_slice(), [StrPart::Lit(_)]) =>
+                    {
+                        match &parts[0] {
+                            StrPart::Lit(s) => s.clone(),
+                            _ => return Err(param_err("格式名", v)),
+                        }
+                    }
+                    _ => return Err(fail("format()".into())),
+                };
+                let Value::Str(s) = v else {
+                    return Err(param_err("String 字段值", v));
+                };
+                let ok = match name.as_str() {
+                    "Email" => {
+                        let at = s.find('@');
+                        match at {
+                            Some(i) => {
+                                let dom = &s[i + 1..];
+                                i > 0 && dom.contains('.') && !s.contains(' ')
+                            }
+                            None => false,
+                        }
+                    }
+                    "Url" => s.starts_with("http://") || s.starts_with("https://"),
+                    _ => {
+                        return Err(Flow::Panic(format!(
+                            "未知格式约束 format({name})：内建格式仅 Email / Url"
+                        )))
+                    }
+                };
+                (ok, format!("format({name})"))
+            }
+            "fs.exists" => {
+                let Value::Str(p) = v else {
+                    return Err(param_err("String 路径", v));
+                };
+                (std::path::Path::new(p).exists(), "fs.exists".into())
+            }
+            // check 层已拦未知约束（D0109），此处防御
+            _ => return Err(Flow::Panic(format!("未知 must 约束 {op}"))),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(fail(desc))
+        }
+    }
+
+    fn must_int(&mut self, e: &Expr, sname: &str, field: &str, op: &str) -> Result<i64, Flow> {
+        match self.eval_expr(e)? {
+            Value::Int(n) => Ok(n),
+            other => Err(Flow::Panic(format!(
+                "{sname}.{field}: must {op} 参数应为 Int，得到 {}",
+                display(&other)
+            ))),
+        }
+    }
+
+    fn must_len(&self, v: &Value, sname: &str, field: &str) -> Result<i64, Flow> {
+        match v {
+            Value::Str(s) => Ok(s.chars().count() as i64),
+            Value::List(l) => Ok(l.borrow().len() as i64),
+            Value::Map(m) => Ok(m.borrow().len() as i64),
+            other => Err(Flow::Panic(format!(
+                "{sname}.{field}: len 约束只作用于 String/List/Map，得到 {}",
+                display(other)
+            ))),
+        }
+    }
+
     // ── 表达式求值 ──────────────────────────────────────────
 
     fn eval_expr(&mut self, e: &Expr) -> Eval {
         match e {
-            Expr::Int(s) => Ok(Value::Int(s.parse().unwrap_or(0))),
-            Expr::Float(s) => Ok(Value::Float(s.parse().unwrap_or(0.0))),
-            Expr::Bool(b) => Ok(Value::Bool(*b)),
-            Expr::NoneLit => Ok(Value::option_none()),
-            Expr::Duration(s) => {
-                let (n, unit): (i64, i64) = if let Some(x) = s.strip_suffix("ms") {
+            Expr::Int { text, .. } => Ok(Value::Int(text.parse().unwrap_or(0))),
+            Expr::Float { text, .. } => Ok(Value::Float(text.parse().unwrap_or(0.0))),
+            Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
+            Expr::NoneLit { .. } => Ok(Value::option_none()),
+            Expr::Duration { text, .. } => {
+                let (n, unit): (i64, i64) = if let Some(x) = text.strip_suffix("ms") {
                     (x.parse().unwrap_or(0), 1_000)
-                } else if let Some(x) = s.strip_suffix("us") {
+                } else if let Some(x) = text.strip_suffix("us") {
                     (x.parse().unwrap_or(0), 1)
-                } else if let Some(x) = s.strip_suffix('s') {
+                } else if let Some(x) = text.strip_suffix('s') {
                     (x.parse().unwrap_or(0), 1_000_000)
-                } else if let Some(x) = s.strip_suffix('m') {
+                } else if let Some(x) = text.strip_suffix('m') {
                     (x.parse().unwrap_or(0), 60_000_000)
-                } else if let Some(x) = s.strip_suffix('h') {
+                } else if let Some(x) = text.strip_suffix('h') {
                     (x.parse().unwrap_or(0), 3_600_000_000)
                 } else {
                     (0, 1)
                 };
                 Ok(Value::Duration(n * unit))
             }
-            Expr::Str(parts) => {
+            Expr::Str { parts, .. } => {
                 let mut out = String::new();
                 for p in parts {
                     match p {
@@ -542,21 +960,21 @@ impl Interp {
                 }
                 Ok(Value::Str(out))
             }
-            Expr::List(items) => {
+            Expr::List { items, .. } => {
                 let mut vs = Vec::new();
                 for i in items {
                     vs.push(self.eval_expr(i)?);
                 }
                 Ok(Value::List(Rc::new(RefCell::new(vs))))
             }
-            Expr::Tuple(items) => {
+            Expr::Tuple { items, .. } => {
                 let mut vs = Vec::new();
                 for i in items {
                     vs.push(self.eval_expr(i)?);
                 }
                 Ok(Value::Tuple(vs))
             }
-            Expr::Path(segs) => self.eval_path(segs),
+            Expr::Path { segs, .. } => self.eval_path(segs),
             Expr::Field { recv, name, .. } => {
                 let r = self.eval_expr(recv)?;
                 match &r {
@@ -572,13 +990,37 @@ impl Interp {
                     ))),
                 }
             }
-            Expr::Method { recv, name, args, .. } => {
+            Expr::Method { recv, name, type_args, args, .. } => {
                 let r = self.eval_expr(recv)?;
-                let mut vs = Vec::new();
-                for a in args {
-                    vs.push(self.eval_expr(&a.value)?);
+                // FFI：Py 句柄显式下转（决策 #18）→ Option[T]
+                if name == "as" && !type_args.is_empty() {
+                    if matches!(r, Value::PyHandle(_)) {
+                        if let Type::Path { path, .. } = &type_args[0] {
+                            let short =
+                                path.last().cloned().unwrap_or_default();
+                            let full = self
+                                .dyi
+                                .resolve_class(&short)
+                                .ok_or_else(|| {
+                                    Flow::Panic(format!(
+                                        "as[{short}]() 类未在 .dyi 接口声明"
+                                    ))
+                                })?;
+                            return crate::py::downcast(&r, &full)
+                                .map_err(Flow::Panic);
+                        }
+                    }
                 }
-                self.call_method(r, name, vs)
+                let mut pos = Vec::new();
+                let mut named = Vec::new();
+                for a in args {
+                    let v = self.eval_expr(&a.value)?;
+                    match &a.name {
+                        Some(n) => named.push((n.clone(), v)),
+                        None => pos.push(v),
+                    }
+                }
+                self.call_method(r, name, pos, named)
             }
             Expr::Call { callee, args, .. } => {
                 let mut pos: Vec<Value> = Vec::new();
@@ -612,6 +1054,10 @@ impl Interp {
                         .get(k)
                         .cloned()
                         .ok_or_else(|| Flow::Panic(format!("Map 无键 {k}"))),
+                    // FFI：Py 句柄下标（决策 #18）
+                    (Value::PyHandle(_), _) => {
+                        crate::py::get_item(&r, &i).map_err(Flow::Panic)
+                    }
                     _ => Err(Flow::Panic(format!(
                         "不支持下标访问：{}[{}]",
                         display(&r),
@@ -624,7 +1070,10 @@ impl Interp {
                 if let Some(p) = v.ok_payload() {
                     Ok(p.clone())
                 } else if v.is_err_side() {
-                    Err(Flow::Err(v.clone()))
+                    // From 收敛（决策 #19）：载荷类型与当前函数错误类型不一致时，
+                    // 经 impl From[X] for E 的 from 方法转换后再传播
+                    let v = self.convert_err_via_from(v);
+                    Err(Flow::Err(v))
                 } else {
                     Err(Flow::Panic(format!(
                         "? 仅作用于 Result/Option，得到 {}",
@@ -709,6 +1158,7 @@ impl Interp {
         if segs.len() == 1 {
             return self
                 .lookup(&segs[0])
+                .or_else(|| self.py_modules.get(&segs[0]).cloned())
                 .ok_or_else(|| Flow::Panic(format!("未知名称：{}", segs[0])));
         }
         // 两段：Enum.Variant（空载荷变体裸引用，如 E.Bad）
@@ -723,8 +1173,11 @@ impl Interp {
                 }
             }
         }
-        // 多段路径：变量前缀的字段链（state.repo / summary.ok）
-        if let Some(mut v) = self.lookup(&segs[0]) {
+        // 多段路径：变量前缀的字段链（state.repo / summary.ok）或 Py 句柄属性链
+        if let Some(mut v) = self
+            .lookup(&segs[0])
+            .or_else(|| self.py_modules.get(&segs[0]).cloned())
+        {
             for name in &segs[1..] {
                 v = match v {
                     Value::Struct(_, fields) => fields
@@ -732,6 +1185,10 @@ impl Interp {
                         .get(name)
                         .cloned()
                         .ok_or_else(|| Flow::Panic(format!("无字段 {name}")))?,
+                    // FFI：Py 句柄 getattr（transformers.AutoTokenizer 属性链）
+                    Value::PyHandle(_) => {
+                        crate::py::get_attr(&v, name).map_err(Flow::Panic)?
+                    }
                     _ => {
                         return Err(Flow::Panic(format!(
                             "不能访问非 struct 值的字段：{}.{}",
@@ -744,6 +1201,36 @@ impl Interp {
             return Ok(v);
         }
         Err(Flow::Panic(format!("未知名称：{}", segs.join("."))))
+    }
+
+    /// `?` 传播前的 From 转换（决策 #19）：
+    /// err 侧载荷类型 ≠ 当前函数错误类型时，查 impl From[X] for E（methods[E]["from"]）转换
+    fn convert_err_via_from(&mut self, v: Value) -> Value {
+        let err_ty = self.frames.last().and_then(|f| f.err_ty.clone());
+        let Some(err_ty) = err_ty else { return v };
+        // 只处理 Result.Err 单载荷（JoinError 同名直通；Option 无错误收敛概念）
+        let (payload_ty, payload) = match &v {
+            Value::EnumVariant { enum_name, variant, payload }
+                if enum_name == "Result" && variant == "Err" && payload.len() == 1 =>
+            {
+                (payload_type_name(&payload[0]), payload[0].clone())
+            }
+            _ => return v,
+        };
+        if payload_ty.as_deref() == Some(err_ty.as_str()) {
+            return v; // 同类型，无需转换
+        }
+        let conv = self.methods.get(&err_ty).and_then(|m| m.get("from")).cloned();
+        if let Some(conv) = conv {
+            if let Ok(converted) = self.call_fn_def(&conv, vec![payload]) {
+                return Value::EnumVariant {
+                    enum_name: "Result".into(),
+                    variant: "Err".into(),
+                    payload: vec![converted],
+                };
+            }
+        }
+        v
     }
 
     fn eval_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Eval {
@@ -784,75 +1271,14 @@ impl Interp {
     }
 
     fn apply_binop(&mut self, op: BinOp, l: &Value, r: &Value) -> Eval {
-        use BinOp::*;
-        let numeric = |v: &Value| -> Option<(f64, bool)> {
-            match v {
-                Value::Int(n) => Some((*n as f64, true)),
-                Value::Float(f) => Some((*f, false)),
-                _ => None,
-            }
-        };
-        match op {
-            Add => match (l, r) {
-                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
-                (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-                _ => {
-                    if let (Some((a, ai)), Some((b, bi))) = (numeric(l), numeric(r)) {
-                        if ai && bi {
-                            return Ok(Value::Int(a as i64 + b as i64));
-                        }
-                        return Ok(Value::Float(a + b));
-                    }
-                    Err(Flow::Panic(format!(
-                        "不支持的 +：{} 与 {}",
-                        display(l),
-                        display(r)
-                    )))
-                }
-            },
-            Sub | Mul | Div | Lt | Le | Gt | Ge => {
-                if let (Some((a, ai)), Some((b, bi))) = (numeric(l), numeric(r)) {
-                    match op {
-                        Sub if ai && bi => return Ok(Value::Int(a as i64 - b as i64)),
-                        Mul if ai && bi => return Ok(Value::Int(a as i64 * b as i64)),
-                        Div if ai && bi => return Ok(Value::Int(a as i64 / b as i64)),
-                        Lt => return Ok(Value::Bool(a < b)),
-                        Le => return Ok(Value::Bool(a <= b)),
-                        Gt => return Ok(Value::Bool(a > b)),
-                        Ge => return Ok(Value::Bool(a >= b)),
-                        Sub | Mul | Div => return Ok(Value::Float(a - b)),
-                        _ => {}
-                    }
-                }
-                if let (Value::Str(a), Value::Str(b)) = (l, r) {
-                    return Ok(Value::Bool(match op {
-                        Lt => a < b,
-                        Le => a <= b,
-                        Gt => a > b,
-                        Ge => a >= b,
-                        _ => return Err(Flow::Panic("字符串不支持算术运算".into())),
-                    }));
-                }
-                Err(Flow::Panic(format!(
-                    "不支持的运算：{} {:?} {}",
-                    display(l),
-                    op,
-                    display(r)
-                )))
-            }
-            Eq | Ne => {
-                let same = value_eq(l, r);
-                Ok(Value::Bool(if op == Eq { same } else { !same }))
-            }
-            _ => Err(Flow::Panic(format!("不支持的运算符 {op:?}"))),
-        }
+        apply_binop(op, l, r)
     }
 
     // ── 调用：函数 / 结构体字面量 / 变体构造 / 内建 ─────────
 
     fn eval_call(&mut self, callee: &Expr, pos: Vec<Value>, named: Vec<(String, Value)>) -> Eval {
         match callee {
-            Expr::Path(segs) => self.eval_call_path(segs, pos, named),
+            Expr::Path { segs, .. } => self.eval_call_path(segs, pos, named),
             _ => {
                 let f = self.eval_expr(callee)?;
                 self.call_value(f, pos, named)
@@ -961,6 +1387,8 @@ impl Interp {
                         missing.join(", ")
                     )));
                 }
+                // must 约束执行（定位主张 #4）
+                self.check_struct_musts(name, &fields)?;
                 return Ok(Value::Struct(name.clone(), Rc::new(RefCell::new(fields))));
             }
             // 具名函数 / 闭包值
@@ -1009,6 +1437,18 @@ impl Interp {
                     };
                     return self.fs_glob(pat);
                 }
+                ("csv", "read") => {
+                    // checker 契约 Result[List[Map[String,String]], String]：
+                    // IO/解析失败作为 Err 值沿 `?` 传播，不是 Panic
+                    require_args("csv.read", &pos, &named, 1)?;
+                    let Value::Str(p) = &pos[0] else {
+                        return Err(Flow::Panic("csv.read 参数应为 String".into()));
+                    };
+                    return Ok(match csv_read_rows(p) {
+                        Ok(v) => Value::result_ok(v),
+                        Err(msg) => Value::result_err(Value::Str(msg)),
+                    });
+                }
                 _ => {}
             }
             if let Some(variants) = self.enums.get(&segs[0]).cloned() {
@@ -1022,11 +1462,39 @@ impl Interp {
                 }
             }
         }
+        // FFI：py 模块前缀调用（torch.load / torch.cuda.is_available /
+        // transformers.AutoTokenizer.from_pretrained）→ 属性链 + call；
+        // throws 按 .dyi 声明包装 Ok（决策 #16/#18/#19）
+        if segs.len() >= 2 && self.py_modules.contains_key(&segs[0]) {
+            let mut v = self.py_modules[&segs[0]].clone();
+            for s in &segs[1..segs.len() - 1] {
+                v = crate::py::get_attr(&v, s).map_err(Flow::Panic)?;
+            }
+            let f = crate::py::get_attr(&v, &segs[segs.len() - 1]).map_err(Flow::Panic)?;
+            let throws = self
+                .dyi
+                .module_fn(&segs[0], &segs[1..])
+                .map(|f| f.throws)
+                .or_else(|| {
+                    if segs.len() >= 3 {
+                        self.dyi
+                            .class_method(&segs[segs.len() - 2], &segs[segs.len() - 1])
+                            .map(|f| f.throws)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false);
+            return match crate::py::call_value(&f, &pos, &named) {
+                Ok(r) => Ok(if throws { Value::result_ok(r) } else { r }),
+                Err(e) => Err(Flow::Err(Value::result_err(e))),
+            };
+        }
         // 方法分派兜底：`xs.len()` / `b.items.push(...)` 解析为 Call{Path}
         // （点链并入 Path），前缀=接收者（可为字段链）、末段=方法名
         let (last, prefix) = segs.split_last().unwrap();
         if let Ok(recv) = self.eval_path(prefix) {
-            return self.call_method(recv, last, pos);
+            return self.call_method(recv, last, pos, named);
         }
         Err(Flow::Panic(format!("未知调用目标：{}", segs.join("."))))
     }
@@ -1057,12 +1525,20 @@ impl Interp {
                 }
                 let params: HashMap<String, Value> =
                     c.params.iter().cloned().zip(args.drain(..)).collect();
-                let mut frame = Frame { scopes: c.env.clone(), defers: Vec::new() };
+                let mut frame =
+                    Frame { scopes: c.env.clone(), defers: Vec::new(), err_ty: None };
                 frame.scopes.push(params);
                 self.frames.push(frame);
                 let r = self.eval_block(&c.body);
                 self.frames.pop();
                 r
+            }
+            Value::PyHandle(_) => {
+                // FFI：Py 句柄调用（决策 #18）——成功 → Ok 包装（checker 契约
+                // Result[Py, PyError]）；Python 异常 → Err(PyError)（决策 #19）
+                crate::py::call_value(&f, &pos, &named)
+                    .map(Value::result_ok)
+                    .map_err(|e| Flow::Err(Value::result_err(e)))
             }
             _ => Err(Flow::Panic(format!("不可调用：{}", display(&f)))),
         }
@@ -1078,6 +1554,12 @@ impl Interp {
                 args.len()
             )));
         }
+        // 前置条件：参数级 must 约束在函数入口执行（RFC-0001 方案 A）
+        for (p, a) in f.params.iter().zip(&args) {
+            for c in &p.musts {
+                self.apply_must(&f.name, &p.name, a, c)?;
+            }
+        }
         let params: HashMap<String, Value> = f
             .params
             .iter()
@@ -1085,7 +1567,11 @@ impl Interp {
             .zip(args)
             .map(|(p, v)| (p.name, v))
             .collect();
-        let frame = Frame { scopes: vec![params], defers: Vec::new() };
+        let frame = Frame {
+            scopes: vec![params],
+            defers: Vec::new(),
+            err_ty: err_type_name(&f.ret),
+        };
         self.frames.push(frame);
         let r = self.eval_block(&f.body);
         // defer：LIFO 执行（return/Err/Exit 均触发）；defer 内控制流忽略
@@ -1095,18 +1581,54 @@ impl Interp {
         self.frames.pop();
         // 函数边界：return / `?` 提前返回均成为函数返回值（不再向外传播）
         match r {
-            Err(Flow::Return(v)) | Err(Flow::Err(v)) => Ok(v),
+            Err(Flow::Return(v)) | Err(Flow::Err(v)) => self.check_ret_musts(f, v),
+            Ok(v) => self.check_ret_musts(f, v),
             other => other,
         }
     }
 
+    /// 后置条件：返回类型级 must 约束（RFC-0001 方案 A，返回点执行）
+    fn check_ret_musts(&mut self, f: &FnDef, v: Value) -> Eval {
+        if f.ret_musts.is_empty() {
+            return Ok(v);
+        }
+        for c in &f.ret_musts {
+            self.apply_must(&f.name, "返回值", &v, c)?;
+        }
+        Ok(v)
+    }
+
     // ── 方法分派 ────────────────────────────────────────────
 
-    fn call_method(&mut self, recv: Value, name: &str, args: Vec<Value>) -> Eval {
+    fn call_method(
+        &mut self,
+        recv: Value,
+        name: &str,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Eval {
+        // FFI：Py 句柄方法调用 → getattr(name) + call（kwargs 透传，决策 #26）；
+        // throws 按 .dyi 方法池首个声明包装 Ok（对齐 checker Ty::Py 分派）
+        if let Value::PyHandle(_) = recv {
+            if name == "as" {
+                // as[T]() 应在 Expr::Method 处理；此兜底不应到达
+                return Err(Flow::Panic("as[T]() 缺少类型实参".into()));
+            }
+            let f = crate::py::get_attr(&recv, name).map_err(Flow::Panic)?;
+            let throws = self.dyi.method_pool(name).first().map(|f| f.throws).unwrap_or(false);
+            return crate::py::call_value(&f, &pos, &named)
+                .map(|r| if throws { Value::result_ok(r) } else { r })
+                .map_err(|e| Flow::Err(Value::result_err(e)));
+        }
+        // 命名实参仅 impl 方法支持（按签名绑定）；内建方法一律位置实参
+        let impl_recv = matches!(recv, Value::Struct(..) | Value::EnumVariant { .. });
+        if !named.is_empty() && !impl_recv {
+            return Err(Flow::Panic(format!("{name} 不支持命名实参")));
+        }
         // 1) 内建方法
         match (&recv, name) {
             (Value::Str(_), "len") => {
-                if !args.is_empty() {
+                if !pos.is_empty() {
                     return Err(Flow::Panic("len 不需要参数".into()));
                 }
                 if let Value::Str(s) = &recv {
@@ -1119,20 +1641,20 @@ impl Interp {
                 }
             }
             (Value::List(_), "push") => {
-                if args.len() != 1 {
+                if pos.len() != 1 {
                     return Err(Flow::Panic("push 需要 1 个参数".into()));
                 }
                 if let Value::List(l) = &recv {
-                    l.borrow_mut().push(args[0].clone());
+                    l.borrow_mut().push(pos[0].clone());
                     return Ok(Value::Unit);
                 }
             }
             (Value::List(_), "map") => {
-                if args.len() != 1 {
+                if pos.len() != 1 {
                     return Err(Flow::Panic("map 需要 1 个参数".into()));
                 }
                 if let Value::List(l) = &recv {
-                    let f = args[0].clone();
+                    let f = pos[0].clone();
                     let items = l.borrow().clone();
                     let mut out = Vec::new();
                     for item in items {
@@ -1142,7 +1664,7 @@ impl Interp {
                 }
             }
             (Value::List(_), "chunks") => {
-                let n = match args.first() {
+                let n = match pos.first() {
                     Some(Value::Int(n)) if *n > 0 => *n as usize,
                     _ => return Err(Flow::Panic("chunks 参数应为正 Int".into())),
                 };
@@ -1174,7 +1696,7 @@ impl Interp {
             }
             _ => {}
         }
-        // 2) impl 方法（struct / enum）
+        // 2) impl 方法（struct / enum）：命名实参按签名绑定（跳 self），位置兜底
         let type_name = match &recv {
             Value::Struct(n, _) => n.clone(),
             Value::EnumVariant { enum_name, .. } => enum_name.clone(),
@@ -1182,7 +1704,8 @@ impl Interp {
         };
         if let Some(def) = self.methods.get(&type_name).and_then(|m| m.get(name)).cloned() {
             let mut vals = vec![recv];
-            vals.extend(args);
+            let mut bound = bind_params(&def.params, pos, named)?;
+            vals.append(&mut bound);
             return self.call_fn_def(&def, vals);
         }
         Err(Flow::Panic(format!("{} 无方法 {name}", display(&recv))))
@@ -1290,6 +1813,87 @@ impl Interp {
 
 // ── 自由函数 ────────────────────────────────────────────────
 
+/// csv.read：读 CSV 文件解析为行记录（首行表头 → List[Map[String,String]]）。
+/// checker 契约 Result[.., String]：错误以 Err(Str(消息)) 呈现，沿 `?` 传播。
+/// VM 复用同一实现（dyad_interp::csv_read_rows），保证双后端语义一致。
+pub fn csv_read_rows(path: &str) -> Result<Value, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("CSV 文件读取失败 {path}：{e}"))?;
+    let rows = parse_csv(&text)?;
+    let mut it = rows.into_iter();
+    let header = it.next().ok_or_else(|| "CSV 文件为空".to_string())?;
+    let mut out = Vec::new();
+    for (i, row) in it.enumerate() {
+        if row.len() != header.len() {
+            return Err(format!(
+                "CSV 第 {} 行列数 {} 与表头 {} 不一致",
+                i + 2,
+                row.len(),
+                header.len()
+            ));
+        }
+        let mut m = std::collections::BTreeMap::new();
+        for (k, v) in header.iter().zip(row) {
+            m.insert(k.clone(), Value::Str(v));
+        }
+        out.push(Value::Map(std::rc::Rc::new(std::cell::RefCell::new(m))));
+    }
+    Ok(Value::List(std::rc::Rc::new(std::cell::RefCell::new(out))))
+}
+
+/// RFC 4180 简化解析：逗号分隔、引号包裹字段、双引号转义；容忍 CRLF、跳过空行
+fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' => {
+                in_quotes = true;
+                field_started = true;
+            }
+            ',' if !in_quotes => {
+                row.push(std::mem::take(&mut field));
+                field_started = true;
+            }
+            '\n' if !in_quotes => {
+                row.push(std::mem::take(&mut field));
+                // 空行（无任何字段内容）跳过
+                if field_started || row.iter().any(|f| !f.is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+                field_started = false;
+            }
+            '\r' => {} // CRLF 容忍
+            c => {
+                field.push(c);
+                field_started = true;
+            }
+        }
+    }
+    if in_quotes {
+        return Err("CSV 引号未闭合".into());
+    }
+    if field_started || row.iter().any(|f| !f.is_empty()) || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// 位置参数按序 + 命名参数按名绑定到参数表（跳过 self）
 fn bind_params(
     params: &[Param],
@@ -1315,7 +1919,7 @@ fn bind_params(
     Ok(out)
 }
 
-fn require_args(name: &str, pos: &[Value], named: &[(String, Value)], n: usize) -> Result<(), Flow> {
+pub fn require_args(name: &str, pos: &[Value], named: &[(String, Value)], n: usize) -> Result<(), Flow> {
     if pos.len() + named.len() != n {
         return Err(Flow::Panic(format!(
             "{name} 参数个数不符：期望 {n}，实际 {}",
@@ -1326,7 +1930,7 @@ fn require_args(name: &str, pos: &[Value], named: &[(String, Value)], n: usize) 
 }
 
 /// `*` 任意串、`?` 单字符 的文件名通配
-fn wildcard_match(pat: &str, s: &str) -> bool {
+pub fn wildcard_match(pat: &str, s: &str) -> bool {
     fn rec(p: &[char], s: &[char]) -> bool {
         if p.is_empty() {
             return s.is_empty();
@@ -1350,7 +1954,7 @@ fn wildcard_match(pat: &str, s: &str) -> bool {
 }
 
 /// 结构相等（用于 ==/!=）
-fn value_eq(l: &Value, r: &Value) -> bool {
+pub fn value_eq(l: &Value, r: &Value) -> bool {
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
@@ -1367,6 +1971,17 @@ fn value_eq(l: &Value, r: &Value) -> bool {
                 && pa.iter().zip(pb).all(|(a, b)| value_eq(a, b))
         }
         _ => false,
+    }
+}
+
+/// Int/Float 混合数值比较（must 约束区间判断用）
+pub fn num_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y),
+        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+        _ => None,
     }
 }
 

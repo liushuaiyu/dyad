@@ -1,0 +1,5 @@
+fn clamp_pct(v: Int must range(0..=100)) -> Int must range(0..=100):
+    return v
+
+fn main():
+    log.info(clamp_pct(50))

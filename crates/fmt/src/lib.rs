@@ -1,0 +1,485 @@
+//! dyad-fmt：格式化器原型（Phase 2 第一项）
+//!
+//! AST → 规范文本渲染器。规范规则（v0.1）：
+//! - 缩进：每层 4 空格
+//! - 顶层 item 之间恰好一个空行；块内无空行
+//! - 运算符两侧空格；逗号后空格；冒号后空格（类型标注 / 命名参数 / 块头）
+//! - 二元表达式按优先级还原括号：解析时显式写的括号（左右子树优先级不符
+//!   合结合律的形态）在渲染时补回，保证 fmt 输出重解析后 AST 形状不变
+//! - 块终止符：全部用换行 + 缩进表达（Dyad 无块终结符 token）
+//!
+//! 幂等性：render(parse(render(ast))) == render(ast)，
+//! 即 fmt 两遍零 diff（tests 有五示例断言）。
+//!
+//! 已知限制（原型）：
+//! - `#` 行注释与空行不保留（lexer 不产出注释 token，AST 无处附着；
+//!   保留注释需要 lexer 旁路表，列为后续项）
+//! - `##` 文档注释保留（附着在 item / struct 字段 / impl 函数上）
+//! - 闭包参数的类型标注不保留（parser 丢弃，AST 未记录）
+//! - 不做行宽折行
+
+use dyad_syntax::*;
+
+/// 源码 → 规范文本（解析失败返回错误）
+pub fn format_source(src: &str) -> Result<String, ParseError> {
+    let prog = parse(src)?;
+    Ok(format_program(&prog))
+}
+
+/// AST → 规范文本
+pub fn format_program(p: &Program) -> String {
+    let mut f = Fmt { out: String::new() };
+    let mut first = true;
+    for item in &p.items {
+        if !first {
+            f.out.push('\n');
+        }
+        first = false;
+        f.item(item);
+    }
+    f.out
+}
+
+struct Fmt {
+    out: String,
+}
+
+impl Fmt {
+    /// 输出一行（level 层缩进 + 文本 + 换行）。
+    /// 文本内可含换行（match 表达式的多行渲染），续行同样加缩进——
+    /// 多行文本内的相对缩进已由嵌套 line() 调用生成。
+    fn line(&mut self, level: usize, s: &str) {
+        let ind = "    ".repeat(level);
+        let mut parts = s.split('\n');
+        if let Some(first) = parts.next() {
+            self.out.push_str(&ind);
+            self.out.push_str(first);
+        }
+        for p in parts {
+            self.out.push('\n');
+            self.out.push_str(&ind);
+            self.out.push_str(p);
+        }
+        self.out.push('\n');
+    }
+
+    // ── 顶层声明 ────────────────────────────────────────────
+
+    fn docs(&mut self, level: usize, doc: &[String]) {
+        for d in doc {
+            self.line(level, &format!("##{}", d));
+        }
+    }
+
+    fn item(&mut self, item: &Item) {
+        match item {
+            Item::Use(u) => self.use_decl(u),
+            Item::Struct(s) => self.struct_def(s),
+            Item::Enum(e) => self.enum_def(e),
+            Item::Impl(i) => self.impl_def(i),
+            Item::Fn(f) => self.fn_def(f, 0),
+        }
+    }
+
+    fn use_decl(&mut self, u: &UseDecl) {
+        self.docs(0, &u.doc);
+        let mut s = format!("use {}", u.path.join("."));
+        if let Some(sel) = &u.selective {
+            s.push_str(&format!(".{{{}}}", sel.join(", ")));
+        }
+        if let Some(a) = &u.alias {
+            s.push_str(&format!(" as {a}"));
+        }
+        self.line(0, &s);
+    }
+
+    fn struct_def(&mut self, s: &StructDef) {
+        self.docs(0, &s.doc);
+        self.line(0, &format!("struct {}:", s.name));
+        for f in &s.fields {
+            self.docs(1, &f.doc);
+            let mut l = format!("{}: {}", f.name, ty(&f.ty));
+            for c in &f.constraints {
+                l.push_str(&format!(" must {}", constraint(c)));
+            }
+            self.line(1, &l);
+        }
+    }
+
+    fn enum_def(&mut self, e: &EnumDef) {
+        self.docs(0, &e.doc);
+        let mut l = format!("enum {}{}", e.name, type_params(&e.type_params));
+        l.push(':');
+        self.line(0, &l);
+        for v in &e.variants {
+            let payload = if v.payload.is_empty() {
+                String::new()
+            } else {
+                format!("({})", v.payload.iter().map(ty).collect::<Vec<_>>().join(", "))
+            };
+            self.line(1, &format!("{}{}", v.name, payload));
+        }
+    }
+
+    fn impl_def(&mut self, i: &ImplDef) {
+        self.docs(0, &i.doc);
+        let head = match &i.target {
+            ImplTarget::Inherent { name, type_args } => {
+                let args = if type_args.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", type_args.iter().map(ty).collect::<Vec<_>>().join(", "))
+                };
+                format!("impl {name}{args}:")
+            }
+            ImplTarget::From { from, for_name } => {
+                format!("impl From[{}] for {for_name}:", ty(from))
+            }
+        };
+        self.line(0, &head);
+        for f in &i.fns {
+            self.fn_def(f, 1);
+        }
+    }
+
+    fn fn_def(&mut self, f: &FnDef, level: usize) {
+        self.docs(level, &f.doc);
+        let mut l = format!("fn {}{}(", f.name, type_params(&f.type_params));
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| {
+                if p.self_ {
+                    "self".to_string()
+                } else {
+                    let mut s = match &p.default {
+                        Some(d) => format!("{}: {} = {}", p.name, ty(&p.ty), expr(d)),
+                        None => format!("{}: {}", p.name, ty(&p.ty)),
+                    };
+                    // 参数级 must 约束（RFC-0001 前置条件）
+                    for c in &p.musts {
+                        s.push_str(&format!(" must {}", constraint(c)));
+                    }
+                    s
+                }
+            })
+            .collect();
+        l.push_str(&ps.join(", "));
+        l.push(')');
+        if let Some(r) = &f.ret {
+            l.push_str(&format!(" -> {}", ty(r)));
+        }
+        // 返回类型级 must 约束（RFC-0001 后置条件）
+        for c in &f.ret_musts {
+            l.push_str(&format!(" must {}", constraint(c)));
+        }
+        l.push(':');
+        self.line(level, &l);
+        self.block(&f.body, level + 1);
+    }
+
+    // ── 语句块 ──────────────────────────────────────────────
+
+    fn block(&mut self, b: &Block, level: usize) {
+        for s in &b.stmts {
+            self.stmt(s, level);
+        }
+        if let Some(t) = &b.tail {
+            self.line(level, &expr(t));
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt, level: usize) {
+        match s {
+            Stmt::Let { pat, mutable, ty: t, value, .. } => {
+                let mut l = String::from("let ");
+                if *mutable {
+                    l.push_str("mut ");
+                }
+                l.push_str(&pattern(pat));
+                if let Some(t) = t {
+                    l.push_str(&format!(": {}", ty(t)));
+                }
+                l.push_str(&format!(" = {}", expr(value)));
+                self.line(level, &l);
+            }
+            Stmt::Guard { pat, expr: e, else_body, .. } => {
+                let mut l = String::from("guard ");
+                if let Some(p) = pat {
+                    l.push_str(&format!("let {} = ", pattern(p)));
+                }
+                l.push_str(&format!("{} else:", expr(e)));
+                self.line(level, &l);
+                self.block(else_body, level + 1);
+            }
+            Stmt::If { cond, then, else_, .. } => self.if_chain(level, "", cond, then, else_.as_ref()),
+            Stmt::For { pat, iter, body, .. } => {
+                self.line(level, &format!("for {} in {}:", pattern(pat), expr(iter)));
+                self.block(body, level + 1);
+            }
+            Stmt::Return(v, _) => {
+                let l = match v {
+                    None => "return".to_string(),
+                    Some(e) => format!("return {}", expr(e)),
+                };
+                self.line(level, &l);
+            }
+            Stmt::Defer(e, _) => self.line(level, &format!("defer {}", expr(e))),
+            Stmt::Assign { target, op, value, .. } => {
+                self.line(level, &format!("{} {} {}", expr(target), assign_op(op), expr(value)));
+            }
+            Stmt::Expr(e, _) => self.line(level, &expr(e)),
+        }
+    }
+
+    /// if / else if / else 链（prefix 为 "else " 时内联渲染 else if）
+    fn if_chain(&mut self, level: usize, prefix: &str, cond: &Expr, then: &Block, else_: Option<&ElseBranch>) {
+        self.line(level, &format!("{prefix}if {}:", expr(cond)));
+        self.block(then, level + 1);
+        match else_ {
+            Some(ElseBranch::If(inner)) => {
+                if let Stmt::If { cond, then, else_, .. } = inner.as_ref() {
+                    self.if_chain(level, "else ", cond, then, else_.as_ref());
+                }
+            }
+            Some(ElseBranch::Block(b)) => {
+                self.line(level, "else:");
+                self.block(b, level + 1);
+            }
+            None => {}
+        }
+    }
+}
+
+// ── 辅助：声明级片段 ────────────────────────────────────────
+
+fn type_params(tps: &[String]) -> String {
+    if tps.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", tps.join(", "))
+    }
+}
+
+fn assign_op(op: &AssignOp) -> &'static str {
+    match op {
+        AssignOp::Eq => "=",
+        AssignOp::PlusEq => "+=",
+        AssignOp::MinusEq => "-=",
+        AssignOp::StarEq => "*=",
+        AssignOp::SlashEq => "/=",
+    }
+}
+
+fn constraint(c: &Constraint) -> String {
+    let mut s = c.path.join(".");
+    if !c.args.is_empty() {
+        s.push_str(&format!("({})", c.args.iter().map(expr).collect::<Vec<_>>().join(", ")));
+    }
+    s
+}
+
+// ── 模式 ────────────────────────────────────────────────────
+
+fn pattern(p: &Pattern) -> String {
+    match p {
+        Pattern::Wildcard => "_".to_string(),
+        Pattern::Binding(n) => n.clone(),
+        Pattern::Tuple(ps) => format!("({})", ps.iter().map(pattern).collect::<Vec<_>>().join(", ")),
+        Pattern::Variant { path, payloads } => {
+            let mut s = path.join(".");
+            if let Some(ps) = payloads {
+                s.push_str(&format!("({})", ps.iter().map(pattern).collect::<Vec<_>>().join(", ")));
+            }
+            s
+        }
+        Pattern::Literal(l) => literal(l),
+    }
+}
+
+fn literal(l: &Lit) -> String {
+    match l {
+        Lit::Int(s) | Lit::Float(s) => s.clone(),
+        // 字符串内容为原始 token 文本（转义序列原样保留），重加引号即可
+        Lit::Str(s) => format!("\"{s}\""),
+        Lit::Bool(b) => b.to_string(),
+    }
+}
+
+// ── 类型 ────────────────────────────────────────────────────
+
+fn ty(t: &Type) -> String {
+    match t {
+        Type::Path { path, args } => {
+            let mut s = path.join(".");
+            if !args.is_empty() {
+                s.push_str(&format!("[{}]", args.iter().map(ty).collect::<Vec<_>>().join(", ")));
+            }
+            s
+        }
+        Type::Option(inner) => format!("{}?", ty(inner)),
+        Type::Tuple(ts) => format!("({})", ts.iter().map(ty).collect::<Vec<_>>().join(", ")),
+        Type::Fn { params, ret } => {
+            let mut s = format!("fn({})", params.iter().map(ty).collect::<Vec<_>>().join(", "));
+            if let Some(r) = ret {
+                s.push_str(&format!(" -> {}", ty(r)));
+            }
+            s
+        }
+    }
+}
+
+// ── 表达式（含优先级括号还原） ──────────────────────────────
+
+/// 节点自身的优先级（规格 §7.1：or(1) < and(2) < cmp(3) < range(4)
+/// < +- (5) < */ (6) < 一元(7) < 后缀(8)；原子与后缀链按最高处理）
+fn prec(e: &Expr) -> u8 {
+    match e {
+        Expr::Binary { op, .. } => op_prec(op),
+        Expr::Range { .. } => 4,
+        Expr::UnaryNeg { .. } => 7,
+        _ => 100,
+    }
+}
+
+fn op_prec(op: &BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
+        BinOp::Add | BinOp::Sub => 5,
+        BinOp::Mul | BinOp::Div => 6,
+    }
+}
+
+fn op_str(op: &BinOp) -> &'static str {
+    match op {
+        BinOp::Or => "or",
+        BinOp::And => "and",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+    }
+}
+
+/// 以最小优先级 min 渲染子表达式：子节点优先级不足则加括号。
+/// 左结合运算符的左子树用 min=p（同优先级不用括号），
+/// 右子树用 min=p+1（同优先级必须括号，否则树形改变）。
+fn at_least(e: &Expr, min: u8) -> String {
+    if prec(e) < min {
+        format!("({})", expr(e))
+    } else {
+        expr(e)
+    }
+}
+
+fn args_str(args: &[Arg]) -> String {
+    args.iter()
+        .map(|a| match &a.name {
+            Some(n) => format!("{}: {}", n, expr(&a.value)),
+            None => expr(&a.value),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn expr(e: &Expr) -> String {
+    match e {
+        Expr::Int { text, .. } | Expr::Float { text, .. } | Expr::Duration { text, .. } => {
+            text.clone()
+        }
+        Expr::Bool { value, .. } => value.to_string(),
+        Expr::NoneLit { .. } => "None".to_string(),
+        Expr::Str { parts, .. } => {
+            let mut s = String::from("\"");
+            for p in parts {
+                match p {
+                    StrPart::Lit(t) => s.push_str(t),
+                    StrPart::Interp(inner) => s.push_str(&format!("{{{}}}", expr(inner))),
+                }
+            }
+            s.push('"');
+            s
+        }
+        Expr::List { items, .. } => {
+            format!("[{}]", items.iter().map(expr).collect::<Vec<_>>().join(", "))
+        }
+        Expr::Tuple { items, .. } => {
+            format!("({})", items.iter().map(expr).collect::<Vec<_>>().join(", "))
+        }
+        Expr::Path { segs, .. } => segs.join("."),
+        Expr::Field { recv, name, .. } => format!("{}.{}", at_least(recv, 8), name),
+        Expr::Method { recv, name, type_args, args, .. } => {
+            let mut s = format!("{}.{}", at_least(recv, 8), name);
+            if !type_args.is_empty() {
+                s.push_str(&format!("[{}]", type_args.iter().map(ty).collect::<Vec<_>>().join(", ")));
+            }
+            s.push_str(&format!("({})", args_str(args)));
+            s
+        }
+        Expr::Call { callee, args, .. } => format!("{}({})", at_least(callee, 8), args_str(args)),
+        Expr::Index { recv, idx, .. } => format!("{}[{}]", at_least(recv, 8), expr(idx)),
+        Expr::Question { inner, .. } => format!("{}?", expr(inner)),
+        Expr::UnaryNeg { inner, .. } => format!("-{}", at_least(inner, 8)),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let p = op_prec(op);
+            format!("{} {} {}", at_least(lhs, p), op_str(op), at_least(rhs, p + 1))
+        }
+        Expr::Range { from, to, inclusive, .. } => {
+            let mut s = at_least(from, 5);
+            s.push_str(if *inclusive { "..=" } else { ".." });
+            if let Some(t) = to {
+                s.push_str(&at_least(t, 5));
+            }
+            s
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            // 嵌套缩进由调用方 block/line 处理不了——match 是多行结构，
+            // 这里渲染为带回车的多行文本交给 stmt 层逐行输出
+            let mut f = Fmt { out: String::new() };
+            f.line(0, &format!("match {}:", expr(scrutinee)));
+            for arm in arms {
+                f.match_arm(arm, 1);
+            }
+            // 去掉末尾换行，交给上层 line() 统一处理
+            f.out.pop();
+            f.out
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut s = format!("fn({}) {{", params.join(", "));
+            if let Some(t) = &body.tail {
+                s.push(' ');
+                s.push_str(&expr(t));
+                s.push(' ');
+            }
+            s.push('}');
+            s
+        }
+        Expr::Spawn { inner, .. } => format!("spawn {}", expr(inner)),
+        Expr::Return { value, .. } => match value {
+            None => "return".to_string(),
+            Some(v) => format!("return {}", expr(v)),
+        },
+    }
+}
+
+impl Fmt {
+    fn match_arm(&mut self, arm: &MatchArm, level: usize) {
+        match &arm.body {
+            MatchBody::Expr(e) => {
+                self.line(level, &format!("case {} => {}", pattern(&arm.pat), expr(e)));
+            }
+            MatchBody::Block(b) => {
+                self.line(level, &format!("case {}:", pattern(&arm.pat)));
+                self.block(b, level + 1);
+            }
+        }
+    }
+}

@@ -12,7 +12,7 @@ pub struct Span {
     pub col: usize,
 }
 
-/// 未知位置占位（原型限制：个别未接入 span 的节点仍报 0:0）
+/// 未知位置占位（checker cur_span 初始值等兜底场景；Expr 各变体现在均带 span）
 pub const ZERO_SPAN: Span = Span { line: 0, col: 0 };
 
 /// 顶层程序：item 序列
@@ -43,6 +43,8 @@ pub struct UseDecl {
 #[derive(Debug, Clone)]
 pub struct StructDef {
     pub doc: Vec<String>,
+    /// struct 关键字起始位置（跳转定义用）
+    pub span: Span,
     pub name: String,
     pub fields: Vec<Field>,
 }
@@ -50,6 +52,8 @@ pub struct StructDef {
 #[derive(Debug, Clone)]
 pub struct Field {
     pub doc: Vec<String>,
+    /// 字段名起始位置（跳转定义用）
+    pub span: Span,
     pub name: String,
     pub ty: Type,
     /// must 子句（规格 §4.4）：可为纯路径（fs.exists）或带参调用
@@ -65,6 +69,8 @@ pub struct Constraint {
 #[derive(Debug, Clone)]
 pub struct EnumDef {
     pub doc: Vec<String>,
+    /// enum 关键字起始位置（跳转定义用）
+    pub span: Span,
     pub name: String,
     pub type_params: Vec<String>,
     pub variants: Vec<Variant>,
@@ -73,6 +79,8 @@ pub struct EnumDef {
 #[derive(Debug, Clone)]
 pub struct Variant {
     pub name: String,
+    /// 变体名起始位置（跳转定义用）
+    pub span: Span,
     pub payload: Vec<Type>,
 }
 
@@ -99,6 +107,8 @@ pub struct FnDef {
     pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
+    /// 返回类型级 must 约束（RFC-0001 方案 A：后置条件，返回点执行）
+    pub ret_musts: Vec<Constraint>,
     pub body: Block,
 }
 
@@ -108,6 +118,8 @@ pub struct Param {
     pub name: String,
     pub ty: Type,
     pub default: Option<Expr>,
+    /// 参数级 must 约束（RFC-0001 方案 A：前置条件，调用点执行）
+    pub musts: Vec<Constraint>,
 }
 
 // ── 语句 ────────────────────────────────────────────────────
@@ -198,17 +210,17 @@ pub enum Lit {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Int(String),
-    Float(String),
-    Duration(String),
-    Bool(bool),
-    NoneLit,
+    Int { text: String, span: Span },
+    Float { text: String, span: Span },
+    Duration { text: String, span: Span },
+    Bool { value: bool, span: Span },
+    NoneLit { span: Span },
     /// 字符串（插值已切分）
-    Str(Vec<StrPart>),
-    List(Vec<Expr>),
-    Tuple(Vec<Expr>),
-    /// 路径：a.b.c（无调用的点链）
-    Path(Vec<String>),
+    Str { parts: Vec<StrPart>, span: Span },
+    List { items: Vec<Expr>, span: Span },
+    Tuple { items: Vec<Expr>, span: Span },
+    /// 路径：a.b.c（无调用的点链；span 起点为首段 Ident）
+    Path { segs: Vec<String>, span: Span },
     Field { recv: Box<Expr>, name: String, span: Span },
     /// recv.name / recv.name[T](args)
     Method { recv: Box<Expr>, name: String, type_args: Vec<Type>, args: Vec<Arg>, span: Span },
@@ -227,6 +239,35 @@ pub enum Expr {
     Spawn { inner: Box<Expr>, span: Span },
     /// match 表达式臂内的 return（规格修订 #4）
     Return { value: Option<Box<Expr>>, span: Span },
+}
+
+impl Expr {
+    /// 表达式自身 span（起点为节点首个 token；所有变体均已接入 span）
+    pub fn span(&self) -> Span {
+        match self {
+            Expr::Int { span, .. }
+            | Expr::Float { span, .. }
+            | Expr::Duration { span, .. }
+            | Expr::Bool { span, .. }
+            | Expr::NoneLit { span, .. }
+            | Expr::Str { span, .. }
+            | Expr::List { span, .. }
+            | Expr::Tuple { span, .. }
+            | Expr::Path { span, .. }
+            | Expr::Field { span, .. }
+            | Expr::Method { span, .. }
+            | Expr::Call { span, .. }
+            | Expr::Index { span, .. }
+            | Expr::Question { span, .. }
+            | Expr::UnaryNeg { span, .. }
+            | Expr::Binary { span, .. }
+            | Expr::Range { span, .. }
+            | Expr::Match { span, .. }
+            | Expr::Closure { span, .. }
+            | Expr::Spawn { span, .. }
+            | Expr::Return { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -1,0 +1,7 @@
+fn main():
+    let xs = [1, 2, 3, 4]
+    let doubled = xs.map(fn(n) { n * 2 })
+    let mut total = 0
+    for n in doubled:
+        total = total + n
+    log.info("total={total}")

@@ -2,6 +2,7 @@
 
 use dyad_check::check_detailed;
 use dyad_diagnostics::Diagnostic;
+use dyad_syntax::ast::{Expr, Item, Span, Stmt};
 
 /// 解析 + 检查，返回（诊断, 绑定类型表, notes），解析失败 panic
 fn check_src(src: &str) -> (Vec<String>, std::collections::HashMap<String, String>, Vec<String>) {
@@ -445,4 +446,243 @@ fn diag_position_join_twice() {
     assert_eq!(ds.len(), 1);
     assert_eq!(ds[0].code, "D0108");
     assert_eq!(ds[0].line, 4);
+}
+
+// ── 原子表达式 span（LSP 前置）────────────────────────────
+
+/// 取函数体第一条 let 语句的值表达式（span 断言用）
+fn first_let_value(src: &str) -> Expr {
+    let prog = dyad_syntax::parse(src).expect("解析失败");
+    let f = match &prog.items[0] {
+        Item::Fn(f) => f,
+        _ => panic!("应为 fn"),
+    };
+    match &f.body.stmts[0] {
+        Stmt::Let { value, .. } => value.clone(),
+        _ => panic!("应为 let 语句"),
+    }
+}
+
+#[test]
+fn atom_span_list_at_open_bracket() {
+    // List 的 span 起点 = '[' 的位置（第 2 行第 13 列）
+    let e = first_let_value("fn f():\n    let x = [1, 2]\n");
+    assert!(matches!(e, Expr::List { .. }));
+    assert_eq!(e.span(), Span { line: 2, col: 13 });
+}
+
+#[test]
+fn atom_span_path_at_first_ident() {
+    // Path 的 span 起点 = 首段 Ident（state 的 s，第 2 行第 13 列）
+    let e = first_let_value("fn f():\n    let y = state.repo\n");
+    assert!(matches!(e, Expr::Path { .. }));
+    assert_eq!(e.span(), Span { line: 2, col: 13 });
+}
+
+#[test]
+fn atom_span_int_and_diag_at_list() {
+    // Int 字面量的 span 起点 = token 起始（第 2 行第 13 列）
+    let e = first_let_value("fn f():\n    let n = 42\n");
+    assert!(matches!(e, Expr::Int { .. }));
+    assert_eq!(e.span(), Span { line: 2, col: 13 });
+    // 列表元素类型不一致的诊断指向 List 自身（'['，第 2 行第 25 列）
+    let ds = check_full("fn f():\n    let xs: List[Int] = [1, \"a\"]\n");
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "D0101");
+    assert_eq!((ds[0].line, ds[0].col), (2, 25));
+}
+
+// ── must 约束定义校验（D0109）──────────────────────────────
+
+#[test]
+fn must_unknown_constraint_name() {
+    let (diags, _, _) = check_src("struct S:\n    name: String must nonempty\n");
+    assert_eq!(diags, vec!["D0109"]);
+    // 点式路径同样按整名匹配（fs.exists 合法，其余点式未知）
+    let (diags, _, _) = check_src("struct S:\n    p: String must fs.nope\n");
+    assert_eq!(diags, vec!["D0109"]);
+}
+
+#[test]
+fn must_wrong_arg_count() {
+    // len 应 1 个参数，得到 0
+    let (diags, _, _) = check_src("struct S:\n    name: String must len()\n");
+    assert_eq!(diags, vec!["D0109"]);
+    // range 应 1 个参数，得到 2
+    let (diags, _, _) = check_src("struct S:\n    age: Int must range(0, 150)\n");
+    assert_eq!(diags, vec!["D0109"]);
+    // fs.exists 不带参数，带了触发
+    let (diags, _, _) = check_src("struct S:\n    p: String must fs.exists(\"x\")\n");
+    assert_eq!(diags, vec!["D0109"]);
+}
+
+#[test]
+fn must_format_unknown_format_name() {
+    let (diags, _, _) = check_src("struct S:\n    email: String must format(Phone)\n");
+    assert_eq!(diags, vec!["D0109"]);
+    // 已知格式名通过
+    let (diags, _, _) = check_src("struct S:\n    email: String must format(Email)\n    u: String must format(Url)\n");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn must_builtin_full_list_passes() {
+    let (diags, _, _) = check_src(
+        "struct S:\n    name: String must len(1..=50)\n    age: Int? must range(0..=150)\n    lo: Int must min(0)\n    hi: Int must max(10)\n    dev: String must one_of(\"cpu\", \"cuda\")\n    email: String must format(Email)\n    path: String must fs.exists\n    score: Float must range(0.0..=1.0)\n    id: Int must range(0..)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn must_fn_param_and_ret_def_checks() {
+    // 合法：参数级（前置）+ 返回级（后置），RFC-0001 方案 A
+    let (diags, _, _) = check_src(
+        "fn norm(n: Int must range(1..)) -> Int must range(0..=100):\n    return n * 2\n\nfn main() -> Int:\n    return norm(5)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    // 参数约束未知名 → D0109
+    let (diags, _, _) = check_src("fn f(x: Int must bogus) -> Int:\n    return 1\n");
+    assert_eq!(diags, vec!["D0109"]);
+    // 返回约束格式名未知 → D0109
+    let (diags, _, _) = check_src("fn f(x: Int) -> String must format(Phone):\n    return \"a\"\n");
+    assert_eq!(diags, vec!["D0109"]);
+    // 逗号歧义回归：下一参数不误吃为约束续接
+    let (diags, _, _) = check_src(
+        "fn f(a: Int must range(1..), b: Int) -> Int:\n    return a + b\n\nfn main() -> Int:\n    return f(1, 2)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn d0101_variant_pattern_on_unwrapped_value_specialized_hint() {
+    // 真实 Agent 回路 t07 案例：join 的 Result 已在外层 case Ok(r) 解包，
+    // LLM 对 r: Int 再嵌套 match —— D0101 应带特异化指引而非通用 hint
+    let ds = check_full(
+        "fn job() -> Result[Int, String]:\n    return Ok(21)\n\nfn main():\n    let t = spawn job()\n    match t.join():\n        case Ok(r) => match r:\n            case Ok(n) => log.info(\"{n}\")\n            case Err(e) => log.error(\"{e}\")\n        case Err(je) => log.error(\"join\")\n",
+    );
+    let hits: Vec<_> = ds.iter().filter(|d| d.code == "D0101").collect();
+    assert!(!hits.is_empty(), "应有 D0101: {ds:?}");
+    for d in &hits {
+        assert!(
+            d.message.contains("已是普通值"),
+            "hint 应特异化: {}",
+            d.message
+        );
+    }
+    // 对照组：对枚举值正常匹配不误伤
+    let (ds, _, _) = check_src(
+        "enum E:\n    A\n    B\n\nfn pick(e: E) -> Int:\n    return match e:\n        case A => 1\n        case B => 2\n",
+    );
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+// ── 严格检查（2026-11-11 收紧，销号 D0102 预留） ──────────────────────
+
+#[test]
+fn d0102_unknown_value_name() {
+    // 单段未知名称（值引用）
+    let (diags, _, _) = check_src("fn f():\n    let x = undefined_name\n");
+    assert_eq!(diags, vec!["D0102"]);
+    // 未知调用目标
+    let (diags, _, _) = check_src("fn f():\n    let x = do_something(1)\n");
+    assert_eq!(diags, vec!["D0102"]);
+    // 多段路径首段未知
+    let (diags, _, _) = check_src("fn f():\n    let x = cfg.field\n");
+    assert_eq!(diags, vec!["D0102"]);
+}
+
+#[test]
+fn d0102_unknown_type_name_with_dyi() {
+    use dyad_check::check_detailed_with_dyi;
+    use dyad_syntax::dyi::{parse_dyi, DyiRegistry};
+    let mut reg = DyiRegistry::default();
+    reg.files.push((
+        "t.dyi".into(),
+        parse_dyi("py module m:\n    fn a() -> Int\n").unwrap(),
+    ));
+    let prog = dyad_syntax::parse("fn f(x: Bogus) -> Int:\n    return x\n").unwrap();
+    let (diags, _, _) = check_detailed_with_dyi(&prog, &reg);
+    let codes: Vec<String> = diags.iter().map(|d| d.code.to_string()).collect();
+    assert!(codes.contains(&"D0102".to_string()), "{codes:?}");
+    // 对照：有 .dyi 注册表时，FFI 类名合法
+    let prog =
+        dyad_syntax::parse("use py.m\nfn f() -> Int:\n    let h = m.a()\n    return 1\n").unwrap();
+    let (diags, _, _) = check_detailed_with_dyi(&prog, &reg);
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn use_external_symbols_stay_lenient() {
+    // 非 py use 行登记的外部符号：类型注解、构造、方法、前缀路径均宽容
+    let (diags, _, _) = check_src(
+        "use std.http.{Server, Status}\nuse appdb.Repo\n\nfn f(r: Repo) -> Status:\n    let s = Server(addr: \":80\")\n    let x = s.anything(1, 2)\n    let g = r.find(1)\n    return Status.A\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn d0101_missing_method_on_known_type() {
+    // 完全已知类型（List）上不存在的方法 → D0101
+    let (diags, _, _) = check_src("fn f(xs: List[Int]):\n    xs.nonexistent()\n");
+    assert_eq!(diags, vec!["D0101"]);
+    // 方法存在但实参类型不匹配 → D0101（签名不匹配）
+    let (diags, _, _) = check_src("fn f(xs: List[Int]):\n    xs.push(\"s\")\n");
+    assert_eq!(diags, vec!["D0101"]);
+    // 对照：推断变量接收者保持宽容
+    let (diags, _, _) = check_src("fn f():\n    let g = fn(a) { a + 1 }\n    let r = g(1)\n");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn d0101_index_on_result_and_tuple() {
+    // Result 需先 ? / match 解包，不允许下标（FFI 宽松点的收紧）
+    let (diags, _, _) = check_src("fn f(r: Result[Int, String]):\n    let x = r[0]\n");
+    assert_eq!(diags, vec!["D0101"]);
+    // 元组不支持运行时下标
+    let (diags, _, _) = check_src("fn f(t: (Int, String)):\n    let x = t[0]\n");
+    assert_eq!(diags, vec!["D0101"]);
+    // 对照：List/Map 下标合法
+    let (diags, _, _) = check_src(
+        "fn f(xs: List[Int], m: Map[String, Int]):\n    let a = xs[0]\n    let b = m[\"k\"]\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn d0101_field_on_non_struct() {
+    // 枚举值取字段 → D0101（应用 match 解构变体）
+    let (diags, _, _) =
+        check_src("enum E:\n    A\n    B(Int)\n\nfn f(e: E):\n    let x = e.a\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn d0101_call_on_non_fn_value() {
+    let (diags, _, _) = check_src("fn f():\n    let x = 5\n    let y = x(1)\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn d0101_declared_type_name_as_value() {
+    let (diags, _, _) = check_src("struct P:\n    x: Int\n\nfn f():\n    let y = P.x\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn d0101_pattern_variant_not_in_enum() {
+    // 模式变体不属于 scrutinee 枚举 → D0101（Result 严格检查的 match 侧）
+    let (diags, _, _) = check_src(
+        "enum E:\n    A\n    B(Int)\n\nfn f(e: E) -> Int:\n    match e:\n        case A:\n            return 1\n        case B(n):\n            return n\n        case Ok(x):\n            return x\n",
+    );
+    assert!(diags.contains(&"D0101".to_string()), "{diags:?}");
+    // 内建枚举：Option 上匹配 Err → D0101
+    let (diags, _, _) = check_src(
+        "fn f(o: Option[Int]) -> Int:\n    match o:\n        case Err(x):\n            return x\n        case _:\n            return 0\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+    // 对照：变体路径带显式前缀且正确时不误报
+    let (diags, _, _) = check_src(
+        "enum E:\n    A\n\nfn f(e: E) -> Int:\n    match e:\n        case E.A:\n            return 1\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
 }

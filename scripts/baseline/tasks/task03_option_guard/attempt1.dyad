@@ -1,0 +1,10 @@
+## 可空值解包
+fn find_user(id: Int) -> String?:
+    if id == 1:
+        return Some("Ada")
+    return None
+
+fn main():
+    let u = find_user(2)
+    let name = u?
+    log.info("name={name}")

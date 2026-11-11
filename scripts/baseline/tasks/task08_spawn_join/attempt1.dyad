@@ -1,0 +1,11 @@
+## 并发任务
+fn fetch(n: Int) -> Int:
+    return n * 2
+
+fn main():
+    let t = spawn fn() { fetch(1) }
+    match t.join():
+        case Ok(v) => log.info("got {v}")
+        case Err(Elapsed()) => log.error("elapsed")
+        case Err(Failed(e)) => log.error("failed {e}")
+        case Err(Cancelled()) => log.error("cancelled")

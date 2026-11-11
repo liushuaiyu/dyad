@@ -45,18 +45,20 @@ impl PipelineError:
 # ── FFI 调用层 ───────────────────────────────────────────────
 
 ## tokenizer 编码。命名参数原样透传为 Python kwargs。
-fn tokenize(tokenizer: Py, texts: List[String]) -> Result[Tensor, PipelineError]:
+fn tokenize(tokenizer: Py, texts: List[String]) -> Result[(Tensor, Tensor), PipelineError]:
     let enc = tokenizer(texts, padding: true, truncation: true, return_tensors: "pt")?
     guard let ids = enc["input_ids"].as[Tensor]() else:      # Py 句柄显式下转
         return Err(PipelineError.BadData("output 'input_ids' missing"))
-    return Ok(ids)
+    guard let mask = enc["attention_mask"].as[Tensor]() else:
+        return Err(PipelineError.BadData("output 'attention_mask' missing"))
+    return Ok((ids, mask))
 
 ## 推理一批。返回元组（top-1 索引, 置信度）。
 fn classify(model: Py, ids: Tensor, mask: Tensor) -> Result[(List[Int], List[Float]), PipelineError]:
     let logits = model(input_ids: ids, attention_mask: mask)?    # forward，声明 throws
     let probs  = logits.softmax(dim: -1)?
 
-    let top  = probs.argmax(dim: -1)?.cpu().to_list()?           # List[Int]
+    let top  = probs.argmax(dim: -1)?.cpu().to_int_list()?       # List[Int]（argmax 类别下标）
     let conf = probs.amax(dim: -1)?.cpu().to_list()?             # List[Float]
     return Ok((top, conf))
 
@@ -79,8 +81,7 @@ fn run_pipeline(cfg: Config, input_path: String) -> Result[List[Label], Pipeline
     for batch in rows.chunks(cfg.batch_size):
         let mut texts: List[String] = []
         for row in batch:
-            guard let text = row["text"] else:
-                return Err(PipelineError.BadData("missing 'text' in {row}"))
+            let text = row["text"]        # Map 缺键 → 运行时 Panic（v0 语义）
             texts.push(text)
 
         let (ids, mask) = tokenize(tokenizer, texts)?      # 元组解构

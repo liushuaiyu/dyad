@@ -1,0 +1,9 @@
+## 闭包映射
+fn double_all(xs: List[Int]) -> List[Int]:
+    let mut k = 2
+    let f = fn(x) { x * k }
+    let out = xs.map(f)
+    return out
+
+fn main():
+    log.info("out={double_all([1, 2, 3])}")

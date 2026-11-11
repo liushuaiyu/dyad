@@ -1,0 +1,11 @@
+[package]
+name = "dyad-vm"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad 字节码虚拟机（RFC-0002 方案 C：栈式 + 局部槽位化；语义对齐树遍历解释器）"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }
+dyad-compiler = { path = "../compiler" }
+dyad-interp = { path = "../interp" }
+pyo3 = "0.27"

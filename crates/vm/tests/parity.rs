@@ -1,0 +1,736 @@
+//! interp / vm 对照测试：同一源码分别跑树遍历解释器与字节码 VM，
+//! 断言运行结果（Done 值显示串 / Exit 码 / Uncaught 值 / Panic 文案）与 logs 逐字一致。
+//! 验收标准：docs/字节码指令集_v0.md §5。
+
+use std::rc::Rc;
+
+use dyad_interp::{display, Interp, RunOutcome};
+use dyad_vm::Vm;
+
+/// 统一结果摘要：两后端各自产出后必须相等
+#[derive(Debug)]
+enum Out {
+    Done(String),
+    Exit(i32),
+    Uncaught(String),
+}
+
+fn interp_run(src: &str) -> Result<(Out, Vec<String>), String> {
+    let prog = dyad_syntax::parse(src).expect("解析失败");
+    let mut it = Interp::new(&prog);
+    let r = it.run()?;
+    let logs = it.logs.clone();
+    let out = match r {
+        RunOutcome::Done(v) => Out::Done(display(&v)),
+        RunOutcome::Exit(c) => Out::Exit(c),
+        RunOutcome::Uncaught(v) => Out::Uncaught(display(&v)),
+    };
+    Ok((out, logs))
+}
+
+fn vm_run(src: &str) -> Result<(Out, Vec<String>), String> {
+    let prog = dyad_syntax::parse(src).expect("解析失败");
+    let compiled = dyad_compiler::compile(&prog).expect("编译失败");
+    let mut vm = Vm::new(Rc::new(compiled));
+    let r = vm.run()?;
+    let logs = vm.logs.clone();
+    let out = match r {
+        RunOutcome::Done(v) => Out::Done(display(&v)),
+        RunOutcome::Exit(c) => Out::Exit(c),
+        RunOutcome::Uncaught(v) => Out::Uncaught(display(&v)),
+    };
+    Ok((out, logs))
+}
+
+/// 对照运行：断言两后端结果与 logs 逐字一致，返回摘要便于测试断言
+fn parity(src: &str) -> (Out, Vec<String>) {
+    let a = interp_run(src).expect("interp 失败");
+    let b = vm_run(src).expect("vm 失败");
+    assert_eq!(fmt_out(&a.0), fmt_out(&b.0), "结果不一致\n源码：\n{src}");
+    assert_eq!(a.1, b.1, "logs 不一致\n源码：\n{src}");
+    b
+}
+
+/// 对照运行（预期 Panic）：断言两后端 Panic 文案逐字一致，返回文案
+fn parity_panic(src: &str) -> String {
+    let a = interp_run(src);
+    let b = vm_run(src);
+    let am = match a {
+        Err(m) => m,
+        Ok((o, _)) => panic!("预期 interp Panic，实际 {o:?}\n源码：\n{src}"),
+    };
+    let bm = match b {
+        Err(m) => m,
+        Ok((o, _)) => panic!("预期 vm Panic，实际 {o:?}\n源码：\n{src}"),
+    };
+    assert_eq!(am, bm, "Panic 文案不一致\n源码：\n{src}");
+    bm
+}
+
+fn fmt_out(o: &Out) -> String {
+    match o {
+        Out::Done(s) => format!("Done({s})"),
+        Out::Exit(c) => format!("Exit({c})"),
+        Out::Uncaught(s) => format!("Uncaught({s})"),
+    }
+}
+
+// ── 算术 / 优先级 / 字符串 ──
+
+#[test]
+fn arithmetic_and_precedence() {
+    let (out, _) = parity("fn main() -> Int:\n    return 2 + 3 * 4\n");
+    assert!(matches!(out, Out::Done(s) if s == "14"));
+}
+
+#[test]
+fn bracket_restore_and_negative() {
+    let (out, _) = parity("fn main() -> Int:\n    return (2 + 3) * -4\n");
+    assert!(matches!(out, Out::Done(s) if s == "-20"));
+}
+
+#[test]
+fn interpolation_and_escape() {
+    // 词法层 Lit 段保留原始转义序列（interp/VM 一致），故输出含 \" 字面
+    let src = "fn main():\n    let n = 3\n    log.info(\"n={n}, quote=\\\"x\\\"\")\n";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(logs, vec!["[info] n=3, quote=\\\"x\\\""]);
+}
+
+// ── match 各模式 ──
+
+#[test]
+fn match_variant_tuple_literal_nested() {
+    let src = "\
+enum E:
+    A(Int, Int)
+    B(String)
+    Empty
+
+fn pick(e: E) -> String:
+    return match e:
+        case A(x, 0) => \"A zero {x}\"
+        case A(_, y) => \"A other {y}\"
+        case B(s) => \"B {s}\"
+        case Empty => \"none\"
+
+fn main():
+    log.info(pick(E.A(1, 0)))
+    log.info(pick(E.A(2, 5)))
+    log.info(pick(E.B(\"hi\")))
+    log.info(pick(E.Empty))
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec!["[info] A zero 1", "[info] A other 5", "[info] B hi", "[info] none"]
+    );
+}
+
+#[test]
+fn match_literal_and_binding_fallthrough() {
+    let src = "\
+fn main():
+    for x in [1, 2, \"a\", true]:
+        match x:
+            case 1 => log.info(\"one\")
+            case 2 => log.info(\"two\")
+            case \"a\" => log.info(\"str\")
+            case v => log.info(\"other {v}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec!["[info] one", "[info] two", "[info] str", "[info] other true"]
+    );
+}
+
+#[test]
+fn match_no_arm_panics_with_value() {
+    // 裸 Ident 是绑定模式（总是命中）；无匹配须用字面量/变体模式构造
+    parity_panic(
+        "fn main():\n    match 1:\n        case 2 => log.info(\"two\")\n",
+    );
+}
+
+#[test]
+fn tuple_pattern_in_match_and_let() {
+    let src = "\
+fn main():
+    let (a, b) = (1, 2)
+    match (a, b):
+        case (1, x) => log.info(\"first {x}\")
+    log.info(\"{a} {b}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] first 2", "[info] 1 2"]);
+}
+
+// ── Result / Option / ? / guard ──
+
+#[test]
+fn question_propagation_ok_and_err() {
+    let src = "\
+fn may_fail(n: Int) -> Result[Int, String]:
+    if n > 0:
+        return Ok(n * 10)
+    return Err(\"neg {n}\")
+
+fn wrap(n: Int) -> Result[Int, String]:
+    let v = may_fail(n)?
+    return Ok(v + 1)
+
+fn main():
+    log.info(\"{wrap(2)?}\")
+    let e = wrap(-1)
+    match e:
+        case Ok(v) => log.info(\"ok {v}\")
+        case Err(m) => log.info(\"err {m}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 21", "[info] err neg -1"]);
+}
+
+#[test]
+fn guard_else_and_exit_code() {
+    let src = "\
+fn main():
+    let n = 5
+    guard n > 10 else:
+        exit(3)
+    log.info(\"unreachable\")
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Exit(3)));
+    assert!(logs.is_empty());
+}
+
+#[test]
+fn guard_let_unwraps() {
+    let src = "\
+fn main():
+    guard let x = Some(7) else:
+        return
+    log.info(\"{x}\")
+    guard let y = None else:
+        log.info(\"miss\")
+        return
+    log.info(\"unreachable {y}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 7", "[info] miss"]);
+}
+
+#[test]
+fn option_or_and_bool_or() {
+    let src = "\
+fn main():
+    log.info(\"{None or 5}\")
+    log.info(\"{Some(2) or 5}\")
+    log.info(\"{true or false}\")
+    log.info(\"{false or 9}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 5", "[info] 2", "[info] true", "[info] 9"]);
+}
+
+#[test]
+fn uncaught_err_side_result() {
+    let src = "fn main() -> Result[Int, String]:\n    return Err(\"boom\")\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Uncaught(s) if s == "boom"));
+}
+
+#[test]
+fn uncaught_non_err_value_is_done() {
+    let src = "fn main() -> Int:\n    return 42\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "42"));
+}
+
+// ── 闭包 / 捕获 / map ──
+
+#[test]
+fn closure_captures_and_map() {
+    let src = "\
+fn main():
+    let base = 100
+    let add = fn(x: Int) { base + x }
+    let xs = [1, 2, 3]
+    let ys = xs.map(fn(v) { add(v) * 2 })
+    log.info(\"{ys.len()}\")
+    log.info(\"{ys[0]} {ys[1]} {ys[2]}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 3", "[info] 202 204 206"]);
+}
+
+#[test]
+fn closure_cannot_reassign_captured() {
+    // 捕获不可变绑定（check 层 D0107 保证），VM/interp 行为一致：读捕获值
+    let src = "\
+fn main():
+    let n = 1
+    let f = fn() { n }
+    log.info(\"{f()}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 1"]);
+}
+
+// ── spawn / join（v0 顺序语义）──
+
+#[test]
+fn spawn_join_seq_semantics() {
+    let src = "\
+fn work(n: Int) -> Int:
+    return n * 3
+
+fn main():
+    let t = spawn work(4)
+    match t.join():
+        case Ok(v) => log.info(\"got {v}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] got 12"]);
+}
+
+#[test]
+fn spawn_closure_join_err_path() {
+    let src = "\
+enum JobError:
+    Empty(String)
+
+fn load(path: String) -> Result[Int, JobError]:
+    guard path.len() > 0 else:
+        return Err(JobError.Empty(path))
+    return Ok(path.len())
+
+fn main():
+    let t = spawn fn() { load(\"\") }
+    match t.join():
+        case Ok(n) => log.info(\"{n}\")
+        case Err(e) => log.info(\"failed {e}\")
+";
+    let (_, logs) = parity(src);
+    // display(Str) 不加引号：Empty("") 的载荷空串显示为 Empty()
+    assert_eq!(logs, vec!["[info] failed Empty()"]);
+}
+
+// ── defer ──
+
+#[test]
+fn defer_lifo_order() {
+    let src = "\
+fn f():
+    defer log.info(\"first\")
+    defer log.info(\"second\")
+    log.info(\"body\")
+    return
+
+fn main():
+    f()
+    log.info(\"after\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] body", "[info] second", "[info] first", "[info] after"]);
+}
+
+#[test]
+fn defer_runs_on_error_propagation() {
+    let src = "\
+fn risky() -> Result[Int, String]:
+    defer log.info(\"cleanup\")
+    return Err(\"bad\")
+
+fn main():
+    match risky():
+        case Ok(v) => log.info(\"{v}\")
+        case Err(m) => log.info(\"err {m}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] cleanup", "[info] err bad"]);
+}
+
+#[test]
+fn defer_inside_defer_error_swallowed() {
+    // defer 内控制流/错误吞掉（对齐 interp）；defer 仅接受单表达式体
+    let src = "\
+fn f():
+    defer log.info(\"outer done\")
+    defer log.missing()
+    return
+
+fn main():
+    f()
+    log.info(\"main done\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] outer done", "[info] main done"]);
+}
+
+// ── struct / musts ──
+
+#[test]
+fn struct_literal_and_field_access() {
+    let src = "\
+struct Point:
+    x: Int
+
+fn main():
+    let p = Point(x: 3)
+    log.info(\"{p.x}\")
+    p.x = 10
+    log.info(\"{p.x}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 3", "[info] 10"]);
+}
+
+#[test]
+fn struct_must_violation_message() {
+    parity_panic(
+        "struct P:\n    n: Int must range(1..=10)\n\nfn main():\n    let p = P(n: 99)\n",
+    );
+}
+
+#[test]
+fn fn_param_and_ret_musts() {
+    let src = "\
+fn norm(n: Int must range(1..)) -> Int must range(0..=100):
+    return n * 2
+
+fn main():
+    log.info(\"{norm(4)}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 8"]);
+}
+
+#[test]
+fn fn_ret_must_violation_message() {
+    parity_panic(
+        "fn bad() -> Int must range(0..=10):\n    return 50\n\nfn main():\n    log.info(\"{bad()}\")\n",
+    );
+}
+
+#[test]
+fn named_args_call() {
+    let src = "\
+fn f(a: Int, b: Int) -> Int:
+    return a - b
+
+fn main():
+    log.info(\"{f(b: 1, a: 10)}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 9"]);
+}
+
+// ── impl 方法 ──
+
+#[test]
+fn impl_method_dispatch() {
+    let src = "\
+enum ApiError:
+    NotFound(Int)
+    BadData(String)
+
+impl ApiError:
+    fn message(self) -> String:
+        return match self:
+            case NotFound(id) => \"user {id} not found\"
+            case BadData(msg) => \"bad data: {msg}\"
+
+fn main():
+    let e = ApiError.NotFound(7)
+    log.error(e.message())
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[error] user 7 not found"]);
+}
+
+#[test]
+fn single_field_struct_display() {
+    let src = "\
+struct Tag:
+    name: String
+
+fn main():
+    let t = Tag(name: \"x\")
+    log.info(\"{t}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] Tag(name: x)"]);
+}
+
+// ── 内建方法 ──
+
+#[test]
+fn builtin_methods_len_push_chunks() {
+    let src = "\
+fn main():
+    let s = \"héllo\"
+    log.info(\"{s.len()}\")
+    let xs = [1]
+    xs.push(2)
+    xs.push(3)
+    log.info(\"{xs.len()}\")
+    let cs = xs.chunks(2)
+    log.info(\"{cs.len()}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 5", "[info] 3", "[info] 2"]);
+}
+
+#[test]
+fn index_out_of_bounds_message() {
+    parity_panic("fn main():\n    let xs = [1, 2]\n    log.info(\"{xs[5]}\")\n");
+}
+
+#[test]
+fn list_map_closure_semantics() {
+    let src = "\
+fn main():
+    let xs = [1, 2]
+    let ys = xs.map(fn(v) { v + 1 })
+    log.info(\"{ys[0]} {ys[1]}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 2 3"]);
+}
+
+// ── for / range / zip ──
+
+#[test]
+fn for_range_and_list() {
+    let src = "\
+fn main():
+    let mut acc = 0
+    for i in 0..3:
+        acc += i
+    for x in [10, 20]:
+        acc += x
+    for (a, b) in zip([1, 2], [3, 4]):
+        acc += a + b
+    log.info(\"{acc}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 43"]);
+}
+
+#[test]
+fn for_inclusive_range_and_snapshot() {
+    let src = "\
+fn main():
+    let xs = [1]
+    for x in xs:
+        xs.push(x + 100)
+    log.info(\"{xs.len()}\")
+    let mut n = 0
+    for _ in 1..=3:
+        n += 1
+    log.info(\"{n}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 2", "[info] 3"]);
+}
+
+#[test]
+fn open_range_expr_panics() {
+    parity_panic("fn main():\n    let r = 0..\n    log.info(\"{r}\")\n");
+}
+
+#[test]
+fn range_builtin_identity() {
+    let src = "\
+fn main():
+    let r = range(1..4)
+    let mut n = 0
+    for _ in r:
+        n += 1
+    log.info(\"{n}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 3"]);
+}
+
+// ── log 三路 / env / exit ──
+
+#[test]
+fn log_levels_and_exit_passthrough() {
+    let src = "\
+fn main():
+    log.info(\"i\")
+    log.warn(\"w\")
+    log.error(\"e\")
+    exit(0)
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Exit(0)));
+    assert_eq!(logs, vec!["[info] i", "[warn] w", "[error] e"]);
+}
+
+// ── or 双语义 / and ──
+
+#[test]
+fn and_bool_semantics() {
+    let src = "\
+fn main():
+    log.info(\"{true and 3}\")
+    log.info(\"{false and 3}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 3", "[info] false"]);
+}
+
+// ── 一元负号 / 嵌套调用 ──
+
+#[test]
+fn nested_calls_and_unary() {
+    let src = "\
+fn double(n: Int) -> Int:
+    return n * 2
+
+fn main():
+    log.info(\"{double(double(-3))}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] -12"]);
+}
+
+// ── 变量遮蔽 / 块作用域槽位复用 ──
+
+#[test]
+fn scopes_reuse_and_shadowing() {
+    let src = "\
+fn main():
+    let a = 1
+    if true:
+        let b = 2
+        log.info(\"{a + b}\")
+    if true:
+        let b = 3
+        log.info(\"{a + b}\")
+    log.info(\"{a}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 3", "[info] 4", "[info] 1"]);
+}
+
+// ── 方法命名实参（按签名绑定） ──
+
+#[test]
+fn method_named_args_bind_by_signature() {
+    // 命名实参乱序：按 impl 签名绑定（修复前按位置传 → dx=3, dy=1 → 31）
+    let src = "\
+struct P:
+    x: Int
+
+impl P:
+    fn delta(self, dx: Int, dy: Int) -> Int:
+        return dx * 10 + dy
+
+fn main():
+    let p = P(x: 0)
+    log.info(\"{p.delta(dy: 3, dx: 1)}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 13"]);
+}
+
+#[test]
+fn method_mixed_positional_and_named_args() {
+    let src = "\
+struct P:
+    x: Int
+
+impl P:
+    fn delta(self, dx: Int, dy: Int) -> Int:
+        return dx * 10 + dy
+
+fn main():
+    let p = P(x: 0)
+    log.info(\"{p.delta(1, dy: 2)}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 12"]);
+}
+
+#[test]
+fn method_named_args_missing_param_panics() {
+    parity_panic(
+        "struct P:\n    x: Int\n\nimpl P:\n    fn delta(self, dx: Int, dy: Int) -> Int:\n        return dx * 10 + dy\n\nfn main():\n    let p = P(x: 0)\n    log.info(\"{p.delta(dx: 1)}\")\n",
+    );
+}
+
+#[test]
+fn builtin_method_named_args_panic() {
+    parity_panic(
+        "fn main():\n    let xs = [1]\n    xs.push(v: 2)\n",
+    );
+}
+
+#[test]
+fn defer_exit_swallowed() {
+    // defer 内控制流忽略：exit 不生效，函数正常返回（两后端语义一致）
+    let src = "\
+fn f():
+    defer exit(2)
+    defer log.info(\"cleanup\")
+    log.info(\"body\")
+    return
+
+fn main():
+    f()
+    log.info(\"after\")
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(logs, vec!["[info] body", "[info] cleanup", "[info] after"]);
+}
+
+// ── 开区间 range（运行时拒绝，仅 must 约束支持） ──
+
+#[test]
+fn open_range_expr_rejected() {
+    parity_panic("fn main():\n    let r = 0..\n");
+}
+
+// ── 递归（pass1 占位 code object 回归：自递归调用曾误判「实参个数超出参数表」） ──
+
+#[test]
+fn direct_recursion_fib() {
+    let src = "\
+fn fib(n: Int) -> Int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn main() -> Int:
+    return fib(15)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "610"));
+}
+
+#[test]
+fn recursion_with_musts_and_named_args() {
+    // 递归 + 参数级 must（占位对象携带 musts，但运行时用填充后对象校验）
+    let src = "\
+fn down(n: Int must range(0..=10)) -> Int:
+    if n == 0:
+        return 0
+    return down(n: n - 1)
+
+fn main() -> Int:
+    return down(8)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "0"));
+    // must 违约在递归深处同样触发
+    parity_panic(
+        "fn down(n: Int must range(0..=10)) -> Int:\n    if n == 0:\n        return 0\n    return down(n: n - 1)\n\nfn main() -> Int:\n    return down(-3)\n",
+    );
+}

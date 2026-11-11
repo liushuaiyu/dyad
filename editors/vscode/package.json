@@ -1,0 +1,55 @@
+{
+  "name": "dyad-vscode",
+  "displayName": "Dyad Language Support",
+  "description": "Dyad 语言最小支持：语法高亮 + LSP（诊断 / 悬停类型 / 跳转定义）",
+  "version": "0.1.0",
+  "publisher": "dyad-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "dyad",
+        "aliases": [
+          "Dyad",
+          "dyad"
+        ],
+        "extensions": [
+          ".dyad",
+          ".dyi"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "dyad",
+        "scopeName": "source.dyad",
+        "path": "./syntaxes/dyad.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Dyad",
+      "properties": {
+        "dyad.server.path": {
+          "type": "string",
+          "default": "dyad",
+          "description": "dyad 可执行文件路径（LSP 服务器以 `dyad lsp` 启动）。默认从 PATH 查找。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "node -e \"console.log('publish ok')\""
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

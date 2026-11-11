@@ -1,0 +1,16 @@
+fn find(id: Int) -> String?:
+    if id == 1:
+        return Some("Ada")
+    else:
+        return None
+
+fn main():
+    guard let name = find(1) else:
+        log.info("unknown")
+        return
+    log.info("found {name}")
+
+    guard let name2 = find(2) else:
+        log.info("unknown")
+        return
+    log.info("found {name2}")

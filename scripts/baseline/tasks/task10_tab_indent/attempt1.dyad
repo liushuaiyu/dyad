@@ -1,0 +1,3 @@
+## 缩进规范
+fn main():
+	log.info("hello")

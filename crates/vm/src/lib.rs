@@ -1,0 +1,2089 @@
+//! Dyad 字节码虚拟机（docs/字节码指令集_v0.md §2~§5）
+//!
+//! 语义基准：crates/interp 树遍历解释器——所有错误文案、求值顺序、控制流语义逐字对齐。
+//! Flow 平移：`Ret`/`RetErr` 指令在函数边界完成 defers LIFO → ret musts → 值入调用者栈；
+//! `Exit`/`Panic` 沿帧栈向上传播（VM 层 unwind，每层先执行本帧 defers）。
+//! v0 调度：spawn 顺序语义（与 interp 一致），绿色线程调度器随后落地。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use dyad_compiler::{CodeObj, CompiledProgram, Const, Instr};
+use dyad_interp::{
+    apply_binop, display, num_cmp, unwrap_err, wildcard_match, Flow, RunOutcome, Value,
+    VmClosureVal,
+};
+use dyad_syntax::ast::{BinOp, Constraint, Expr, StrPart};
+use dyad_syntax::dyi::DyiRegistry;
+
+// ── 运行时布局 ─────────────────────────────────────────────
+
+struct VFrame {
+    code: Rc<CodeObj>,
+    ip: usize,
+    /// 值栈基址（帧返回时截断到此）
+    base: usize,
+    locals: Vec<Value>,
+    /// 本帧已注册的 defer code object 下标（LIFO）
+    defers: Vec<u32>,
+}
+
+/// 帧级返回：普通返回 / `?` 侧返回（main 顶层 → 未捕获）/ 步数配额耗尽（调度器让出）
+enum FrameOut {
+    Value(Value),
+    ErrVal(Value),
+    /// 配额耗尽；帧栈与 ip 现场保持，恢复后从断点继续
+    Yielded,
+}
+
+/// 绿色线程任务状态
+#[derive(Clone)]
+enum TaskState {
+    /// 尚未运行或未跑完（frames/stack 保留现场）
+    Pending,
+    /// 任务体已返回（持有返回值）
+    Done(Value),
+    /// 被取消（join_timeout 超时 → 取消传播）
+    Cancelled,
+    /// 任务体 Panic（现场已中断不可恢复；保存消息供 join 传播与泄漏检查）
+    Panicked(String),
+}
+
+/// 绿色线程：独立的值栈 + 帧栈
+struct GreenTask {
+    stack: Vec<Value>,
+    frames: Vec<VFrame>,
+    state: TaskState,
+}
+
+/// join_timeout 的步数时钟：1ms ≈ 1000 条指令（协作式配额，docs/字节码指令集_v0.md §6）
+const STEPS_PER_MS: u64 = 1000;
+
+enum Step {
+    Continue,
+    /// Ret(v, err_side)：帧尚未弹出，由执行循环统一收尾
+    Ret(Value, bool),
+}
+
+pub struct Vm {
+    prog: Rc<CompiledProgram>,
+    stack: Vec<Value>,
+    frames: Vec<VFrame>,
+    /// 绿色线程任务表（TaskHandle = Task(Box(Int(id)))）
+    tasks: Vec<GreenTask>,
+    /// 当前执行的步数配额（None = 不限）；耗尽 → FrameOut::Yielded
+    budget: Option<u64>,
+    /// 日志副本（log.info/warn/error 三路共用，供测试断言）
+    pub logs: Vec<String>,
+    /// FFI：use py 导入的模块句柄（别名 → PyHandle，决策 #16）
+    py_modules: HashMap<String, Value>,
+    /// FFI：.dyi 注册表（as[T]() 类短名 → 全名解析，决策 #18）
+    dyi: Rc<DyiRegistry>,
+}
+
+impl Vm {
+    pub fn new(prog: Rc<CompiledProgram>) -> Self {
+        Vm {
+            prog,
+            stack: Vec::new(),
+            frames: Vec::new(),
+            tasks: Vec::new(),
+            budget: None,
+            logs: Vec::new(),
+            py_modules: HashMap::new(),
+            dyi: Rc::new(DyiRegistry::default()),
+        }
+    }
+
+    /// 带 .dyi 注册表构造（as[T]() 运行时类名解析）
+    pub fn with_dyi(prog: Rc<CompiledProgram>, dyi: Rc<DyiRegistry>) -> Self {
+        Vm {
+            prog,
+            stack: Vec::new(),
+            frames: Vec::new(),
+            tasks: Vec::new(),
+            budget: None,
+            logs: Vec::new(),
+            py_modules: HashMap::new(),
+            dyi,
+        }
+    }
+
+    // ── 顶层运行 ──
+
+    pub fn run(&mut self) -> Result<RunOutcome, String> {
+        // FFI：use py 导入模块句柄（对齐 interp import_error → run 报错，决策 #16）
+        for (alias, module) in &self.prog.py_imports {
+            match dyad_interp::py::import_module(module) {
+                Ok(v) => {
+                    self.py_modules.insert(alias.clone(), v);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "导入 Python 模块 {module} 失败：{}（检查 PYTHONPATH）",
+                        display(&e)
+                    ));
+                }
+            }
+        }
+        let main_idx = self.prog.main.ok_or("缺少 main() 入口函数")?;
+        let code = Rc::new(self.prog.code_objects[main_idx as usize].clone());
+        // 对齐 interp：call_fn_def(main, vec![]) 的实参个数校验
+        if !code.params.is_empty() {
+            return Err(format!(
+                "{} 参数个数不符：期望 {}，实际 0",
+                code.name,
+                code.params.len()
+            ));
+        }
+        self.frames.push(VFrame {
+            base: 0,
+            ip: 0,
+            locals: vec![Value::Unit; code.n_locals as usize],
+            defers: Vec::new(),
+            code,
+        });
+        match self.exec_frames(0) {
+            Ok(FrameOut::Value(v)) => Ok(if v.is_err_side() {
+                RunOutcome::Uncaught(unwrap_err(v))
+            } else {
+                RunOutcome::Done(v)
+            }),
+            Ok(FrameOut::ErrVal(v)) => Ok(RunOutcome::Uncaught(unwrap_err(v))),
+            Ok(FrameOut::Yielded) => unreachable!("顶层运行无步数配额"),
+            Err(Flow::Exit(code)) => {
+                self.unwind_to(0);
+                Ok(RunOutcome::Exit(code))
+            }
+            Err(Flow::Panic(msg)) => {
+                self.unwind_to(0);
+                Err(msg)
+            }
+            Err(_) => unreachable!("Return/Err 不会穿透函数边界"),
+        }
+    }
+
+    /// 运行直到帧栈回到 until 层；返回该层帧的返回值。
+    /// budget 有值时每次 step 递减，耗尽返回 Yielded（现场保留）
+    fn exec_frames(&mut self, until: usize) -> Result<FrameOut, Flow> {
+        loop {
+            if self.frames.len() <= until {
+                return Ok(FrameOut::Value(Value::Unit));
+            }
+            if let Some(b) = &mut self.budget {
+                if *b == 0 {
+                    return Ok(FrameOut::Yielded);
+                }
+                *b -= 1;
+            }
+            match self.step()? {
+                Step::Continue => {}
+                Step::Ret(v, err_side) => {
+                    self.finish_ret(v, err_side)?;
+                    if self.frames.len() <= until {
+                        let v = self.stack.pop().expect("VM 内部错误：返回值丢失");
+                        return Ok(if err_side {
+                            FrameOut::ErrVal(v)
+                        } else {
+                            FrameOut::Value(v)
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 函数边界收尾（对齐 interp call_fn_def）：defers LIFO → join-all 未 join 任务 → 弹帧截栈 → ret musts → 值入栈
+    fn finish_ret(&mut self, v: Value, _err_side: bool) -> Result<(), Flow> {
+        self.run_top_defers();
+        let f = self.frames.pop().expect("VM 内部错误：帧栈为空");
+        // 结构化并发保证 #1/#2：作用域退出前，本帧尚未 join 的任务必须跑完；
+        // 任务返回 err 侧值 → 错误不丢（保证 #3）→ Panic
+        self.join_leftover_tasks(&f.locals)?;
+        self.stack.truncate(f.base);
+        self.check_ret_musts(&f.code, &v)?;
+        self.stack.push(v);
+        Ok(())
+    }
+
+    /// 把 locals 中的未完成任务全部跑到完成（结构化并发 join-all）。
+    /// 返回 err 侧结果的任务 → Panic（保证 #3：错误不丢）
+    fn join_leftover_tasks(&mut self, locals: &[Value]) -> Result<(), Flow> {
+        let ids: Vec<usize> = locals
+            .iter()
+            .filter_map(|v| match v {
+                Value::Task(t) => match &**t {
+                    Value::Int(i) if *i >= 0 => Some(*i as usize),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for id in ids {
+            match self.tasks.get(id).map(|t| t.state.clone()) {
+                Some(TaskState::Panicked(msg)) if !msg.is_empty() => {
+                    return Err(Flow::Panic(format!(
+                        "spawn 的任务在作用域退出前未 join，且已 Panic：{msg}"
+                    )));
+                }
+                Some(TaskState::Panicked(_)) => {} // Exit 中断：错误随 Exit 传播
+                Some(TaskState::Pending) => {
+                    match self.schedule_join(id, None)? {
+                        Some(v) => {
+                            if v.is_err_side() {
+                                return Err(Flow::Panic(format!(
+                                    "spawn 的任务在作用域退出前未 join，且返回错误：{}",
+                                    display(&v)
+                                )));
+                            }
+                        }
+                        None => unreachable!("budget=None 不会超时"),
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 执行栈顶帧全部已注册 defers（LIFO；defer 内控制流/错误一律忽略，对齐 interp）
+    fn run_top_defers(&mut self) {
+        loop {
+            let d = match self.frames.last_mut() {
+                Some(f) => match f.defers.pop() {
+                    Some(d) => d,
+                    None => return,
+                },
+                None => return,
+            };
+            self.exec_defer(d);
+        }
+    }
+
+    /// 执行单个 defer 块：临时切换栈顶帧的 code/ip（defer 与函数共享槽位布局）；
+    /// defer 内调用的函数帧正常收尾；自身 Ret / Exit / Panic 视为完成（返回值丢弃）
+    fn exec_defer(&mut self, d: u32) {
+        let depth = self.frames.len();
+        let code = Rc::new(self.prog.code_objects[d as usize].clone());
+        let (saved_code, saved_ip) = {
+            let f = self.frames.last_mut().expect("VM 内部错误：帧栈为空");
+            let saved = (f.code.clone(), f.ip);
+            f.code = code;
+            f.ip = 0;
+            saved
+        };
+        loop {
+            match self.step() {
+                Ok(Step::Continue) => {}
+                Ok(Step::Ret(v, err_side)) => {
+                    if self.frames.len() == depth {
+                        break; // defer 自身完成
+                    }
+                    if self.finish_ret(v, err_side).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break, // Exit/Panic 吞掉（对齐 interp `let _ =`）
+            }
+        }
+        let f = self.frames.last_mut().expect("VM 内部错误：帧栈为空");
+        f.code = saved_code;
+        f.ip = saved_ip;
+    }
+
+    /// Exit/Panic 传播：沿途帧的 defers 依次执行 + 未 join 任务跑完（错误丢弃），
+    /// 内层先（对齐 interp 逐层 call_fn_def）
+    fn unwind_to(&mut self, depth: usize) {
+        while self.frames.len() > depth {
+            self.run_top_defers();
+            let f = self.frames.pop().expect("VM 内部错误：帧栈为空");
+            let _ = self.join_leftover_tasks(&f.locals);
+            self.stack.truncate(f.base);
+        }
+        // 主帧栈之外还可能有孤儿任务（返回值逃逸但无人 join）：跑完即丢弃
+        for id in 0..self.tasks.len() {
+            let pending = self
+                .tasks
+                .get(id)
+                .map(|t| matches!(t.state, TaskState::Pending))
+                .unwrap_or(false);
+            if pending {
+                let _ = self.run_task_slice(id, u64::MAX);
+            }
+        }
+    }
+
+    // ── 调用 ──
+
+    /// 压入函数帧：实参按形参序直接绑入（含 self）；参数级 must 在绑定前、调用者帧执行
+    fn push_fn_frame(&mut self, code: Rc<CodeObj>, args: Vec<Value>) -> Result<(), Flow> {
+        if args.len() != code.params.len() {
+            return Err(Flow::Panic(format!(
+                "{} 参数个数不符：期望 {}，实际 {}",
+                code.name,
+                code.params.len(),
+                args.len()
+            )));
+        }
+        for (p, a) in code.params.iter().zip(&args) {
+            for c in &p.musts {
+                self.apply_must(&code.name, &p.name, a, c)?;
+            }
+        }
+        let mut locals = args;
+        locals.resize(code.n_locals as usize, Value::Unit);
+        self.frames.push(VFrame {
+            base: self.stack.len(),
+            ip: 0,
+            locals,
+            defers: Vec::new(),
+            code,
+        });
+        Ok(())
+    }
+
+    /// 间接调用 FnRef / VmClosure：绑定实参并压帧（对齐 interp call_value）
+    fn call_value_push(
+        &mut self,
+        f: Value,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<(), Flow> {
+        match f {
+            Value::FnRef(name) => {
+                let idx = *self
+                    .prog
+                    .fns
+                    .get(&name)
+                    .ok_or_else(|| Flow::Panic(format!("未知函数 {name}")))?;
+                let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+                // 对齐 interp bind_params：命名按名对位、其余按位；未匹配命名静默丢弃
+                let mut bound: Vec<Value> = Vec::new();
+                let mut pos_iter = pos;
+                for p in &code.params {
+                    if code.is_method && std::ptr::eq(p, &code.params[0]) {
+                        continue;
+                    }
+                    if let Some(i) = named.iter().position(|(n, _)| n == &p.name) {
+                        bound.push(named[i].1.clone());
+                    } else if !pos_iter.is_empty() {
+                        bound.push(pos_iter.remove(0));
+                    } else {
+                        return Err(Flow::Panic(format!("参数 {} 缺少实参", p.name)));
+                    }
+                }
+                if !pos_iter.is_empty() {
+                    return Err(Flow::Panic("实参个数超出参数表".into()));
+                }
+                self.push_fn_frame(code, bound)
+            }
+            Value::VmClosure(c) => {
+                if !named.is_empty() {
+                    return Err(Flow::Panic("闭包调用不支持命名实参".into()));
+                }
+                let code = Rc::new(self.prog.code_objects[c.code_idx as usize].clone());
+                if pos.len() != code.params.len() {
+                    return Err(Flow::Panic(format!(
+                        "闭包参数个数不符：期望 {}，实际 {}",
+                        code.params.len(),
+                        pos.len()
+                    )));
+                }
+                let mut locals = c.captures.clone();
+                locals.extend(pos);
+                locals.resize(code.n_locals as usize, Value::Unit);
+                self.frames.push(VFrame {
+                    base: self.stack.len(),
+                    ip: 0,
+                    locals,
+                    defers: Vec::new(),
+                    code,
+                });
+                Ok(())
+            }
+            _ => Err(Flow::Panic(format!("不可调用：{}", display(&f)))),
+        }
+    }
+
+    /// 立即调用并取回结果（map 回调；嵌套执行循环）
+    fn invoke_now(
+        &mut self,
+        f: Value,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<Value, Flow> {
+        let depth = self.frames.len();
+        self.call_value_push(f, pos, named)?;
+        match self.exec_frames(depth)? {
+            FrameOut::Value(v) | FrameOut::ErrVal(v) => Ok(v),
+            FrameOut::Yielded => unreachable!("budget=None 不会让出"),
+        }
+    }
+
+    // ── 绿色线程调度器（docs/字节码指令集_v0.md §6）──
+
+    /// 为任务建帧但不执行：校验 arity（spawn 点，对齐 interp 立即调用）、
+    /// 执行参数级 musts（调用者帧上下文），绑定参数
+    fn build_task_frame(&mut self, callee: Value, args: Vec<Value>) -> Result<VFrame, Flow> {
+        match callee {
+            Value::FnRef(name) => {
+                let idx = *self
+                    .prog
+                    .fns
+                    .get(&name)
+                    .ok_or_else(|| Flow::Panic(format!("未知函数 {name}")))?;
+                let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+                if args.len() != code.params.len() {
+                    return Err(Flow::Panic(format!(
+                        "{} 参数个数不符：期望 {}，实际 {}",
+                        code.name,
+                        code.params.len(),
+                        args.len()
+                    )));
+                }
+                for (p, a) in code.params.iter().zip(&args) {
+                    for c in &p.musts {
+                        self.apply_must(&code.name, &p.name, a, c)?;
+                    }
+                }
+                let mut locals = args;
+                locals.resize(code.n_locals as usize, Value::Unit);
+                Ok(VFrame {
+                    base: 0,
+                    ip: 0,
+                    locals,
+                    defers: Vec::new(),
+                    code,
+                })
+            }
+            Value::VmClosure(c) => {
+                let code = Rc::new(self.prog.code_objects[c.code_idx as usize].clone());
+                if args.len() != code.params.len() {
+                    return Err(Flow::Panic(format!(
+                        "闭包参数个数不符：期望 {}，实际 {}",
+                        code.params.len(),
+                        args.len()
+                    )));
+                }
+                let mut locals = c.captures.clone();
+                locals.extend(args);
+                locals.resize(code.n_locals as usize, Value::Unit);
+                Ok(VFrame {
+                    base: 0,
+                    ip: 0,
+                    locals,
+                    defers: Vec::new(),
+                    code,
+                })
+            }
+            other => Err(Flow::Panic(format!("不可调用：{}", display(&other)))),
+        }
+    }
+
+    /// 建任务并返回 TaskHandle（Task(Box(Int(id)))）
+    fn spawn_task(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Flow> {
+        let frame = self.build_task_frame(callee, args)?;
+        let id = self.tasks.len();
+        self.tasks.push(GreenTask {
+            stack: Vec::new(),
+            frames: vec![frame],
+            state: TaskState::Pending,
+        });
+        Ok(Value::Task(Box::new(Value::Int(id as i64))))
+    }
+
+    /// 跑任务 id 至多 slice_budget 步；返回是否完成。
+    /// 任务体 Panic/Exit 照常传播（对齐 interp 顺序语义：spawn 即刻求值）
+    fn run_task_slice(&mut self, id: usize, slice_budget: u64) -> Result<bool, Flow> {
+        let (tstack, tframes) = {
+            let t = self
+                .tasks
+                .get_mut(id)
+                .ok_or_else(|| Flow::Panic("VM 内部错误：任务不存在".into()))?;
+            (std::mem::take(&mut t.stack), std::mem::take(&mut t.frames))
+        };
+        let s = std::mem::replace(&mut self.stack, tstack);
+        let f = std::mem::replace(&mut self.frames, tframes);
+        let saved_budget = self.budget;
+        self.budget = Some(slice_budget);
+        let r = self.exec_frames(0);
+        self.budget = saved_budget;
+        let nstack = std::mem::replace(&mut self.stack, s);
+        let nframes = std::mem::replace(&mut self.frames, f);
+        let t = self
+            .tasks
+            .get_mut(id)
+            .ok_or_else(|| Flow::Panic("VM 内部错误：任务不存在".into()))?;
+        t.stack = nstack;
+        t.frames = nframes;
+        match r {
+            Ok(FrameOut::Value(v)) | Ok(FrameOut::ErrVal(v)) => {
+                t.state = TaskState::Done(v);
+                Ok(true)
+            }
+            Ok(FrameOut::Yielded) => Ok(false),
+            Err(Flow::Panic(msg)) => {
+                // 任务体 Panic：ip 已越过出错指令、栈失衡，现场不可恢复——
+                // 清空并记录 Panicked；错误向上传播（join 点收到同一错误）
+                t.state = TaskState::Panicked(msg.clone());
+                t.frames.clear();
+                t.stack.clear();
+                Err(Flow::Panic(msg))
+            }
+            Err(e) => {
+                // Exit 等：终止任务现场，向上传播（Exit 将终止整个运行）
+                t.state = TaskState::Panicked(String::new());
+                t.frames.clear();
+                t.stack.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// 调度任务 id 到完成或配额耗尽。
+    /// 返回 Ok(Some(join 结果)) 或 Ok(None) = 配额耗尽（Elapsed）。
+    /// join 结果：任务体值是 Result 原样，否则包为 Ok
+    fn schedule_join(&mut self, id: usize, budget: Option<u64>) -> Result<Option<Value>, Flow> {
+        let mut remaining = budget;
+        while self
+            .tasks
+            .get(id)
+            .map(|t| matches!(t.state, TaskState::Pending))
+            .unwrap_or(false)
+        {
+            let slice = match remaining {
+                None => u64::MAX,
+                Some(0) => return Ok(None),
+                Some(r) => r,
+            };
+            let done = self.run_task_slice(id, slice)?;
+            if let Some(r) = &mut remaining {
+                *r = r.saturating_sub(slice);
+            }
+            let _ = done;
+        }
+        let t = self
+            .tasks
+            .get_mut(id)
+            .ok_or_else(|| Flow::Panic("VM 内部错误：任务不存在".into()))?;
+        match &t.state {
+            TaskState::Done(v) => {
+                let v = v.clone();
+                if matches!(&v, Value::EnumVariant { enum_name, .. } if enum_name == "Result") {
+                    Ok(Some(v))
+                } else {
+                    Ok(Some(Value::result_ok(v)))
+                }
+            }
+            TaskState::Cancelled => Ok(Some(Value::result_err(Value::join_cancelled()))),
+            TaskState::Panicked(msg) => Err(Flow::Panic(msg.clone())),
+            TaskState::Pending => unreachable!("循环退出时任务必已完成"),
+        }
+    }
+
+    // ── 指令分派 ──
+
+    fn step(&mut self) -> Result<Step, Flow> {
+        let code = self.frames.last().expect("VM 内部错误：帧栈为空").code.clone();
+        let ip = self.frames.last().unwrap().ip;
+        if ip >= code.code.len() {
+            return Err(Flow::Panic(format!(
+                "VM 内部错误：{} 指令越界（缺 Ret）",
+                code.name
+            )));
+        }
+        let instr = code.code[ip].clone();
+        self.frames.last_mut().unwrap().ip = ip + 1;
+
+        match instr {
+            Instr::PushConst(c) => {
+                let v = self.const_value(c);
+                self.stack.push(v);
+            }
+            Instr::PushLocal(s) => {
+                let v = self
+                    .frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(s as usize)
+                    .cloned()
+                    .unwrap_or(Value::Unit);
+                self.stack.push(v);
+            }
+            Instr::StoreLocal(s) => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let n = self.frames.len();
+                let f = self.frames.last_mut().unwrap();
+                if (s as usize) >= f.locals.len() {
+                    f.locals.resize(s as usize + 1, Value::Unit);
+                }
+                f.locals[s as usize] = v;
+                let _ = n;
+            }
+            Instr::PushFn(c) => {
+                let name = self.const_name(c);
+                self.stack.push(Value::FnRef(name));
+            }
+            Instr::PushBare(k) => {
+                self.stack.push(match k {
+                    0 => Value::option_none(),
+                    1 => Value::join_elapsed(),
+                    _ => Value::join_cancelled(),
+                });
+            }
+            Instr::PushUnit => self.stack.push(Value::Unit),
+            Instr::Pop => {
+                self.stack.pop().expect("VM 内部错误：栈下溢");
+            }
+            Instr::Dup => {
+                let v = self.stack.last().expect("VM 内部错误：栈下溢").clone();
+                self.stack.push(v);
+            }
+
+            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div => {
+                let op = match instr {
+                    Instr::Add => BinOp::Add,
+                    Instr::Sub => BinOp::Sub,
+                    Instr::Mul => BinOp::Mul,
+                    _ => BinOp::Div,
+                };
+                let r = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let l = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let v = apply_binop(op, &l, &r)?;
+                self.stack.push(v);
+            }
+            Instr::Neg => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                match v {
+                    Value::Int(n) => self.stack.push(Value::Int(-n)),
+                    Value::Float(f) => self.stack.push(Value::Float(-f)),
+                    other => {
+                        return Err(Flow::Panic(format!("无法取负：{}", display(&other))))
+                    }
+                }
+            }
+            Instr::Cmp(k) => {
+                let op = match k {
+                    0 => BinOp::Eq,
+                    1 => BinOp::Ne,
+                    2 => BinOp::Lt,
+                    3 => BinOp::Le,
+                    4 => BinOp::Gt,
+                    _ => BinOp::Ge,
+                };
+                let r = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let l = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let v = apply_binop(op, &l, &r)?;
+                self.stack.push(v);
+            }
+
+            Instr::Jump(t) => self.jump(t),
+            Instr::JumpIfFalse { target, guard } => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                match v {
+                    Value::Bool(false) => self.jump(target),
+                    Value::Bool(true) => {}
+                    other => {
+                        let kind = if guard { "guard 条件应为 Bool，得到 " } else { "if 条件应为 Bool，得到 " };
+                        return Err(Flow::Panic(format!("{kind}{}", display(&other))));
+                    }
+                }
+            }
+            Instr::OrJump(target) => {
+                let matched = match self.stack.last().expect("VM 内部错误：栈下溢") {
+                    // or 双语义（对齐 interp）：Bool true→true / Bool false→rhs；
+                    // Option Some→载荷 / None→rhs
+                    Value::Bool(true) => OrOut::KeepTrue,
+                    Value::Bool(false) => OrOut::Fall,
+                    Value::EnumVariant { enum_name, variant, payload }
+                        if enum_name == "Option" =>
+                    {
+                        if variant == "Some" && payload.len() == 1 {
+                            OrOut::Some(payload[0].clone())
+                        } else {
+                            OrOut::Fall
+                        }
+                    }
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "or 左侧应为 Bool 或 Option，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                match matched {
+                    OrOut::KeepTrue => self.jump(target),
+                    OrOut::Some(p) => {
+                        self.stack.pop();
+                        self.stack.push(p);
+                        self.jump(target);
+                    }
+                    OrOut::Fall => {
+                        self.stack.pop();
+                    }
+                }
+            }
+            Instr::AndJump(target) => {
+                let v = self.stack.last().expect("VM 内部错误：栈下溢").clone();
+                match v {
+                    Value::Bool(false) => self.jump(target),
+                    Value::Bool(true) => {
+                        self.stack.pop();
+                    }
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "and 左侧应为 Bool，得到 {}",
+                            display(&other)
+                        )))
+                    }
+                }
+            }
+            Instr::Question { err_slot, epilogue } => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                if let Some(p) = v.ok_payload() {
+                    let p = p.clone();
+                    self.stack.push(p);
+                } else if v.is_err_side() {
+                    // From 收敛（决策 #19，对齐 interp convert_err_via_from）：
+                    // 载荷类型与当前函数错误类型不一致时，经 impl From[X] for E 转换后再传播
+                    let code = self.frames.last().unwrap().code.clone();
+                    let v = self.convert_err_via_from(v, &code)?;
+                    let f = self.frames.last_mut().unwrap();
+                    if (err_slot as usize) >= f.locals.len() {
+                        f.locals.resize(err_slot as usize + 1, Value::Unit);
+                    }
+                    f.locals[err_slot as usize] = v;
+                    self.jump(epilogue);
+                } else {
+                    return Err(Flow::Panic(format!(
+                        "? 仅作用于 Result/Option，得到 {}",
+                        display(&v)
+                    )));
+                }
+            }
+            Instr::GuardPayload { slot, fail } => {
+                let v = self
+                    .frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(slot as usize)
+                    .cloned()
+                    .expect("VM 内部错误：guard 隐藏槽缺失");
+                if v.is_err_side() {
+                    self.jump(fail);
+                } else if let Some(p) = v.ok_payload() {
+                    let p = p.clone();
+                    self.stack.push(p);
+                } else {
+                    return Err(Flow::Panic(format!(
+                        "guard let 目标应为 Result/Option，得到 {}",
+                        display(&v)
+                    )));
+                }
+            }
+            Instr::Ret | Instr::RetErr => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let err_side = matches!(instr, Instr::RetErr);
+                return Ok(Step::Ret(v, err_side));
+            }
+            Instr::Panic(c) => {
+                let m = self.const_str(c);
+                return Err(Flow::Panic(m));
+            }
+            Instr::PanicShow { slot, prefix } => {
+                let v = self
+                    .frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(slot as usize)
+                    .cloned()
+                    .unwrap_or(Value::Unit);
+                let p = self.const_str(prefix);
+                return Err(Flow::Panic(format!("{p}{}", display(&v))));
+            }
+
+            // ── FFI（决策 #16~#26）──
+            Instr::PushPy(alias) => {
+                let n = self.const_name(alias);
+                let v = self
+                    .py_modules
+                    .get(&n)
+                    .cloned()
+                    .ok_or_else(|| Flow::Panic(format!("未知 Py 模块 {n}")))?;
+                self.stack.push(v);
+            }
+            Instr::AsPy { class } => {
+                let cls = self.const_name(class);
+                let recv = self.stack.pop().expect("VM 内部错误：栈下溢");
+                if let Value::PyHandle(_) = recv {
+                    // FFI：isinstance 下转 → Option[T]（决策 #18，对齐 interp）
+                    let full = self
+                        .dyi
+                        .resolve_class(&cls)
+                        .ok_or_else(|| Flow::Panic(format!("as[{cls}]() 类未在 .dyi 接口声明")))?;
+                    let v = dyad_interp::py::downcast(&recv, &full).map_err(Flow::Panic)?;
+                    self.stack.push(v);
+                } else {
+                    // 非 Py 句柄接收者回落普通方法分派（对齐 interp Expr::Method 行为）
+                    match self.call_method(recv, "as", Vec::new(), Vec::new())? {
+                        MethodOut::Value(v) => self.stack.push(v),
+                        MethodOut::Frame(code, args) => self.push_fn_frame(code, args)?,
+                    }
+                }
+            }
+
+            Instr::MakeList(n) => {
+                let items = self.pop_n(n as usize);
+                self.stack.push(Value::List(Rc::new(RefCell::new(items))));
+            }
+            Instr::MakeTuple(n) => {
+                let items = self.pop_n(n as usize);
+                self.stack.push(Value::Tuple(items));
+            }
+            Instr::MakeRange { inclusive } => {
+                let t = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let f = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let Value::Int(f) = f else {
+                    return Err(Flow::Panic("range 起点应为 Int".into()));
+                };
+                let Value::Int(t) = t else {
+                    return Err(Flow::Panic("range 终点应为 Int".into()));
+                };
+                self.stack.push(Value::Range(f, t, inclusive));
+            }
+            // 开区间 range 表达式的起点校验（对齐 interp）：
+            // 非 Int → Panic 原文；Int → 压回，由后续 Pop+Panic 报「开区间不支持迭代」
+            Instr::CheckInt(c) => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                if matches!(v, Value::Int(_)) {
+                    self.stack.push(v);
+                } else {
+                    return Err(Flow::Panic(self.const_str(c)));
+                }
+            }
+            Instr::MakeStruct { name, fields, has_pos } => {
+                let values = self.pop_n(fields.len());
+                let sname = self.const_name(name);
+                let field_names: Vec<String> =
+                    fields.iter().map(|f| self.const_name(*f)).collect();
+                let v = self.make_struct(&sname, &field_names, values, has_pos)?;
+                self.stack.push(v);
+            }
+            Instr::MakeVariant { enum_, variant, argc } => {
+                let payload = self.pop_n(argc as usize);
+                let ename = self.const_name(enum_);
+                let vname = self.const_name(variant);
+                let arity = self
+                    .prog
+                    .enums
+                    .get(&ename)
+                    .and_then(|vs| vs.iter().find(|(v, _)| v == &vname))
+                    .map(|(_, a)| *a)
+                    .unwrap_or(argc as usize);
+                if payload.len() != arity {
+                    return Err(Flow::Panic(format!(
+                        "{vname} 参数个数不符：期望 {arity}，实际 {}",
+                        payload.len()
+                    )));
+                }
+                self.stack.push(Value::EnumVariant {
+                    enum_name: ename,
+                    variant: vname,
+                    payload,
+                });
+            }
+            Instr::StrBuild { lits, n_interp } => {
+                let parts = self.pop_n(n_interp as usize);
+                let mut out = String::new();
+                for (i, seg) in lits.iter().enumerate() {
+                    out.push_str(&self.const_str(*seg));
+                    if i < n_interp as usize {
+                        out.push_str(&display(&parts[i]));
+                    }
+                }
+                self.stack.push(Value::Str(out));
+            }
+            Instr::GetField(name) => {
+                let recv = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let n = self.const_name(name);
+                match &recv {
+                    Value::Struct(_, fields) => {
+                        let v = fields
+                            .borrow()
+                            .get(&n)
+                            .cloned()
+                            .ok_or_else(|| Flow::Panic(format!("无字段 {n}")))?;
+                        self.stack.push(v);
+                    }
+                    // FFI：Py 句柄 getattr（transformers.AutoTokenizer 属性链，决策 #18）
+                    Value::PyHandle(_) => {
+                        let v = dyad_interp::py::get_attr(&recv, &n).map_err(Flow::Panic)?;
+                        self.stack.push(v);
+                    }
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "不能访问非 struct 值的字段：{}.{}",
+                            display(other),
+                            n
+                        )))
+                    }
+                }
+            }
+            Instr::SetField(name) => {
+                let recv = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let value = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let n = self.const_name(name);
+                match recv {
+                    Value::Struct(sname, fields) => {
+                        self.check_field_musts(&sname, &n, &value)?;
+                        fields.borrow_mut().insert(n, value);
+                    }
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "不能对非 struct 值赋字段：{}",
+                            display(&other)
+                        )))
+                    }
+                }
+                self.stack.push(Value::Unit);
+            }
+            Instr::IndexGet => {
+                let i = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let r = self.stack.pop().expect("VM 内部错误：栈下溢");
+                match (&r, &i) {
+                    (Value::List(l), Value::Int(n)) => {
+                        let items = l.borrow();
+                        let n = *n;
+                        if n < 0 || n as usize >= items.len() {
+                            return Err(Flow::Panic(format!(
+                                "下标越界：{n}（长度 {}）",
+                                items.len()
+                            )));
+                        }
+                        let v = items[n as usize].clone();
+                        self.stack.push(v);
+                    }
+                    (Value::Map(m), Value::Str(k)) => {
+                        let v = m
+                            .borrow()
+                            .get(k)
+                            .cloned()
+                            .ok_or_else(|| Flow::Panic(format!("Map 无键 {k}")))?;
+                        self.stack.push(v);
+                    }
+                    // FFI：Py 句柄下标（决策 #18）
+                    (Value::PyHandle(_), _) => {
+                        let v = dyad_interp::py::get_item(&r, &i).map_err(Flow::Panic)?;
+                        self.stack.push(v);
+                    }
+                    _ => {
+                        return Err(Flow::Panic(format!(
+                            "不支持下标访问：{}[{}]",
+                            display(&r),
+                            display(&i)
+                        )))
+                    }
+                }
+            }
+            Instr::IndexSet => {
+                let i = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let r = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let value = self.stack.pop().expect("VM 内部错误：栈下溢");
+                match (&r, &i) {
+                    (Value::List(l), Value::Int(n)) => {
+                        let mut items = l.borrow_mut();
+                        let n = *n;
+                        if n < 0 || n as usize >= items.len() {
+                            return Err(Flow::Panic(format!(
+                                "下标越界：{n}（长度 {}）",
+                                items.len()
+                            )));
+                        }
+                        items[n as usize] = value;
+                    }
+                    (Value::Map(m), Value::Str(k)) => {
+                        m.borrow_mut().insert(k.clone(), value);
+                    }
+                    _ => {
+                        return Err(Flow::Panic(format!(
+                            "不支持下标赋值：{}[{}]",
+                            display(&r),
+                            display(&i)
+                        )))
+                    }
+                }
+            }
+
+            Instr::Call { code, argc } => {
+                let args = self.pop_n(argc as usize);
+                let callee = Rc::new(self.prog.code_objects[code as usize].clone());
+                self.push_fn_frame(callee, args)?;
+            }
+            Instr::CallIndirect { argc, names } => {
+                let named_vals = self.pop_n(names.len());
+                let pos = self.pop_n(argc as usize);
+                let f = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let named: Vec<(String, Value)> = named_vals
+                    .into_iter()
+                    .zip(names.iter())
+                    .map(|(v, n)| (self.const_name(*n), v))
+                    .collect();
+                if let Value::PyHandle(_) = &f {
+                    // FFI：Py 句柄间接调用（决策 #18）——成功 → Ok 包装（checker 契约
+                    // Result[Py, PyError]）；异常 → 当前函数返回 Err(PyError)
+                    match dyad_interp::py::call_value(&f, &pos, &named) {
+                        Ok(r) => self.stack.push(Value::result_ok(r)),
+                        Err(e) => return Ok(Step::Ret(Value::result_err(e), true)),
+                    }
+                } else {
+                    self.call_value_push(f, pos, named)?;
+                }
+            }
+            Instr::CallMethod { name, argc, names } => {
+                let named_vals = self.pop_n(names.len());
+                let pos = self.pop_n(argc as usize);
+                let recv = self.stack.pop().expect("VM 内部错误：栈下溢");
+                let n = self.const_name(name);
+                let named: Vec<(String, Value)> = named_vals
+                    .into_iter()
+                    .zip(names.iter())
+                    .map(|(v, n)| (self.const_name(*n), v))
+                    .collect();
+                if let Value::PyHandle(_) = recv {
+                    // FFI：Py 句柄方法调用 → getattr(name) + call（kwargs 透传，决策 #26）；
+                    // throws 按 .dyi 方法池首个声明包装 Ok；异常 → 当前函数返回 Err(PyError)
+                    //（对齐 interp Flow::Err 到函数边界）
+                    if n == "as" {
+                        return Err(Flow::Panic("as[T]() 缺少类型实参".into()));
+                    }
+                    let dyi = Rc::clone(&self.dyi);
+                    let throws =
+                        dyi.method_pool(&n).first().map(|f| f.throws).unwrap_or(false);
+                    let f = dyad_interp::py::get_attr(&recv, &n).map_err(Flow::Panic)?;
+                    match dyad_interp::py::call_value(&f, &pos, &named) {
+                        Ok(r) => self.stack.push(if throws { Value::result_ok(r) } else { r }),
+                        Err(e) => return Ok(Step::Ret(Value::result_err(e), true)),
+                    }
+                } else {
+                    match self.call_method(recv, &n, pos, named)? {
+                        MethodOut::Value(v) => self.stack.push(v),
+                        MethodOut::Frame(code, args) => self.push_fn_frame(code, args)?,
+                    }
+                }
+            }
+            Instr::CallPy { path, argc, names } => {
+                // FFI：py 模块前缀调用 → 首段模块句柄 → 中段 getattr 链 → 末段调用；
+                // throws 按 .dyi 声明包装 Ok（决策 #16/#18/#19，对齐 interp）
+                let named_vals = self.pop_n(names.len());
+                let pos = self.pop_n(argc as usize);
+                let p = self.const_name(path);
+                let segs: Vec<&str> = p.split('.').collect();
+                let mut v = self
+                    .py_modules
+                    .get(segs[0])
+                    .cloned()
+                    .ok_or_else(|| Flow::Panic(format!("未知 Py 模块 {}", segs[0])))?;
+                for s in &segs[1..segs.len() - 1] {
+                    v = dyad_interp::py::get_attr(&v, s).map_err(Flow::Panic)?;
+                }
+                let f = dyad_interp::py::get_attr(&v, segs[segs.len() - 1])
+                    .map_err(Flow::Panic)?;
+                let named: Vec<(String, Value)> = named_vals
+                    .into_iter()
+                    .zip(names.iter())
+                    .map(|(v, n)| (self.const_name(*n), v))
+                    .collect();
+                let dyi = Rc::clone(&self.dyi);
+                let seg_owned: Vec<String> = segs.iter().map(|s| s.to_string()).collect();
+                let throws = dyi
+                    .module_fn(segs[0], &seg_owned[1..])
+                    .map(|f| f.throws)
+                    .or_else(|| {
+                        if segs.len() >= 3 {
+                            dyi.class_method(segs[segs.len() - 2], segs[segs.len() - 1])
+                                .map(|f| f.throws)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
+                match dyad_interp::py::call_value(&f, &pos, &named) {
+                    Ok(r) => self.stack.push(if throws { Value::result_ok(r) } else { r }),
+                    Err(e) => return Ok(Step::Ret(Value::result_err(e), true)),
+                }
+            }
+            Instr::CallBuiltin { path, argc } => {
+                let args = self.pop_n(argc as usize);
+                let p = self.const_name(path);
+                if let Some(v) = self.builtin_call(&p, args)? {
+                    self.stack.push(v);
+                }
+            }
+            Instr::MakeClosure { code, captures } => {
+                let vals: Vec<Value> = captures
+                    .iter()
+                    .map(|s| {
+                        self.frames
+                            .last()
+                            .unwrap()
+                            .locals
+                            .get(*s as usize)
+                            .cloned()
+                            .unwrap_or(Value::Unit)
+                    })
+                    .collect();
+                self.stack.push(Value::VmClosure(Rc::new(VmClosureVal {
+                    code_idx: code,
+                    captures: vals,
+                })));
+            }
+            Instr::SpawnSeq => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                // 闭包 → 绿色线程任务（延迟执行）；其他值 → 即时 Task(join 原样返回)
+                let h = if let Value::VmClosure(c) = v {
+                    self.spawn_task(Value::VmClosure(c), Vec::new())?
+                } else {
+                    Value::Task(Box::new(v))
+                };
+                self.stack.push(h);
+            }
+            Instr::SpawnCall { argc } => {
+                let args = self.pop_n(argc as usize);
+                let callee = self.stack.pop().expect("VM 内部错误：栈下溢");
+                // spawn 调用糖：被调 + 实参在 spawn 时求值/校验，任务体延迟执行
+                let h = self.spawn_task(callee, args)?;
+                self.stack.push(h);
+            }
+            Instr::RegisterDefer(d) => {
+                self.frames.last_mut().unwrap().defers.push(d);
+            }
+
+            Instr::MatchVariant { slot, name, n, fail } => {
+                let v = self
+                    .frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(slot as usize)
+                    .cloned()
+                    .unwrap_or(Value::Unit);
+                let nme = self.const_name(name);
+                match v {
+                    Value::EnumVariant { variant, payload, .. }
+                        if variant == nme && payload.len() == n as usize =>
+                    {
+                        for p in payload {
+                            self.stack.push(p);
+                        }
+                    }
+                    _ => self.jump(fail),
+                }
+            }
+            Instr::MatchBare { slot, name, dst } => {
+                let v = self
+                    .frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(slot as usize)
+                    .cloned()
+                    .unwrap_or(Value::Unit);
+                let nme = self.const_name(name);
+                // 裸 Ident 匹配空载荷变体 → 不绑定；否则绑定值（对齐 interp match_pattern）
+                let is_bare = matches!(
+                    &v,
+                    Value::EnumVariant { variant, payload, .. }
+                        if variant == &nme && payload.is_empty()
+                );
+                if !is_bare {
+                    let f = self.frames.last_mut().unwrap();
+                    if (dst as usize) >= f.locals.len() {
+                        f.locals.resize(dst as usize + 1, Value::Unit);
+                    }
+                    f.locals[dst as usize] = v;
+                }
+            }
+            Instr::MatchLiteral { slot, lit, fail } => {
+                let v = self
+                    .frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(slot as usize)
+                    .cloned()
+                    .unwrap_or(Value::Unit);
+                let lit = self.const_value(lit);
+                // 严格同类型相等（对齐 interp Pattern::Literal）
+                let hit = match (&lit, &v) {
+                    (Value::Int(a), Value::Int(b)) => a == b,
+                    (Value::Float(a), Value::Float(b)) => a == b,
+                    (Value::Str(a), Value::Str(b)) => a == b,
+                    (Value::Bool(a), Value::Bool(b)) => a == b,
+                    _ => false,
+                };
+                if !hit {
+                    self.jump(fail);
+                }
+            }
+            Instr::MatchTuple { slot, arity, fail } => {
+                let v = self
+                    .frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(slot as usize)
+                    .cloned()
+                    .unwrap_or(Value::Unit);
+                match v {
+                    Value::Tuple(items) if items.len() == arity as usize => {
+                        for it in items {
+                            self.stack.push(it);
+                        }
+                    }
+                    _ => self.jump(fail),
+                }
+            }
+
+            Instr::IterMake => {
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                match v {
+                    Value::List(l) => {
+                        let items = l.borrow().clone();
+                        self.stack
+                            .push(Value::List(Rc::new(RefCell::new(items))));
+                    }
+                    Value::Range(f, t, inc) => {
+                        // 物化为快照 List（对齐 interp：迭代中 push 不影响遍历）
+                        let end = if inc { t + 1 } else { t };
+                        let items: Vec<Value> =
+                            (f..end).map(Value::Int).collect();
+                        self.stack
+                            .push(Value::List(Rc::new(RefCell::new(items))));
+                    }
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "for 迭代目标应为 List 或 Range，得到 {}",
+                            display(&other)
+                        )))
+                    }
+                }
+            }
+            Instr::IterNext { iter_slot, idx_slot, item_slot, done } => {
+                let f = self.frames.last().unwrap();
+                let idx = match f.locals.get(idx_slot as usize) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                let hit = match f.locals.get(iter_slot as usize) {
+                    Some(Value::List(l)) => {
+                        let items = l.borrow();
+                        if (idx as usize) < items.len() {
+                            Some(items[idx as usize].clone())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match hit {
+                    Some(item) => {
+                        let f = self.frames.last_mut().unwrap();
+                        f.locals[item_slot as usize] = item;
+                        f.locals[idx_slot as usize] = Value::Int(idx + 1);
+                    }
+                    None => self.jump(done),
+                }
+            }
+        }
+        Ok(Step::Continue)
+    }
+
+    fn jump(&mut self, target: u32) {
+        self.frames.last_mut().unwrap().ip = target as usize;
+    }
+
+    fn pop_n(&mut self, n: usize) -> Vec<Value> {
+        let start = self
+            .stack
+            .len()
+            .checked_sub(n)
+            .expect("VM 内部错误：栈下溢");
+        self.stack.drain(start..).collect()
+    }
+
+    fn const_value(&self, c: u32) -> Value {
+        match &self.prog.consts[c as usize] {
+            Const::Int(n) => Value::Int(*n),
+            Const::Float(f) => Value::Float(*f),
+            Const::Str(s) => Value::Str(s.clone()),
+            Const::Duration(us) => Value::Duration(*us),
+            Const::Bool(b) => Value::Bool(*b),
+            Const::Name(s) => Value::Str(s.clone()),
+        }
+    }
+
+    fn const_name(&self, c: u32) -> String {
+        match &self.prog.consts[c as usize] {
+            Const::Name(s) => s.clone(),
+            Const::Str(s) => s.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn const_str(&self, c: u32) -> String {
+        match &self.prog.consts[c as usize] {
+            Const::Str(s) => s.clone(),
+            Const::Name(s) => s.clone(),
+            _ => String::new(),
+        }
+    }
+
+    // ── 内建 ──
+
+    /// 内建调用：返回 Some(v) = 压返回值，None = 无返回值（Exit 直接传播）
+    fn builtin_call(&mut self, path: &str, args: Vec<Value>) -> Result<Option<Value>, Flow> {
+        let need = |n: usize, k: usize| -> Result<(), Flow> {
+            if k != n {
+                return Err(Flow::Panic(format!(
+                    "{path} 参数个数不符：期望 {n}，实际 {k}"
+                )));
+            }
+            Ok(())
+        };
+        match path {
+            "Ok" => {
+                need(1, args.len())?;
+                Ok(Some(Value::result_ok(args.into_iter().next().unwrap())))
+            }
+            "Err" => {
+                need(1, args.len())?;
+                let e = args.into_iter().next().unwrap();
+                Ok(Some(Value::EnumVariant {
+                    enum_name: "Result".into(),
+                    variant: "Err".into(),
+                    payload: vec![e],
+                }))
+            }
+            "Some" => {
+                need(1, args.len())?;
+                let v = args.into_iter().next().unwrap();
+                Ok(Some(Value::EnumVariant {
+                    enum_name: "Option".into(),
+                    variant: "Some".into(),
+                    payload: vec![v],
+                }))
+            }
+            "None" => {
+                need(0, args.len())?;
+                Ok(Some(Value::option_none()))
+            }
+            "Failed" => {
+                need(1, args.len())?;
+                let e = args.into_iter().next().unwrap();
+                Ok(Some(Value::join_failed(e)))
+            }
+            "Elapsed" | "Cancelled" => {
+                need(0, args.len())?;
+                Ok(Some(if path == "Elapsed" {
+                    Value::join_elapsed()
+                } else {
+                    Value::join_cancelled()
+                }))
+            }
+            "Semaphore" => {
+                need(1, args.len())?;
+                match &args[0] {
+                    Value::Int(n) => Ok(Some(Value::Semaphore(*n as i32))),
+                    other => Err(Flow::Panic(format!(
+                        "Semaphore 参数应为 Int，得到 {}",
+                        display(other)
+                    ))),
+                }
+            }
+            "range" => {
+                need(1, args.len())?;
+                match &args[0] {
+                    v @ Value::Range(..) => Ok(Some(v.clone())),
+                    other => Err(Flow::Panic(format!(
+                        "range 参数应为区间表达式，得到 {}",
+                        display(other)
+                    ))),
+                }
+            }
+            "zip" => {
+                need(2, args.len())?;
+                let (a, b) = match (&args[0], &args[1]) {
+                    (Value::List(a), Value::List(b)) => (a.borrow().clone(), b.borrow().clone()),
+                    _ => {
+                        return Err(Flow::Panic("zip 参数应为 List".into()));
+                    }
+                };
+                let n = a.len().min(b.len());
+                let out: Vec<Value> = (0..n)
+                    .map(|i| Value::Tuple(vec![a[i].clone(), b[i].clone()]))
+                    .collect();
+                Ok(Some(Value::List(Rc::new(RefCell::new(out)))))
+            }
+            "exit" => {
+                need(1, args.len())?;
+                match &args[0] {
+                    Value::Int(n) => Err(Flow::Exit(*n as i32)),
+                    other => Err(Flow::Panic(format!(
+                        "exit 参数应为 Int，得到 {}",
+                        display(other)
+                    ))),
+                }
+            }
+            "log.info" | "log.warn" | "log.error" => {
+                need(1, args.len())?;
+                let msg = display(&args[0]);
+                let level = path.strip_prefix("log.").unwrap();
+                self.logs.push(format!("[{level}] {msg}"));
+                if level == "info" {
+                    println!("[info] {msg}");
+                } else {
+                    eprintln!("[{level}] {msg}");
+                }
+                Ok(Some(Value::Unit))
+            }
+            "env.required" => {
+                need(1, args.len())?;
+                let Value::Str(k) = &args[0] else {
+                    return Err(Flow::Panic("env.required 参数应为 String".into()));
+                };
+                match std::env::var(k) {
+                    Ok(v) => Ok(Some(Value::Str(v))),
+                    Err(_) => Err(Flow::Panic(format!("环境变量 {k} 未设置"))),
+                }
+            }
+            "env.get" => {
+                need(1, args.len())?;
+                let Value::Str(k) = &args[0] else {
+                    return Err(Flow::Panic("env.get 参数应为 String".into()));
+                };
+                Ok(Some(match std::env::var(k) {
+                    Ok(v) => Value::EnumVariant {
+                        enum_name: "Option".into(),
+                        variant: "Some".into(),
+                        payload: vec![Value::Str(v)],
+                    },
+                    Err(_) => Value::option_none(),
+                }))
+            }
+            "fs.glob" => {
+                need(1, args.len())?;
+                let Value::Str(pat) = &args[0] else {
+                    return Err(Flow::Panic("fs.glob 参数应为 String".into()));
+                };
+                let mut hits: Vec<String> = Vec::new();
+                collect_glob(pat, &mut hits)?;
+                hits.sort();
+                let out = hits.into_iter().map(Value::Str).collect();
+                Ok(Some(Value::List(Rc::new(RefCell::new(out)))))
+            }
+            "csv.read" => {
+                // checker 契约 Result[List[Map[String,String]], String]：
+                // IO/解析失败作为 Err 值沿 `?` 传播（复用 interp 解析器，双后端一致）
+                need(1, args.len())?;
+                let Value::Str(p) = &args[0] else {
+                    return Err(Flow::Panic("csv.read 参数应为 String".into()));
+                };
+                Ok(Some(match dyad_interp::csv_read_rows(p) {
+                    Ok(v) => Value::result_ok(v),
+                    Err(msg) => Value::result_err(Value::Str(msg)),
+                }))
+            }
+            _ => Err(Flow::Panic(format!("未知内建 {path}"))),
+        }
+    }
+
+    /// struct 字面量构造（对齐 interp：未知字段 → 位置实参 → 缺字段 三级校验 → must）
+    fn make_struct(
+        &mut self,
+        sname: &str,
+        field_names: &[String],
+        values: Vec<Value>,
+        has_pos: bool,
+    ) -> Result<Value, Flow> {
+        let decl = self
+            .prog
+            .structs
+            .get(sname)
+            .cloned()
+            .unwrap_or_default();
+        let mut map: HashMap<String, Value> = HashMap::new();
+        for (fname, v) in field_names.iter().zip(values) {
+            if !decl.contains(fname) {
+                return Err(Flow::Panic(format!("{sname} 无字段 {fname}")));
+            }
+            map.insert(fname.clone(), v);
+        }
+        if has_pos {
+            return Err(Flow::Panic("struct 字面量须用命名参数".into()));
+        }
+        let missing: Vec<String> = decl
+            .iter()
+            .filter(|f| !map.contains_key(*f))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(Flow::Panic(format!(
+                "{sname} 缺少字段：{}",
+                missing.join(", ")
+            )));
+        }
+        // 构造点执行字段 must 约束
+        if let Some(musts) = self.prog.struct_musts.get(sname).cloned() {
+            for (fname, cs) in &musts {
+                let v = map.get(fname).cloned().unwrap_or(Value::Unit);
+                for c in cs {
+                    self.apply_must(sname, fname, &v, c)?;
+                }
+            }
+        }
+        Ok(Value::Struct(sname.to_string(), Rc::new(RefCell::new(map))))
+    }
+
+    /// 方法分派（对齐 interp call_method）：内建表 → impl 表
+    fn call_method(
+        &mut self,
+        recv: Value,
+        name: &str,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<MethodOut, Flow> {
+        // 命名实参仅 impl 方法支持（按签名绑定）；内建方法一律位置实参
+        let impl_recv = matches!(recv, Value::Struct(..) | Value::EnumVariant { .. });
+        if !named.is_empty() && !impl_recv {
+            return Err(Flow::Panic(format!("{name} 不支持命名实参")));
+        }
+        match (&recv, name) {
+            (Value::Str(s), "len") => Ok(MethodOut::Value(Value::Int(s.chars().count() as i64))),
+            (Value::List(l), "len") => Ok(MethodOut::Value(Value::Int(l.borrow().len() as i64))),
+            (Value::List(l), "push") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("push 需要 1 个参数".into()));
+                }
+                l.borrow_mut().push(pos.into_iter().next().unwrap());
+                Ok(MethodOut::Value(Value::Unit))
+            }
+            (Value::List(l), "map") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("map 需要 1 个参数".into()));
+                }
+                let f = pos.into_iter().next().unwrap();
+                let items = l.borrow().clone();
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.invoke_now(f.clone(), vec![item], Vec::new())?);
+                }
+                Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
+            }
+            (Value::List(l), "chunks") => {
+                let n = match pos.first() {
+                    Some(Value::Int(n)) if *n > 0 => *n as usize,
+                    _ => return Err(Flow::Panic("chunks 参数应为正 Int".into())),
+                };
+                let items = l.borrow().clone();
+                let mut out: Vec<Value> = Vec::new();
+                for chunk in items.chunks(n) {
+                    out.push(Value::List(Rc::new(RefCell::new(chunk.to_vec()))));
+                }
+                Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
+            }
+            (Value::Task(t), "join") => {
+                // 调度器任务：跑到完成；即时 Task：结果直接呈现（顺序语义）
+                // join 结果：Result 原样返回，否则包为 Ok；join 一次性检查在 check 层 D0108
+                let id_or = match &**t {
+                    Value::Int(i) if *i >= 0 => Some(*i as usize),
+                    _ => None,
+                };
+                match id_or {
+                    Some(id) => match self.schedule_join(id, None)? {
+                        Some(v) => Ok(MethodOut::Value(v)),
+                        None => Ok(MethodOut::Value(Value::join_cancelled())),
+                    },
+                    None => {
+                        let inner = (**t).clone();
+                        if matches!(
+                            &inner,
+                            Value::EnumVariant { enum_name, .. } if enum_name == "Result"
+                        ) {
+                            Ok(MethodOut::Value(inner))
+                        } else {
+                            Ok(MethodOut::Value(Value::result_ok(inner)))
+                        }
+                    }
+                }
+            }
+            (Value::Task(t), "join_timeout") => {
+                // 调度器任务：步数配额 = Duration 微秒换算（1ms ≈ 1000 步）；
+                // 配额耗尽 → Elapsed，任务标记取消（取消传播）
+                // 非 Duration 实参对齐 interp：忽略（等同 join）
+                let id_or = match &**t {
+                    Value::Int(i) if *i >= 0 => Some(*i as usize),
+                    _ => None,
+                };
+                match id_or {
+                    Some(id) => {
+                        let budget = match pos.first() {
+                            Some(Value::Duration(us)) => {
+                                Some((*us as u64 / 1000) * STEPS_PER_MS)
+                            }
+                            _ => None,
+                        };
+                        match self.schedule_join(id, budget)? {
+                            Some(v) => Ok(MethodOut::Value(v)),
+                            None => {
+                                self.tasks[id].state = TaskState::Cancelled;
+                                Ok(MethodOut::Value(Value::result_err(Value::join_elapsed())))
+                            }
+                        }
+                    }
+                    None => {
+                        let inner = (**t).clone();
+                        if matches!(
+                            &inner,
+                            Value::EnumVariant { enum_name, .. } if enum_name == "Result"
+                        ) {
+                            Ok(MethodOut::Value(inner))
+                        } else {
+                            Ok(MethodOut::Value(Value::result_ok(inner)))
+                        }
+                    }
+                }
+            }
+            (Value::Semaphore(_), "acquire") => Ok(MethodOut::Value(Value::Permit)),
+            (Value::Permit, "release") => Ok(MethodOut::Value(Value::Unit)),
+            _ => {
+                let tname = match &recv {
+                    Value::Struct(name, _) => name.clone(),
+                    Value::EnumVariant { enum_name, .. } => enum_name.clone(),
+                    _ => String::new(),
+                };
+                if let Some(&idx) = self
+                    .prog
+                    .methods
+                    .get(&tname)
+                    .and_then(|m| m.get(name))
+                {
+                    let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+                    // 对齐 interp bind_params：命名按名对位、其余按位（跳 self）；未匹配命名静默丢弃
+                    let mut bound: Vec<Value> = Vec::new();
+                    let mut pos_iter = pos;
+                    for (i, p) in code.params.iter().enumerate() {
+                        if i == 0 && code.is_method {
+                            continue; // self
+                        }
+                        if let Some(j) = named.iter().position(|(n, _)| n == &p.name) {
+                            bound.push(named[j].1.clone());
+                        } else if !pos_iter.is_empty() {
+                            bound.push(pos_iter.remove(0));
+                        } else {
+                            return Err(Flow::Panic(format!("参数 {} 缺少实参", p.name)));
+                        }
+                    }
+                    if !pos_iter.is_empty() {
+                        return Err(Flow::Panic("实参个数超出参数表".into()));
+                    }
+                    let mut vals = vec![recv];
+                    vals.extend(bound);
+                    Ok(MethodOut::Frame(code, vals))
+                } else {
+                    Err(Flow::Panic(format!("{} 无方法 {name}", display(&recv))))
+                }
+            }
+        }
+    }
+
+    // ── must 校验（对齐 interp apply_must/must_int/must_len；参数求值走 mini-eval）──
+
+    /// `?` 传播前的 From 转换（决策 #19，对齐 interp convert_err_via_from）：
+    /// err 侧载荷类型 ≠ 当前函数错误类型时，查 impl From[X] for E（methods[E]["from"]）转换
+    fn convert_err_via_from(&mut self, v: Value, code: &Rc<CodeObj>) -> Result<Value, Flow> {
+        let Some(err_ty) = &code.err_ty else { return Ok(v) };
+        // 只处理 Result.Err 单载荷（JoinError 同名直通；Option 无错误收敛概念）
+        let (payload_ty, payload) = match &v {
+            Value::EnumVariant { enum_name, variant, payload }
+                if enum_name == "Result" && variant == "Err" && payload.len() == 1 =>
+            {
+                (payload_type_name(&payload[0]), payload[0].clone())
+            }
+            _ => return Ok(v),
+        };
+        if payload_ty.as_deref() == Some(err_ty.as_str()) {
+            return Ok(v); // 同类型，无需转换
+        }
+        if let Some(&idx) = self.prog.methods.get(err_ty).and_then(|m| m.get("from")) {
+            let conv = Rc::new(self.prog.code_objects[idx as usize].clone());
+            let depth = self.frames.len();
+            self.push_fn_frame(conv, vec![payload])?;
+            if let Ok(FrameOut::Value(r) | FrameOut::ErrVal(r)) = self.exec_frames(depth) {
+                return Ok(Value::result_err(r));
+            }
+        }
+        Ok(v)
+    }
+
+    fn check_ret_musts(&mut self, code: &Rc<CodeObj>, v: &Value) -> Result<(), Flow> {
+        if code.ret_musts.is_empty() {
+            return Ok(());
+        }
+        for c in &code.ret_musts {
+            self.apply_must(&code.name, "返回值", v, c)?;
+        }
+        Ok(())
+    }
+
+    fn check_field_musts(&mut self, sname: &str, field: &str, v: &Value) -> Result<(), Flow> {
+        let cs = self
+            .prog
+            .struct_musts
+            .get(sname)
+            .and_then(|m| m.get(field))
+            .cloned()
+            .unwrap_or_default();
+        for c in &cs {
+            self.apply_must(sname, field, v, c)?;
+        }
+        Ok(())
+    }
+
+    /// must 约束参数求值（mini-eval）：字面量 / 负号 / 算术 / 单段名称 / 区间表达式。
+    /// interp 全量 eval_expr 的子集；check 层已保证约束合法性（D0109）
+    fn must_eval(&self, e: &Expr) -> Result<Value, Flow> {
+        match e {
+            Expr::Int { text, .. } => Ok(Value::Int(text.parse().unwrap_or(0))),
+            Expr::Float { text, .. } => Ok(Value::Float(text.parse().unwrap_or(0.0))),
+            Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
+            Expr::NoneLit { .. } => Ok(Value::option_none()),
+            Expr::Str { parts, .. } => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        StrPart::Lit(s) => out.push_str(s),
+                        StrPart::Interp(x) => {
+                            let v = self.must_eval(x)?;
+                            out.push_str(&display(&v));
+                        }
+                    }
+                }
+                Ok(Value::Str(out))
+            }
+            Expr::UnaryNeg { inner, .. } => {
+                let v = self.must_eval(inner)?;
+                match v {
+                    Value::Int(n) => Ok(Value::Int(-n)),
+                    Value::Float(f) => Ok(Value::Float(-f)),
+                    other => Err(Flow::Panic(format!("无法取负：{}", display(&other)))),
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let l = self.must_eval(lhs)?;
+                let r = self.must_eval(rhs)?;
+                apply_binop(*op, &l, &r)
+            }
+            Expr::Path { segs, .. } if segs.len() == 1 => {
+                let name = &segs[0];
+                // 名称 → 当前帧槽位（must 参数引用局部变量）
+                if let Some(f) = self.frames.last() {
+                    if let Some(slot) = f.code.names.get(name) {
+                        return Ok(f
+                            .locals
+                            .get(*slot as usize)
+                            .cloned()
+                            .unwrap_or(Value::Unit));
+                    }
+                }
+                match name.as_str() {
+                    "None" => Ok(Value::option_none()),
+                    "Elapsed" => Ok(Value::join_elapsed()),
+                    "Cancelled" => Ok(Value::join_cancelled()),
+                    _ => Err(Flow::Panic(format!("未知名称：{name}"))),
+                }
+            }
+            Expr::Range { from, to, inclusive, .. } => {
+                let f = self.must_eval(from)?;
+                let Value::Int(f) = f else {
+                    return Err(Flow::Panic("range 起点应为 Int".into()));
+                };
+                let t = match to {
+                    Some(t) => match self.must_eval(t)? {
+                        Value::Int(n) => n,
+                        _ => return Err(Flow::Panic("range 终点应为 Int".into())),
+                    },
+                    None => {
+                        return Err(Flow::Panic("开区间 range 暂不支持运行时迭代".into()))
+                    }
+                };
+                Ok(Value::Range(f, t, *inclusive))
+            }
+            _ => Err(Flow::Panic(
+                "VM 暂不支持 must 参数中的该表达式（受支持：字面量/名称/算术/区间）".into(),
+            )),
+        }
+    }
+
+    fn must_int(&self, e: &Expr, sname: &str, field: &str, op: &str) -> Result<i64, Flow> {
+        match self.must_eval(e)? {
+            Value::Int(n) => Ok(n),
+            other => Err(Flow::Panic(format!(
+                "{sname}.{field}: must {op} 参数应为 Int，得到 {}",
+                display(&other)
+            ))),
+        }
+    }
+
+    fn must_len(&self, v: &Value, sname: &str, field: &str) -> Result<i64, Flow> {
+        match v {
+            Value::Str(s) => Ok(s.chars().count() as i64),
+            Value::List(l) => Ok(l.borrow().len() as i64),
+            Value::Map(m) => Ok(m.borrow().len() as i64),
+            other => Err(Flow::Panic(format!(
+                "{sname}.{field}: len 约束只作用于 String/List/Map，得到 {}",
+                display(other)
+            ))),
+        }
+    }
+
+    fn apply_must(
+        &mut self,
+        sname: &str,
+        field: &str,
+        v: &Value,
+        c: &Constraint,
+    ) -> Result<(), Flow> {
+        // must 约束整名匹配（fs.exists 等点式路径存为多段 path）
+        let op = c.path.join(".");
+        let op = op.as_str();
+        // 可空字段：None 直通；Some(x) 解包校验
+        let v_opt;
+        let v = match v {
+            Value::EnumVariant { variant, payload, .. }
+                if variant == "None" && payload.is_empty() =>
+            {
+                return Ok(());
+            }
+            Value::EnumVariant { variant, payload, .. }
+                if variant == "Some" && payload.len() == 1 =>
+            {
+                v_opt = &payload[0];
+                &v_opt
+            }
+            v => v,
+        };
+        let fail = |desc: String| -> Flow {
+            Flow::Panic(format!(
+                "must 校验失败：{sname}.{field} 值 {} 不满足 {desc}",
+                display(v)
+            ))
+        };
+        let param_err = |expected: &str, got: &Value| -> Flow {
+            Flow::Panic(format!(
+                "{sname}.{field}: must {op} 参数应为 {expected}，得到 {}",
+                display(got)
+            ))
+        };
+        let (ok, desc) = match op {
+            "len" => {
+                let a = c.args.first().ok_or_else(|| fail("len()".into()))?;
+                match a {
+                    Expr::Range { from, to, inclusive, .. } => {
+                        let lo = self.must_int(from, sname, field, op)?;
+                        let to = to.as_ref().ok_or_else(|| fail("len(下界..上界)".into()))?;
+                        let hi = self.must_int(to, sname, field, op)?;
+                        let n = self.must_len(v, sname, field)?;
+                        let d = if *inclusive {
+                            format!("len({lo}..={hi})")
+                        } else {
+                            format!("len({lo}..{hi})")
+                        };
+                        let ok = if *inclusive { n >= lo && n <= hi } else { n > lo && n < hi };
+                        (ok, d)
+                    }
+                    _ => {
+                        let n = self.must_len(v, sname, field)?;
+                        match self.must_eval(a)? {
+                            Value::Int(x) => (n == x, format!("len({x})")),
+                            other => return Err(param_err("Int 或区间", &other)),
+                        }
+                    }
+                }
+            }
+            "range" => {
+                let a = c.args.first().ok_or_else(|| fail("range()".into()))?;
+                let Expr::Range { from, to, inclusive, .. } = a else {
+                    let other = self.must_eval(a)?;
+                    return Err(param_err("区间表达式", &other));
+                };
+                let lo_v = self.must_eval(from)?;
+                let lo_v = match &lo_v {
+                    Value::Int(_) | Value::Float(_) => lo_v,
+                    other => return Err(param_err("数值下界", other)),
+                };
+                let hi_v = match to.as_ref() {
+                    Some(t) => {
+                        let h = self.must_eval(t)?;
+                        match &h {
+                            Value::Int(_) | Value::Float(_) => Some(h),
+                            other => return Err(param_err("数值上界", other)),
+                        }
+                    }
+                    None => None,
+                };
+                let ge_lo = num_cmp(v, &lo_v).is_some_and(|o| o != std::cmp::Ordering::Less);
+                let ok = match (&hi_v, *inclusive) {
+                    (Some(hi), true) => {
+                        ge_lo && num_cmp(v, hi).is_some_and(|o| o != std::cmp::Ordering::Greater)
+                    }
+                    (Some(hi), false) => {
+                        ge_lo && num_cmp(v, hi) == Some(std::cmp::Ordering::Less)
+                    }
+                    (None, _) => ge_lo,
+                };
+                let d = match (&hi_v, *inclusive) {
+                    (Some(hi), true) => format!("range({}..={})", display(&lo_v), display(hi)),
+                    (Some(hi), false) => format!("range({}..{})", display(&lo_v), display(hi)),
+                    (None, _) => format!("range({}..)", display(&lo_v)),
+                };
+                (ok, d)
+            }
+            "min" | "max" => {
+                let a = c.args.first().ok_or_else(|| fail(format!("{op}()")))?;
+                let av = self.must_eval(a)?;
+                let Some(cmp) = num_cmp(v, &av) else {
+                    return Err(param_err("数值", &av));
+                };
+                let ok = if op == "min" {
+                    cmp != std::cmp::Ordering::Less
+                } else {
+                    cmp != std::cmp::Ordering::Greater
+                };
+                (ok, format!("{op}({})", display(&av)))
+            }
+            "one_of" => {
+                let mut opts = Vec::new();
+                let mut hit = false;
+                for a in &c.args {
+                    let av = self.must_eval(a)?;
+                    if display(&av) == display(v) {
+                        hit = true;
+                    }
+                    opts.push(display(&av));
+                }
+                (hit, format!("one_of({})", opts.join(" | ")))
+            }
+            "format" => {
+                let a = c.args.first().ok_or_else(|| fail("format()".into()))?;
+                let name = match a {
+                    Expr::Path { segs, .. } if segs.len() == 1 => segs[0].clone(),
+                    Expr::Str { parts, .. }
+                        if matches!(parts.as_slice(), [StrPart::Lit(_)]) =>
+                    {
+                        match &parts[0] {
+                            StrPart::Lit(s) => s.clone(),
+                            _ => return Err(param_err("格式名", v)),
+                        }
+                    }
+                    _ => return Err(fail("format()".into())),
+                };
+                let Value::Str(s) = v else {
+                    return Err(param_err("String 字段值", v));
+                };
+                let ok = match name.as_str() {
+                    "Email" => {
+                        let at = s.find('@');
+                        match at {
+                            Some(i) => {
+                                let dom = &s[i + 1..];
+                                i > 0 && dom.contains('.') && !s.contains(' ')
+                            }
+                            None => false,
+                        }
+                    }
+                    "Url" => s.starts_with("http://") || s.starts_with("https://"),
+                    _ => {
+                        return Err(Flow::Panic(format!(
+                            "未知格式约束 format({name})：内建格式仅 Email / Url"
+                        )))
+                    }
+                };
+                (ok, format!("format({name})"))
+            }
+            "fs.exists" => {
+                let Value::Str(p) = v else {
+                    return Err(param_err("String 路径", v));
+                };
+                (std::path::Path::new(p).exists(), "fs.exists".into())
+            }
+            _ => return Err(Flow::Panic(format!("未知 must 约束 {op}"))),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(fail(desc))
+        }
+    }
+}
+
+/// FFI：`?` From 转换判据——err 侧载荷的类型名（Struct 名 / 枚举名，对齐 interp）
+fn payload_type_name(v: &Value) -> Option<String> {
+    match v {
+        Value::Struct(name, _) => Some(name.clone()),
+        Value::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
+        _ => None,
+    }
+}
+
+enum OrOut {
+    KeepTrue,
+    Some(Value),
+    Fall,
+}
+
+enum MethodOut {
+    Value(Value),
+    /// impl 方法：压帧执行（实参含首参 self）
+    Frame(Rc<CodeObj>, Vec<Value>),
+}
+
+/// fs.glob（对齐 interp：相对路径基于当前目录；目录展开 + 通配匹配）
+fn collect_glob(pat: &str, out: &mut Vec<String>) -> Result<(), Flow> {
+    // 与 interp fs_glob 相同策略：拆出无通配的目录前缀，扫描 + wildcard_match
+    let (dir_part, pat_part) = match pat.rfind('/') {
+        Some(i) => (&pat[..=i], &pat[i + 1..]),
+        None => ("", pat),
+    };
+    let has_wild = pat.contains('*') || pat.contains('?');
+    if !has_wild {
+        if std::path::Path::new(pat).exists() {
+            out.push(pat.to_string());
+        }
+        return Ok(());
+    }
+    let base = if dir_part.is_empty() {
+        ".".to_string()
+    } else {
+        dir_part.trim_end_matches('/').to_string()
+    };
+    let rd = std::fs::read_dir(&base)
+        .map_err(|_| Flow::Panic(format!("目录不存在：{base}")))?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if wildcard_match(pat_part, &name) {
+            let full = if dir_part.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir_part}{name}")
+            };
+            out.push(full);
+        }
+    }
+    Ok(())
+}
+
+

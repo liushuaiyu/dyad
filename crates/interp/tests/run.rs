@@ -261,3 +261,186 @@ fn repl_exit_and_redefine() {
         }),
     }
 }
+
+// ── must 约束运行时执行 ─────────────────────────────────────
+
+#[test]
+fn must_len_violation_on_construction() {
+    let r = run(
+        "struct User:\n    name: String must len(1..=50)\n\nfn main():\n    let u = User(name: \"\")\n",
+    );
+    let err = r.err().expect("构造越界应 Panic");
+    assert!(err.contains("must 校验失败"), "{err}");
+    assert!(err.contains("len(1..=50)"), "{err}");
+}
+
+#[test]
+fn must_range_violation_and_bounds() {
+    // 上界越界
+    let r = run(
+        "struct T:\n    age: Int must range(0..=150)\n\nfn main():\n    let t = T(age: 200)\n",
+    );
+    assert!(r.err().unwrap().contains("range(0..=150)"));
+    // 下界越界
+    let r = run(
+        "struct T:\n    id: Int must range(0..)\n\nfn main():\n    let t = T(id: -1)\n",
+    );
+    assert!(r.err().unwrap().contains("range(0..)"));
+    // 边界值与无上界通过
+    let (out, _) = run(
+        "struct T:\n    age: Int must range(0..=150)\n    id: Int must range(0..)\n    score: Float must range(0.0..=1.0)\n\nfn main():\n    let t = T(age: 150, id: 0, score: 1.0)\n    return t.age\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "150"));
+}
+
+#[test]
+fn must_one_of_violation_and_pass() {
+    let r = run(
+        "struct C:\n    device: String must one_of(\"cpu\", \"cuda\")\n\nfn main():\n    let c = C(device: \"gpu\")\n",
+    );
+    assert!(r.err().unwrap().contains("one_of(cpu | cuda)"));
+    let (out, _) = run(
+        "struct C:\n    device: String must one_of(\"cpu\", \"cuda\")\n\nfn main():\n    let c = C(device: \"cuda\")\n    return 1\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn must_format_email() {
+    let r = run(
+        "struct S:\n    email: String must format(Email)\n\nfn main():\n    let s = S(email: \"not-an-email\")\n",
+    );
+    assert!(r.err().unwrap().contains("format(Email)"));
+    let (out, _) = run(
+        "struct S:\n    email: String must format(Email)\n\nfn main():\n    let s = S(email: \"ada@example.com\")\n    return 1\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn must_nullable_none_passes_some_unwraps() {
+    // None 未提供视为满足
+    let (out, _) = run(
+        "struct T:\n    age: Int? must range(0..=150)\n\nfn main():\n    let t = T(age: None)\n    return 1\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(_)));
+    // Some(200) 解包后校验失败
+    let r = run(
+        "struct T:\n    age: Int? must range(0..=150)\n\nfn main():\n    let t = T(age: Some(200))\n",
+    );
+    assert!(r.err().unwrap().contains("must 校验失败"));
+}
+
+#[test]
+fn must_checked_on_field_assignment() {
+    // 字段赋值点同样触发约束
+    let r = run(
+        "struct Counter:\n    n: Int must range(0..=10)\n\nfn main():\n    let c = Counter(n: 0)\n    c.n = 20\n",
+    );
+    assert!(r.err().unwrap().contains("range(0..=10)"));
+    // 合法赋值通过
+    let (out, _) = run(
+        "struct Counter:\n    n: Int must range(0..=10)\n\nfn main():\n    let c = Counter(n: 0)\n    c.n = 10\n    return c.n\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "10"));
+}
+
+// ── RFC-0001 方案 A：fn 参数级（前置）/ 返回级（后置）must ────
+
+#[test]
+fn must_fn_precondition() {
+    // 前置失败：调用点（函数入口）拦截
+    let r = run(
+        "fn norm(n: Int must range(1..)) -> Int:\n    return n * 2\n\nfn main():\n    log.info(\"{norm(0)}\")\n",
+    );
+    let err = r.err().expect("前置失败应 Panic");
+    assert!(err.contains("must 校验失败"), "{err}");
+    assert!(err.contains("norm.n 值 0 不满足 range(1..)"), "{err}");
+    // 前置通过
+    let (out, _) = run(
+        "fn norm(n: Int must range(1..)) -> Int:\n    return n * 2\n\nfn main() -> Int:\n    return norm(5)\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "10"));
+}
+
+#[test]
+fn must_fn_postcondition() {
+    // 后置失败：返回点拦截
+    let r = run(
+        "fn norm(n: Int) -> Int must range(0..=100):\n    return n * 2\n\nfn main():\n    log.info(\"{norm(200)}\")\n",
+    );
+    let err = r.err().expect("后置失败应 Panic");
+    assert!(err.contains("norm.返回值 值 400 不满足 range(0..=100)"), "{err}");
+    // 后置通过
+    let (out, _) = run(
+        "fn norm(n: Int) -> Int must range(0..=100):\n    return n * 2\n\nfn main() -> Int:\n    return norm(50)\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "100"));
+}
+
+#[test]
+fn must_fn_param_multi_and_comma_disambiguation() {
+    // 参数多约束（逗号续接）+ 下一参数不误吃（逗号歧义回归）
+    let (out, _) = run(
+        "fn tag(s: String must len(1..=10), n: Int must range(0..)) -> String:\n    return \"{s}-{n}\"\n\nfn main() -> String:\n    return tag(\"ok\", 3)\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "ok-3"));
+    // 第一个约束（len）失败即拦截
+    let r = run(
+        "fn tag(s: String must len(1..=10), n: Int must range(0..)) -> String:\n    return \"{s}-{n}\"\n\nfn main() -> String:\n    return tag(\"\", 3)\n",
+    );
+    assert!(r.err().unwrap().contains("must 校验失败"));
+}
+
+// ── 方法命名实参（按签名绑定，2026-11-11 修复：此前静默丢名按位置传递） ──
+
+#[test]
+fn method_named_args_bind_by_signature() {
+    // 命名实参乱序：按 impl 签名绑定（修复前按位置传 → dx=3, dy=1 → 31）
+    let (out, logs) = run(
+        "struct P:\n    x: Int\n\nimpl P:\n    fn delta(self, dx: Int, dy: Int) -> Int:\n        return dx * 10 + dy\n\nfn main():\n    let p = P(x: 0)\n    log.info(\"{p.delta(dy: 3, dx: 1)}\")\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(logs, vec!["[info] 13"]);
+    // 位置 + 命名混用：位置按序填，命名按名对位
+    let (_, logs) = run(
+        "struct P:\n    x: Int\n\nimpl P:\n    fn delta(self, dx: Int, dy: Int) -> Int:\n        return dx * 10 + dy\n\nfn main():\n    let p = P(x: 0)\n    log.info(\"{p.delta(1, dy: 2)}\")\n",
+    )
+    .unwrap();
+    assert_eq!(logs, vec!["[info] 12"]);
+    // 缺参报错（字段链接收者同路径）
+    let r = run(
+        "struct P:\n    x: Int\n\nimpl P:\n    fn delta(self, dx: Int, dy: Int) -> Int:\n        return dx * 10 + dy\n\nfn main():\n    let p = P(x: 0)\n    log.info(\"{p.delta(dx: 1)}\")\n",
+    );
+    assert!(r.err().unwrap().contains("参数 dy 缺少实参"));
+    // 内建方法带命名实参 → 报错（不静默丢名）
+    let r = run("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n");
+    assert!(r.err().unwrap().contains("push 不支持命名实参"));
+}
+
+#[test]
+fn defer_exit_swallowed() {
+    // defer 内控制流忽略：exit 不生效，函数正常返回（锁定语义）
+    let (out, logs) = run(
+        "fn f():\n    defer exit(2)\n    defer log.info(\"cleanup\")\n    log.info(\"body\")\n    return\n\nfn main():\n    f()\n    log.info(\"after\")\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(logs, vec!["[info] body", "[info] cleanup", "[info] after"]);
+}
+
+#[test]
+fn open_range_expr_rejected() {
+    // 开区间 range 表达式运行时拒绝（仅 must 约束支持无上界，测试锁定）
+    let r = run("fn main():\n    let r = 0..\n");
+    assert!(r.err().unwrap().contains("开区间 range"));
+}

@@ -1,0 +1,24 @@
+# dyi v0 ─ 由 scripts/dyi_gen.py 生成（来源：torch==unknown）
+# 语法规格：docs/接口文件_dyi_v0.md；throws 标注遵循决策 #19（异常绝不静默）
+
+py module torch:
+    ## 加载模型（mock：校验路径存在，返回 nn.Module 实例）。
+    fn load(path: String, map_location: String = "cpu") -> Module    throws
+    fn cuda.is_available() -> Bool    throws
+
+py class torch.Tensor:
+    ## 沿指定维做 softmax（mock：直接返回行归一化近似）。
+    fn softmax(self, dim: Int) -> Tensor    throws
+    ## 沿指定维取最大值下标（mock：固定输出 0/1 交替）。
+    fn argmax(self, dim: Int) -> Tensor    throws
+    ## 沿指定维取最大值（mock：固定置信度）。
+    fn amax(self, dim: Int) -> Tensor    throws
+    fn cpu(self) -> Tensor
+    fn to_list(self) -> List[Float]    throws
+    ## 整数张量导出（argmax 结果为类别下标，示例 2 的 top-1 用）。
+    fn to_int_list(self) -> List[Int]    throws
+
+py class torch.nn.Module:
+    fn eval(self) -> Unit
+    ## 释放资源（示例 2 用 defer 确定性释放）。
+    fn close(self) -> Unit

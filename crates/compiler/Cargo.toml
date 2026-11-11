@@ -1,0 +1,8 @@
+[package]
+name = "dyad-compiler"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad 字节码编译器：AST → 指令序列（RFC-0002 方案 C：栈式 + 局部槽位化）"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }

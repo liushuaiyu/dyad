@@ -1,0 +1,7 @@
+## 拼接问候
+fn greet(name: String) -> String:
+    return "hi, {name}!"
+
+fn main():
+    for n in ["Ada", "Grace"]:
+        log.info(greet(n))

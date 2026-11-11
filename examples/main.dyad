@@ -82,7 +82,7 @@ fn main():
     )
 
     let server = Server(addr: ":8000", state: state)
-    server.get ("/users/{id}", get_user)
+    server.get ("/users/:id", get_user)   # :id 路径参数按名绑定到 get_user 的 id 形参
     server.get ("/users",      list_users)
     server.post("/users",      create_user)
 

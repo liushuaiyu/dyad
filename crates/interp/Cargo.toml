@@ -5,3 +5,4 @@ edition = "2021"
 
 [dependencies]
 dyad-syntax = { path = "../syntax" }
+pyo3 = { version = "0.27", features = ["auto-initialize"] }

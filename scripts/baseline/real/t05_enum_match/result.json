@@ -1,0 +1,26 @@
+{
+  "task": "t05_enum_match",
+  "first_pass": false,
+  "rounds_used": 2,
+  "final_pass": true,
+  "rounds": [
+    {
+      "round": 1,
+      "ok": false,
+      "codes": [
+        "D0101",
+        "D0101"
+      ],
+      "msgs": [
+        "",
+        ""
+      ]
+    },
+    {
+      "round": 2,
+      "ok": true,
+      "codes": [],
+      "msgs": []
+    }
+  ]
+}

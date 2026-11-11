@@ -1,0 +1,14 @@
+{
+  "task": "t07_spawn_join",
+  "first_pass": true,
+  "rounds_used": 1,
+  "final_pass": true,
+  "rounds": [
+    {
+      "round": 1,
+      "ok": true,
+      "codes": [],
+      "msgs": []
+    }
+  ]
+}

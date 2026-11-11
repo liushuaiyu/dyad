@@ -1,0 +1,12 @@
+enum Shape:
+    Circle(Float)
+    Rect(Float, Float)
+
+fn area(s: Shape) -> Float:
+    match s:
+        case Shape.Circle(r) => 3.14 * r * r
+        case Shape.Rect(w, h) => w * h
+
+fn main():
+    log.info(area(Shape.Circle(2.0)))
+    log.info(area(Shape.Rect(3.0, 4.0)))

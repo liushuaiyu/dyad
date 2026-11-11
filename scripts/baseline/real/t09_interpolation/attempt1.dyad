@@ -1,0 +1,5 @@
+fn report(name: String, score: Float) -> String:
+    return "{name}: {score}"
+
+fn main():
+    log.info(report("Ada", 97.5))

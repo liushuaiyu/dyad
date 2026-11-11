@@ -1,13 +1,18 @@
-//! dyad CLI（v0.1：check / run / repl 子命令）
+//! dyad CLI（v0.1：check / run / repl / fmt / lsp 子命令）
 //!
 //! 用法：
 //!   dyad check <file.dyad>          人读输出（码 + 位置 + 消息 + 怎么改）
 //!   dyad check <file.dyad> --json   JSON 输出（供 AI Agent 程序化消费）
 //!   dyad run <file.dyad>            类型检查通过后执行 main()
+//!   dyad run <file.dyad> --backend vm|interp  选择执行后端（默认 interp）
 //!   dyad repl                       交互式求值（:quit 退出 / :reset 重置 / :help 帮助）
+//!   dyad fmt <file.dyad>            规范化格式并写回（已是规范格式则不动）
+//!   dyad fmt <file.dyad> --check    只检查不写回：未按规范格式则退出 1（CI 用）
 //!
-//! 退出码：0 = 通过 / main 正常返回；1 = 诊断错误或运行失败；
+//! 退出码：0 = 通过 / main 正常返回；1 = 诊断错误或运行失败或未按规范格式；
 //!         main 内 exit(n) → n；2 = 用法错误
+//!
+//! 已知限制：fmt 基于 AST 渲染，`#` 行注释与空行不保留（## 文档注释保留）
 
 use std::process::ExitCode;
 
@@ -22,6 +27,8 @@ fn main() -> ExitCode {
             eprintln!("  dyad check <file.dyad> [--json]");
             eprintln!("  dyad run <file.dyad>");
             eprintln!("  dyad repl");
+            eprintln!("  dyad fmt <file.dyad> [--check]");
+            eprintln!("  dyad lsp                            启动语言服务器（stdio，编辑器用）");
             ExitCode::from(2)
         }
         Err(CliError::Diagnostics(out)) => {
@@ -43,16 +50,63 @@ enum CliError {
     Runtime(String),
 }
 
+/// JSON 顶层信封：Agent 消费的稳定 schema
+/// 通过: {"ok":true,"file":"…","items":N,"diagnostics":[]}
+/// 失败: {"ok":false,"file":"…","diagnostics":[{code,severity,line,col,message,hint,notes},…]}
+fn json_envelope(ok: bool, path: &str, items: Option<usize>, diags: &[dyad_diagnostics::Diagnostic]) -> String {
+    let items_part = match items {
+        Some(n) => format!("\"items\":{},", n),
+        None => String::new(),
+    };
+    let diags_json = diags
+        .iter()
+        .map(|d| d.to_json())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"ok\":{},\"file\":\"{}\",{}\"diagnostics\":[{}]}}",
+        ok,
+        dyad_diagnostics::json_escape(path),
+        items_part,
+        diags_json
+    )
+}
+
 fn run(args: &[String]) -> Result<u8, CliError> {
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let (cmd, path, json) = match strs.as_slice() {
-        ["check", p] => ("check", Some(*p), false),
-        ["check", p, "--json"] => ("check", Some(*p), true),
-        ["run", p] => ("run", Some(*p), false),
-        ["repl"] => ("repl", None, false),
+    // --backend vm|interp（仅 run 生效，v0 默认 interp 保持行为不变）
+    let mut backend = "interp";
+    let mut filtered: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < strs.len() {
+        if strs[i] == "--backend" {
+            match strs.get(i + 1) {
+                Some(&b @ ("vm" | "interp")) => {
+                    backend = b;
+                    i += 2;
+                    continue;
+                }
+                _ => return Err(CliError::Usage("--backend 只接受 vm 或 interp".into())),
+            }
+        }
+        filtered.push(strs[i]);
+        i += 1;
+    }
+    let (cmd, path, json, check_only) = match filtered.as_slice() {
+        ["check", p] => ("check", Some(*p), false, false),
+        ["check", p, "--json"] => ("check", Some(*p), true, false),
+        ["run", p] => ("run", Some(*p), false, false),
+        ["repl"] => ("repl", None, false, false),
+        ["fmt", p] => ("fmt", Some(*p), false, false),
+        ["fmt", p, "--check"] => ("fmt", Some(*p), false, true),
+        ["lsp"] => ("lsp", None, false, false),
         _ => return Err(CliError::Usage("参数不合法".into())),
     };
 
+    if cmd == "lsp" {
+        dyad_lsp::run_stdio();
+        return Ok(0);
+    }
     if cmd == "repl" {
         repl_loop();
         return Ok(0);
@@ -68,21 +122,40 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         Err(e) => {
             let d = e.to_diagnostic();
             return Err(CliError::Diagnostics(if json {
-                format!("[{}]", d.to_json())
+                json_envelope(false, path, None, std::slice::from_ref(&d))
             } else {
                 d.render()
             }));
         }
     };
 
-    // 类型检查（HM 推断原型，crates/check）
-    let tdiags = dyad_check::check(&prog);
+    // fmt 只依赖语法层：格式化不要求类型检查通过
+    if cmd == "fmt" {
+        let formatted = dyad_fmt::format_program(&prog);
+        if check_only {
+            if formatted == src {
+                println!("OK {path}: 已是规范格式");
+                return Ok(0);
+            }
+            println!("{path} 未按规范格式（运行 dyad fmt {path} 写回）");
+            return Ok(1);
+        }
+        if formatted == src {
+            println!("{path} 已是规范格式");
+        } else {
+            std::fs::write(path, &formatted)
+                .map_err(|e| CliError::Runtime(format!("写入 {path} 失败: {e}")))?;
+            println!("已格式化 {path}");
+        }
+        return Ok(0);
+    }
+
+    // 类型检查（HM 推断原型，crates/check）；.dyi 注册表与源文件同目录（FFI 接口）
+    let dyi = dyad_syntax::dyi::registry_for_source(std::path::Path::new(path));
+    let tdiags = dyad_check::check_detailed_with_dyi(&prog, &dyi).0;
     if !tdiags.is_empty() {
         let out = if json {
-            format!(
-                "[{}]",
-                tdiags.iter().map(|d| d.to_json()).collect::<Vec<_>>().join(",")
-            )
+            json_envelope(false, path, None, &tdiags)
         } else {
             tdiags.iter().map(|d| d.render()).collect::<Vec<_>>().join("\n")
         };
@@ -91,25 +164,41 @@ fn run(args: &[String]) -> Result<u8, CliError> {
 
     if cmd == "check" {
         if json {
-            println!("{{\"ok\":true,\"items\":{}}}", prog.items.len());
+            println!("{}", json_envelope(true, path, Some(prog.items.len()), &[]));
         } else {
             println!("OK {path}: 解析与类型检查通过（{} 个顶层声明）", prog.items.len());
         }
         return Ok(0);
     }
-    exec(&prog)
+    exec(&prog, backend, std::rc::Rc::new(dyi))
 }
 
 /// 执行 main()，映射运行结果到进程退出码
-fn exec(prog: &Program) -> Result<u8, CliError> {
-    let mut it = dyad_interp::Interp::new(prog);
-    match it.run().map_err(CliError::Runtime)? {
-        dyad_interp::RunOutcome::Done(_) => Ok(0),
-        dyad_interp::RunOutcome::Exit(code) => Ok((code as u32 & 0xFF) as u8),
-        dyad_interp::RunOutcome::Uncaught(v) => Err(CliError::Runtime(format!(
-            "未捕获错误: {}",
-            dyad_interp::display(&v)
-        ))),
+fn exec(prog: &Program, backend: &str, dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>) -> Result<u8, CliError> {
+    match backend {
+        "vm" => {
+            let compiled = dyad_compiler::compile(prog).map_err(CliError::Runtime)?;
+            let mut vm = dyad_vm::Vm::with_dyi(std::rc::Rc::new(compiled), dyi);
+            match vm.run().map_err(CliError::Runtime)? {
+                dyad_interp::RunOutcome::Done(_) => Ok(0),
+                dyad_interp::RunOutcome::Exit(code) => Ok((code as u32 & 0xFF) as u8),
+                dyad_interp::RunOutcome::Uncaught(v) => Err(CliError::Runtime(format!(
+                    "未捕获错误: {}",
+                    dyad_interp::display(&v)
+                ))),
+            }
+        }
+        _ => {
+            let mut it = dyad_interp::Interp::with_dyi(prog, dyi);
+            match it.run().map_err(CliError::Runtime)? {
+                dyad_interp::RunOutcome::Done(_) => Ok(0),
+                dyad_interp::RunOutcome::Exit(code) => Ok((code as u32 & 0xFF) as u8),
+                dyad_interp::RunOutcome::Uncaught(v) => Err(CliError::Runtime(format!(
+                    "未捕获错误: {}",
+                    dyad_interp::display(&v)
+                ))),
+            }
+        }
     }
 }
 

@@ -1,0 +1,3 @@
+fn main():
+    let d = env.get("DYAD_UNSET_XYZ") or "cpu"
+    log.info(d)

@@ -1,0 +1,10 @@
+fn job() -> Result[Int, String]:
+    return Ok(21)
+
+fn main():
+    let t = spawn job()
+    match t.join():
+        case Ok(inner) => match inner:
+            case Ok(n) => log.info("result={n * 2}")
+            case Err(e) => log.error("job error: {e}")
+        case Err(je) => log.error("join error")

@@ -1,0 +1,9 @@
+# dyi v0 ─ 由 scripts/dyi_gen.py 生成（来源：transformers==unknown）
+# 语法规格：docs/接口文件_dyi_v0.md；throws 标注遵循决策 #19（异常绝不静默）
+
+py class transformers.AutoTokenizer:
+    ## 加载分词器（mock：忽略模型名）。
+    fn from_pretrained(name: String) -> PreTrainedTokenizer    throws
+
+py class transformers.PreTrainedTokenizer:
+    fn close(self) -> Unit

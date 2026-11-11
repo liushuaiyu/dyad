@@ -1,0 +1,7 @@
+## 温度换算
+fn to_f(c: Float) -> Float:
+    return c * 1.8 + 32.0
+
+fn main():
+    let t: Int = to_f(36.5)
+    log.info("t={t}")
