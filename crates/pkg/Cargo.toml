@@ -1,0 +1,8 @@
+[package]
+name = "dyad-pkg"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad 包管理 v0：dyad.toml manifest / dyad.lock 锁文件 / 手写 semver / 本地 registry + git 过渡"
+
+[dependencies]
+toml = "0.8"

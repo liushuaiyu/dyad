@@ -4,6 +4,9 @@
 //! Flow 平移：`Ret`/`RetErr` 指令在函数边界完成 defers LIFO → ret musts → 值入调用者栈；
 //! `Exit`/`Panic` 沿帧栈向上传播（VM 层 unwind，每层先执行本帧 defers）。
 //! v0 调度：spawn 顺序语义（与 interp 一致），绿色线程调度器随后落地。
+//!
+//! 内存语义（RFC-0003 定案，2026-11-11）：值模型为 RC 引用语义（Rc 承载，计数开销由
+//! Rust 隐式承担）；引用环 v0.x 会泄漏（已知限制），编译期消除并入 Cranelift 复评。
 
 use std::cell::RefCell;
 use std::collections::HashMap;

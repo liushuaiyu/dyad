@@ -9,6 +9,9 @@
 //! - `exit()` 直接终止，帧内 defer 仍按 LIFO 执行
 //! - List/Map/Struct 内部可变：`push` 等作用于共享底层数据（Python 式）
 //! - 方法调用：impl 方法支持命名实参（按签名绑定）；内建方法仅位置实参
+//!
+//! 内存语义（RFC-0003 定案，2026-11-11）：值模型为 RC 引用语义（Rc<RefCell<Value>>），
+//! 基本类型值拷贝；引用环 v0.x 会泄漏（已知限制），周期收集器 Phase 4 前评估。
 
 use std::cell::RefCell;
 use std::collections::HashMap;

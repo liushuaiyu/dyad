@@ -9,6 +9,7 @@ name = "dyad"
 path = "src/main.rs"
 
 [dependencies]
+dyad-pkg = { path = "../pkg" }
 dyad-syntax = { path = "../syntax" }
 dyad-diagnostics = { path = "../diagnostics" }
 dyad-check = { path = "../check" }

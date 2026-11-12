@@ -14,6 +14,8 @@
 //!
 //! 已知限制：fmt 基于 AST 渲染，`#` 行注释与空行不保留（## 文档注释保留）
 
+mod project;
+
 use std::process::ExitCode;
 
 use dyad_syntax::Program;
@@ -29,6 +31,9 @@ fn main() -> ExitCode {
             eprintln!("  dyad repl");
             eprintln!("  dyad fmt <file.dyad> [--check]");
             eprintln!("  dyad lsp                            启动语言服务器（stdio，编辑器用）");
+            eprintln!("  dyad new <name>                     创建项目骨架（dyad.toml + main.dyad）");
+            eprintln!("  dyad add <pkg>[@req] [--path DIR | --git URL]    添加依赖");
+            eprintln!("  dyad build [dir]                    解析依赖 + 全量检查（写 dyad.lock）");
             ExitCode::from(2)
         }
         Err(CliError::Diagnostics(out)) => {
@@ -92,6 +97,27 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         filtered.push(strs[i]);
         i += 1;
     }
+    // ── 包管理子命令（docs/包管理_v0.md §6）——须在子命令表之前拦截 ──
+    if filtered.first().copied() == Some("new") {
+        if filtered.len() != 2 {
+            return Err(CliError::Usage("dyad new <name>".into()));
+        }
+        return project::cmd_new(&filtered[1]).map_err(CliError::Runtime).map(|_| 0);
+    }
+    if filtered.first().copied() == Some("add") {
+        if filtered.len() < 2 {
+            return Err(CliError::Usage("dyad add <pkg>[@req] [--path DIR | --git URL]".into()));
+        }
+        let dir = std::path::PathBuf::from(".");
+        let mdir = project::find_manifest_dir(&dir)
+            .ok_or_else(|| CliError::Runtime("当前目录不在 dyad 项目内（未找到 dyad.toml）".into()))?;
+        return project::cmd_add(&mdir, &filtered[1..]).map_err(CliError::Runtime).map(|_| 0);
+    }
+    if filtered.first().copied() == Some("build") {
+        let dir = std::path::PathBuf::from(filtered.get(1).copied().unwrap_or("."));
+        return build_project(&dir);
+    }
+
     let (cmd, path, json, check_only) = match filtered.as_slice() {
         ["check", p] => ("check", Some(*p), false, false),
         ["check", p, "--json"] => ("check", Some(*p), true, false),
@@ -112,6 +138,13 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         return Ok(0);
     }
     let path = path.unwrap();
+
+    // 项目模式：文件位于含 dyad.toml 的目录树 → 依赖拼接后统一检查/执行（docs/包管理_v0.md §5）
+    if cmd == "check" || cmd == "run" {
+        if let Some(mdir) = project::find_manifest_dir(std::path::Path::new(path)) {
+            return run_project(path, &mdir, cmd, backend, json);
+        }
+    }
 
     let src = std::fs::read_to_string(path)
         .map_err(|e| CliError::Usage(format!("无法读取 {path}: {e}")))?;
@@ -200,6 +233,63 @@ fn exec(prog: &Program, backend: &str, dyi: std::rc::Rc<dyad_syntax::dyi::DyiReg
             }
         }
     }
+}
+
+/// `dyad build [dir]`：解析依赖（写 dyad.lock）+ 拼接后全量检查
+fn build_project(dir: &std::path::Path) -> Result<u8, CliError> {
+    let mdir = project::find_manifest_dir(dir)
+        .ok_or_else(|| CliError::Runtime("未找到 dyad.toml（dyad build [dir]）".into()))?;
+    let p = project::load_project(&mdir).map_err(CliError::Diagnostics)?;
+    let entry = mdir.join(&p.manifest.entry);
+    let dyi = dyad_syntax::dyi::registry_for_source(&entry);
+    let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
+    if !tdiags.is_empty() {
+        let out = tdiags.iter().map(|d| d.render()).collect::<Vec<_>>().join("\n");
+        return Err(CliError::Diagnostics(out));
+    }
+    let deps: Vec<String> = p.pkgs.iter().map(|k| format!("{}@{}", k.name, k.version)).collect();
+    println!(
+        "构建成功：{} 个依赖（{}）、{} 个顶层声明；dyad.lock 已就绪",
+        p.pkgs.len(),
+        deps.join(", "),
+        p.program.items.len()
+    );
+    Ok(0)
+}
+
+/// 项目模式的 check / run：加载（解析+拼接+use 校验）→ 统一检查 → 执行
+fn run_project(
+    path: &str,
+    mdir: &std::path::Path,
+    cmd: &str,
+    backend: &str,
+    json: bool,
+) -> Result<u8, CliError> {
+    let p = project::load_project(mdir).map_err(CliError::Diagnostics)?;
+    let entry = mdir.join(&p.manifest.entry);
+    let dyi = dyad_syntax::dyi::registry_for_source(&entry);
+    let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
+    if !tdiags.is_empty() {
+        let out = if json {
+            json_envelope(false, path, None, &tdiags)
+        } else {
+            tdiags.iter().map(|d| d.render()).collect::<Vec<_>>().join("\n")
+        };
+        return Err(CliError::Diagnostics(out));
+    }
+    if cmd == "check" {
+        if json {
+            println!("{}", json_envelope(true, path, Some(p.program.items.len()), &[]));
+        } else {
+            println!(
+                "OK {path}: 解析与类型检查通过（{} 个依赖、{} 个顶层声明）",
+                p.pkgs.len(),
+                p.program.items.len()
+            );
+        }
+        return Ok(0);
+    }
+    exec(&p.program, backend, std::rc::Rc::new(dyi))
 }
 
 // ── REPL ────────────────────────────────────────────────────
