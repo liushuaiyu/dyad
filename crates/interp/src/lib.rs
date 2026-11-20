@@ -9,4 +9,4 @@ mod value;
 
 pub use interp::{value_eq, wildcard_match, Flow, Interp, RunOutcome, SnippetOut};
 pub use interp::{apply_binop, csv_read_rows, num_cmp, require_args, unwrap_err};
-pub use value::{display, Value, VmClosureVal};
+pub use value::{display, tags, Value, VmClosureVal};

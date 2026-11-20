@@ -1,0 +1,1501 @@
+﻿cargo : [1m[92m   Compiling[0m dyad-interp v0.1.0 (F:\down\code\crates\interp)
+所在位置 行:15 字符: 2607
++ ... M = 'dumb'; cargo test -p dyad-wasm --test _scratch_wat -- --nocaptur ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([1m[92m   Com...\crates\interp):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[1m[92m   Compiling[0m dyad-vm v0.1.0 (F:\down\code\crates\vm)
+[1m[92m   Compiling[0m dyad-native v0.1.0 (F:\down\code\crates\native)
+[1m[93mwarning[0m[1m[97m: unnecessary parentheses around function argument[0m
+   [1m[96m--> [0mcrates\native\src\lower.rs:813:69
+    [1m[96m|[0m
+[1m[96m813[0m [1m[96m|[0m                 let packed = b.ins().iconst(types::I64, pack32(tid, (*has_pos as u32)))
+;
+    [1m[96m|[0m                                                                     [1m[93m^[0m               [1
+m[93m^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+[1m[96mhelp[0m: remove these parentheses
+    [1m[96m|[0m
+[1m[96m813[0m [91m- [0m                let packed = b.ins().iconst(types::I64, pack32(tid, [91m([0m*has_pos as u
+32[91m)[0m));
+[1m[96m813[0m [92m+ [0m                let packed = b.ins().iconst(types::I64, pack32(tid, *has_pos as u32));
+    [1m[96m|[0m
+
+[1m[93mwarning[0m[1m[97m: unused variable: `fb`[0m
+    [1m[96m--> [0mcrates\native\src\helpers.rs:1067:49
+     [1m[96m|[0m
+[1m[96m1067[0m [1m[96m|[0m pub unsafe extern "C" fn h_panic_c(rt: *mut Rt, fb: *mut Value, sp: i64, c: i64) -> i6
+4 {
+     [1m[96m|[0m                                                 [1m[93m^^[0m [1m[93mhelp: if this is intention
+al, prefix it with an underscore: `_fb`[0m
+     [1m[96m|[0m
+     [1m[96m= [0m[1m[97mnote[0m: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: unreachable pattern[0m
+   [1m[96m--> [0mcrates\native\src\lower.rs:962:13
+    [1m[96m|[0m
+[1m[96m962[0m [1m[96m|[0m             other => {
+    [1m[96m|[0m             [1m[93m^^^^^[0m [1m[93mno value can reach this[0m
+    [1m[96m|[0m
+[1m[92mnote[0m: multiple earlier patterns match some of the same values
+   [1m[96m--> [0mcrates\native\src\lower.rs:962:13
+    [1m[96m|[0m
+[1m[96m433[0m [1m[96m|[0m             Instr::PushConst(c) => {
+    [1m[96m|[0m             [1m[96m-------------------[0m [1m[96mmatches some of the same values[0m
+[1m[96m...[0m
+[1m[96m453[0m [1m[96m|[0m             Instr::PushUnit => {
+    [1m[96m|[0m             [1m[96m---------------[0m [1m[96mmatches some of the same values[0m
+[1m[96m...[0m
+[1m[96m463[0m [1m[96m|[0m             Instr::PushLocal(s) => {
+    [1m[96m|[0m             [1m[96m-------------------[0m [1m[96mmatches some of the same values[0m
+[1m[96m...[0m
+[1m[96m471[0m [1m[96m|[0m             Instr::StoreLocal(s) => {
+    [1m[96m|[0m             [1m[96m--------------------[0m [1m[96mmatches some of the same values[0m
+[1m[96m...[0m
+[1m[96m962[0m [1m[96m|[0m             other => {
+    [1m[96m|[0m             [1m[92m^^^^^[0m [1m[92m...and 44 other patterns collectively make this unreachable
+[0m
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: unused variable: `name`[0m
+   [1m[96m--> [0mcrates\native\src\lower.rs:699:33
+    [1m[96m|[0m
+[1m[96m699[0m [1m[96m|[0m             Instr::CallMethod { name, argc, names: _ } => {
+    [1m[96m|[0m                                 [1m[93m^^^^[0m [1m[93mhelp: try ignoring the field: `name: _`[
+0m
+
+[1m[93mwarning[0m[1m[97m: constant `RT_RET_OFF` is never used[0m
+  [1m[96m--> [0mcrates\native\src\lower.rs:36:7
+   [1m[96m|[0m
+[1m[96m36[0m [1m[96m|[0m const RT_RET_OFF: i32 = 0;
+   [1m[96m|[0m       [1m[93m^^^^^^^^^^[0m
+   [1m[96m|[0m
+   [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[92m   Compiling[0m dyad-wasm v0.1.0 (F:\down\code\crates\wasm)
+[1m[93mwarning[0m: `dyad-native` (lib) generated 5 warnings (run `cargo fix --lib -p dyad-native` to apply 3 suggest
+ions)
+[1m[93mwarning[0m[1m[97m: field `engine` is never read[0m
+   [1m[96m--> [0mcrates\wasm\src\lib.rs:102:5
+    [1m[96m|[0m
+[1m[96m 98[0m [1m[96m|[0m pub struct WasmBackend {
+    [1m[96m|[0m            [1m[96m-----------[0m [1m[96mfield in this struct[0m
+[1m[96m...[0m
+[1m[96m102[0m [1m[96m|[0m     engine: Engine,
+    [1m[96m|[0m     [1m[93m^^^^^^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: unused `std::result::Result` that must be used[0m
+   [1m[96m--> [0mcrates\wasm\src\lib.rs:147:21
+    [1m[96m|[0m
+[1m[96m147[0m [1m[96m|[0m [1m[93m/[0m                     linker.func_wrap("dyad", name, move |caller: Caller<
+'_, RtState>, fb: i64, sp: i64| -> i64 {
+[1m[96m148[0m [1m[96m|[0m [1m[93m|[0m                         let f: H2 = unsafe { std::mem::transmute(fp) };
+[1m[96m149[0m [1m[96m|[0m [1m[93m|[0m                         let (rt, fb) = host_parts(&caller, fb);
+[1m[96m150[0m [1m[96m|[0m [1m[93m|[0m                         unsafe { f(rt, fb, sp) }
+[1m[96m151[0m [1m[96m|[0m [1m[93m|[0m                     });
+    [1m[96m|[0m [1m[93m|______________________^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: this `Result` may be an `Err` variant, which should be handled
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+[1m[96mhelp[0m: use `let _ = ...` to ignore the resulting value
+    [1m[96m|[0m
+[1m[96m147[0m [1m[96m| [0m                    [92mlet _ = [0mlinker.func_wrap("dyad", name, move |caller: Calle
+r<'_, RtState>, fb: i64, sp: i64| -> i64 {
+    [1m[96m|[0m                     [92m+++++++[0m
+
+[1m[93mwarning[0m[1m[97m: unused `std::result::Result` that must be used[0m
+   [1m[96m--> [0mcrates\wasm\src\lib.rs:154:21
+    [1m[96m|[0m
+[1m[96m154[0m [1m[96m|[0m [1m[93m/[0m                     linker.func_wrap("dyad", name, move |caller: Caller<
+'_, RtState>, fb: i64, sp: i64, a: i64| -> i64 {
+[1m[96m155[0m [1m[96m|[0m [1m[93m|[0m                         let f: H3 = unsafe { std::mem::transmute(fp) };
+[1m[96m156[0m [1m[96m|[0m [1m[93m|[0m                         let (rt, fb) = host_parts(&caller, fb);
+[1m[96m157[0m [1m[96m|[0m [1m[93m|[0m                         unsafe { f(rt, fb, sp, a) }
+[1m[96m158[0m [1m[96m|[0m [1m[93m|[0m                     });
+    [1m[96m|[0m [1m[93m|______________________^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: this `Result` may be an `Err` variant, which should be handled
+[1m[96mhelp[0m: use `let _ = ...` to ignore the resulting value
+    [1m[96m|[0m
+[1m[96m154[0m [1m[96m| [0m                    [92mlet _ = [0mlinker.func_wrap("dyad", name, move |caller: Calle
+r<'_, RtState>, fb: i64, sp: i64, a: i64| -> i64 {
+    [1m[96m|[0m                     [92m+++++++[0m
+
+[1m[93mwarning[0m[1m[97m: unused `std::result::Result` that must be used[0m
+   [1m[96m--> [0mcrates\wasm\src\lib.rs:161:21
+    [1m[96m|[0m
+[1m[96m161[0m [1m[96m|[0m [1m[93m/[0m                     linker.func_wrap("dyad", name, move |caller: Caller<
+'_, RtState>, fb: i64, sp: i64, a: i64, b: i64| -> i64 {
+[1m[96m162[0m [1m[96m|[0m [1m[93m|[0m                         let f: H4 = unsafe { std::mem::transmute(fp) };
+[1m[96m163[0m [1m[96m|[0m [1m[93m|[0m                         let (rt, fb) = host_parts(&caller, fb);
+[1m[96m164[0m [1m[96m|[0m [1m[93m|[0m                         unsafe { f(rt, fb, sp, a, b) }
+[1m[96m165[0m [1m[96m|[0m [1m[93m|[0m                     });
+    [1m[96m|[0m [1m[93m|______________________^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: this `Result` may be an `Err` variant, which should be handled
+[1m[96mhelp[0m: use `let _ = ...` to ignore the resulting value
+    [1m[96m|[0m
+[1m[96m161[0m [1m[96m| [0m                    [92mlet _ = [0mlinker.func_wrap("dyad", name, move |caller: Calle
+r<'_, RtState>, fb: i64, sp: i64, a: i64, b: i64| -> i64 {
+    [1m[96m|[0m                     [92m+++++++[0m
+
+[1m[93mwarning[0m: `dyad-wasm` (lib) generated 4 warnings
+[1m[92m    Finished[0m ]8;;https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles\`test` profile
+ [unoptimized + debuginfo]]8;;\ target(s) in 4.91s
+[1m[92m     Running[0m tests\_scratch_wat.rs (target\debug\deps\_scratch_wat-0dcf8c3d84c20a45.exe)
+
+running 1 test
+════ "fn main() -> Int:\n    let mut total = 0\n    for i in 0..3:\n        total = total + i\n    return total\n" ════
+(module
+(;@c     ;)  (type (;0;) (func (param i32) (result i32)))
+(;@11    ;)  (type (;1;) (func (param i64 i64 i64) (result i64)))
+(;@18    ;)  (type (;2;) (func (param i64 i64) (result i64)))
+(;@1e    ;)  (type (;3;) (func (param i64 i64 i64) (result i64)))
+(;@25    ;)  (type (;4;) (func (param i64 i64 i64) (result i64)))
+(;@2c    ;)  (type (;5;) (func (param i64 i64 i64 i64) (result i64)))
+(;@34    ;)  (type (;6;) (func (param i64 i64) (result i64)))
+(;@3a    ;)  (type (;7;) (func (param i64 i64) (result i64)))
+(;@40    ;)  (type (;8;) (func (param i64 i64 i64 i64) (result i64)))
+(;@48    ;)  (type (;9;) (func (param i64 i64 i64) (result i64)))
+(;@4f    ;)  (type (;10;) (func (param i64 i64) (result i64)))
+(;@55    ;)  (type (;11;) (func (param i64 i64) (result i64)))
+(;@5b    ;)  (type (;12;) (func (param i64 i64 i64) (result i64)))
+(;@62    ;)  (type (;13;) (func (param i64 i64 i64) (result i64)))
+(;@69    ;)  (type (;14;) (func (param i64 i64 i64) (result i64)))
+(;@70    ;)  (type (;15;) (func (param i64 i64 i64) (result i64)))
+(;@77    ;)  (type (;16;) (func (param i64 i64) (result i64)))
+(;@7d    ;)  (type (;17;) (func (param i64 i64 i64 i64) (result i64)))
+(;@85    ;)  (type (;18;) (func (param i64 i64 i64 i64) (result i64)))
+(;@8d    ;)  (type (;19;) (func (param i64 i64 i64 i64) (result i64)))
+(;@95    ;)  (type (;20;) (func (param i64 i64 i64 i64) (result i64)))
+(;@9d    ;)  (type (;21;) (func (param i64 i64 i64) (result i64)))
+(;@a4    ;)  (type (;22;) (func (param i64 i64 i64) (result i64)))
+(;@ab    ;)  (type (;23;) (func (param i64 i64 i64 i64) (result i64)))
+(;@b3    ;)  (type (;24;) (func (param i64 i64 i64 i64) (result i64)))
+(;@bb    ;)  (type (;25;) (func (param i64 i64 i64 i64) (result i64)))
+(;@c3    ;)  (type (;26;) (func (param i64 i64 i64) (result i64)))
+(;@ca    ;)  (type (;27;) (func (param i64 i64 i64) (result i64)))
+(;@d1    ;)  (type (;28;) (func (param i64 i64) (result i64)))
+(;@d7    ;)  (type (;29;) (func (param i64 i64) (result i64)))
+(;@dd    ;)  (type (;30;) (func (param i64 i64 i64 i64) (result i64)))
+(;@e5    ;)  (type (;31;) (func (param i64 i64 i64 i64) (result i64)))
+(;@ed    ;)  (type (;32;) (func (param i64 i64 i64 i64) (result i64)))
+(;@f5    ;)  (type (;33;) (func (param i64 i64 i64) (result i64)))
+(;@fc    ;)  (type (;34;) (func (param i64 i64 i64) (result i64)))
+(;@103   ;)  (type (;35;) (func (param i64 i64 i64) (result i64)))
+(;@10a   ;)  (type (;36;) (func (param i64 i64 i64 i64) (result i64)))
+(;@116   ;)  (import "dyad" "h_binop" (func (;0;) (type 1) (param i64 i64 i64) (result i64)))
+(;@125   ;)  (import "dyad" "h_neg" (func (;1;) (type 2) (param i64 i64) (result i64)))
+(;@132   ;)  (import "dyad" "h_push_const" (func (;2;) (type 3) (param i64 i64 i64) (result i64)))
+(;@146   ;)  (import "dyad" "h_panic_c" (func (;3;) (type 4) (param i64 i64 i64) (result i64)))
+(;@157   ;)  (import "dyad" "h_call_builtin" (func (;4;) (type 5) (param i64 i64 i64 i64) (result i64)))
+(;@16d   ;)  (import "dyad" "h_ret" (func (;5;) (type 6) (param i64 i64) (result i64)))
+(;@17a   ;)  (import "dyad" "h_ret_err" (func (;6;) (type 7) (param i64 i64) (result i64)))
+(;@18b   ;)  (import "dyad" "h_match_bare" (func (;7;) (type 8) (param i64 i64 i64 i64) (result i64)))
+(;@19f   ;)  (import "dyad" "h_jif" (func (;8;) (type 9) (param i64 i64 i64) (result i64)))
+(;@1ac   ;)  (import "dyad" "h_or_jump" (func (;9;) (type 10) (param i64 i64) (result i64)))
+(;@1bd   ;)  (import "dyad" "h_and_jump" (func (;10;) (type 11) (param i64 i64) (result i64)))
+(;@1cf   ;)  (import "dyad" "h_question" (func (;11;) (type 12) (param i64 i64 i64) (result i64)))
+(;@1e1   ;)  (import "dyad" "h_guard" (func (;12;) (type 13) (param i64 i64 i64) (result i64)))
+(;@1f0   ;)  (import "dyad" "h_check_int" (func (;13;) (type 14) (param i64 i64 i64) (result i64)))
+(;@203   ;)  (import "dyad" "h_make_range" (func (;14;) (type 15) (param i64 i64 i64) (result i64)))
+(;@217   ;)  (import "dyad" "h_iter_make" (func (;15;) (type 16) (param i64 i64) (result i64)))
+(;@22a   ;)  (import "dyad" "h_iter_next" (func (;16;) (type 17) (param i64 i64 i64 i64) (result i64)))
+(;@23d   ;)  (import "dyad" "h_call" (func (;17;) (type 18) (param i64 i64 i64 i64) (result i64)))
+(;@24b   ;)  (import "dyad" "h_call_value" (func (;18;) (type 19) (param i64 i64 i64 i64) (result i64)))
+(;@25f   ;)  (import "dyad" "h_call_method" (func (;19;) (type 20) (param i64 i64 i64 i64) (result i64)))
+(;@274   ;)  (import "dyad" "h_make_list" (func (;20;) (type 21) (param i64 i64 i64) (result i64)))
+(;@287   ;)  (import "dyad" "h_make_tuple" (func (;21;) (type 22) (param i64 i64 i64) (result i64)))
+(;@29b   ;)  (import "dyad" "h_make_struct" (func (;22;) (type 23) (param i64 i64 i64 i64) (result i64)))
+(;@2b0   ;)  (import "dyad" "h_make_variant" (func (;23;) (type 24) (param i64 i64 i64 i64) (result i64)))
+(;@2c6   ;)  (import "dyad" "h_str_build" (func (;24;) (type 25) (param i64 i64 i64 i64) (result i64)))
+(;@2d9   ;)  (import "dyad" "h_get_field" (func (;25;) (type 26) (param i64 i64 i64) (result i64)))
+(;@2ec   ;)  (import "dyad" "h_set_field" (func (;26;) (type 27) (param i64 i64 i64) (result i64)))
+(;@2ff   ;)  (import "dyad" "h_index_get" (func (;27;) (type 28) (param i64 i64) (result i64)))
+(;@312   ;)  (import "dyad" "h_index_set" (func (;28;) (type 29) (param i64 i64) (result i64)))
+(;@325   ;)  (import "dyad" "h_match_variant" (func (;29;) (type 30) (param i64 i64 i64 i64) (result i64)))
+(;@33c   ;)  (import "dyad" "h_match_literal" (func (;30;) (type 31) (param i64 i64 i64 i64) (result i64)))
+(;@353   ;)  (import "dyad" "h_match_tuple" (func (;31;) (type 32) (param i64 i64 i64 i64) (result i64)))
+(;@368   ;)  (import "dyad" "h_panic_show" (func (;32;) (type 33) (param i64 i64 i64) (result i64)))
+(;@37c   ;)  (import "dyad" "h_push_fn" (func (;33;) (type 34) (param i64 i64 i64) (result i64)))
+(;@38d   ;)  (import "dyad" "h_push_bare" (func (;34;) (type 35) (param i64 i64 i64) (result i64)))
+(;@3a0   ;)  (import "dyad" "h_make_closure" (func (;35;) (type 36) (param i64 i64 i64 i64) (result i64)))
+(;@3bd   ;)  (memory (;0;) 1)
+(;@3c2   ;)  (export "memory" (memory 0))
+(;@3cb   ;)  (export "dyad_fn_0" (func 36))
+(;@3dd   ;)  (func (;36;) (type 0) (param i32) (result i32)
+(;@3de   ;)    (local i64 i64 i64 i32)
+(;@3e4   ;)    i64.const 480
+(;@3e7   ;)    local.set 1
+(;@3e9   ;)    loop ;; label = @1
+(;@3eb   ;)      block ;; label = @2
+(;@3ed   ;)        block ;; label = @3
+(;@3ef   ;)          block ;; label = @4
+(;@3f1   ;)            block ;; label = @5
+(;@3f3   ;)              block ;; label = @6
+(;@3f5   ;)                local.get 4
+(;@3f7   ;)                br_table 0 (;@6;) 1 (;@5;) 2 (;@4;) 3 (;@3;) 4 (;@2;) 0 (;@6;)
+(;@3ff   ;)              end
+(;@400   ;)              local.get 0
+(;@402   ;)              local.get 1
+(;@404   ;)              i32.wrap_i64
+(;@405   ;)              i32.add
+(;@406   ;)              i32.const 0
+(;@408   ;)              i32.add
+(;@409   ;)              i64.const 1
+(;@40b   ;)              i64.store
+(;@40e   ;)              local.get 0
+(;@410   ;)              local.get 1
+(;@412   ;)              i32.wrap_i64
+(;@413   ;)              i32.add
+(;@414   ;)              i32.const 0
+(;@416   ;)              i32.add
+(;@417   ;)              i64.const 0
+(;@419   ;)              i64.store offset=8
+(;@41c   ;)              local.get 1
+(;@41e   ;)              i64.const 80
+(;@421   ;)              i64.add
+(;@422   ;)              local.set 1
+(;@424   ;)              local.get 0
+(;@426   ;)              i32.const 0
+(;@428   ;)              i32.add
+(;@429   ;)              local.get 0
+(;@42b   ;)              local.get 1
+(;@42d   ;)              i32.wrap_i64
+(;@42e   ;)              i32.add
+(;@42f   ;)              i32.const -80
+(;@432   ;)              i32.add
+(;@433   ;)              i64.load
+(;@436   ;)              i64.store
+(;@439   ;)              local.get 0
+(;@43b   ;)              i32.const 0
+(;@43d   ;)              i32.add
+(;@43e   ;)              local.get 0
+(;@440   ;)              local.get 1
+(;@442   ;)              i32.wrap_i64
+(;@443   ;)              i32.add
+(;@444   ;)              i32.const -80
+(;@447   ;)              i32.add
+(;@448   ;)              i64.load offset=8
+(;@44b   ;)              i64.store offset=8
+(;@44e   ;)              local.get 0
+(;@450   ;)              i32.const 0
+(;@452   ;)              i32.add
+(;@453   ;)              local.get 0
+(;@455   ;)              local.get 1
+(;@457   ;)              i32.wrap_i64
+(;@458   ;)              i32.add
+(;@459   ;)              i32.const -80
+(;@45c   ;)              i32.add
+(;@45d   ;)              i64.load offset=16
+(;@460   ;)              i64.store offset=16
+(;@463   ;)              local.get 0
+(;@465   ;)              i32.const 0
+(;@467   ;)              i32.add
+(;@468   ;)              local.get 0
+(;@46a   ;)              local.get 1
+(;@46c   ;)              i32.wrap_i64
+(;@46d   ;)              i32.add
+(;@46e   ;)              i32.const -80
+(;@471   ;)              i32.add
+(;@472   ;)              i64.load offset=24
+(;@475   ;)              i64.store offset=24
+(;@478   ;)              local.get 0
+(;@47a   ;)              i32.const 0
+(;@47c   ;)              i32.add
+(;@47d   ;)              local.get 0
+(;@47f   ;)              local.get 1
+(;@481   ;)              i32.wrap_i64
+(;@482   ;)              i32.add
+(;@483   ;)              i32.const -80
+(;@486   ;)              i32.add
+(;@487   ;)              i64.load offset=32
+(;@48a   ;)              i64.store offset=32
+(;@48d   ;)              local.get 0
+(;@48f   ;)              i32.const 0
+(;@491   ;)              i32.add
+(;@492   ;)              local.get 0
+(;@494   ;)              local.get 1
+(;@496   ;)              i32.wrap_i64
+(;@497   ;)              i32.add
+(;@498   ;)              i32.const -80
+(;@49b   ;)              i32.add
+(;@49c   ;)              i64.load offset=40
+(;@49f   ;)              i64.store offset=40
+(;@4a2   ;)              local.get 0
+(;@4a4   ;)              i32.const 0
+(;@4a6   ;)              i32.add
+(;@4a7   ;)              local.get 0
+(;@4a9   ;)              local.get 1
+(;@4ab   ;)              i32.wrap_i64
+(;@4ac   ;)              i32.add
+(;@4ad   ;)              i32.const -80
+(;@4b0   ;)              i32.add
+(;@4b1   ;)              i64.load offset=48
+(;@4b4   ;)              i64.store offset=48
+(;@4b7   ;)              local.get 0
+(;@4b9   ;)              i32.const 0
+(;@4bb   ;)              i32.add
+(;@4bc   ;)              local.get 0
+(;@4be   ;)              local.get 1
+(;@4c0   ;)              i32.wrap_i64
+(;@4c1   ;)              i32.add
+(;@4c2   ;)              i32.const -80
+(;@4c5   ;)              i32.add
+(;@4c6   ;)              i64.load offset=56
+(;@4c9   ;)              i64.store offset=56
+(;@4cc   ;)              local.get 0
+(;@4ce   ;)              i32.const 0
+(;@4d0   ;)              i32.add
+(;@4d1   ;)              local.get 0
+(;@4d3   ;)              local.get 1
+(;@4d5   ;)              i32.wrap_i64
+(;@4d6   ;)              i32.add
+(;@4d7   ;)              i32.const -80
+(;@4da   ;)              i32.add
+(;@4db   ;)              i64.load offset=64
+(;@4de   ;)              i64.store offset=64
+(;@4e1   ;)              local.get 0
+(;@4e3   ;)              i32.const 0
+(;@4e5   ;)              i32.add
+(;@4e6   ;)              local.get 0
+(;@4e8   ;)              local.get 1
+(;@4ea   ;)              i32.wrap_i64
+(;@4eb   ;)              i32.add
+(;@4ec   ;)              i32.const -80
+(;@4ef   ;)              i32.add
+(;@4f0   ;)              i64.load offset=72
+(;@4f3   ;)              i64.store offset=72
+(;@4f6   ;)              local.get 1
+(;@4f8   ;)              i64.const -80
+(;@4fb   ;)              i64.add
+(;@4fc   ;)              local.set 1
+(;@4fe   ;)              block ;; label = @6
+(;@500   ;)                block ;; label = @7
+(;@502   ;)                  local.get 0
+(;@504   ;)                  i32.const 0
+(;@506   ;)                  i32.add
+(;@507   ;)                  i64.load
+(;@50a   ;)                  i64.const 1
+(;@50c   ;)                  i64.eq
+(;@50d   ;)                  i32.eqz
+(;@50e   ;)                  br_if 0 (;@7;)
+(;@510   ;)                  local.get 0
+(;@512   ;)                  i32.const 80
+(;@515   ;)                  i32.add
+(;@516   ;)                  local.get 0
+(;@518   ;)                  i32.const 0
+(;@51a   ;)                  i32.add
+(;@51b   ;)                  i64.load
+(;@51e   ;)                  i64.store
+(;@521   ;)                  local.get 0
+(;@523   ;)                  i32.const 80
+(;@526   ;)                  i32.add
+(;@527   ;)                  local.get 0
+(;@529   ;)                  i32.const 0
+(;@52b   ;)                  i32.add
+(;@52c   ;)                  i64.load offset=8
+(;@52f   ;)                  i64.store offset=8
+(;@532   ;)                  br 1 (;@6;)
+(;@534   ;)                end
+(;@535   ;)                local.get 0
+(;@537   ;)                i64.extend_i32_u
+(;@538   ;)                i64.const 0
+(;@53a   ;)                i64.const 1
+(;@53c   ;)                i64.const 1
+(;@53e   ;)                call 7
+(;@540   ;)                drop
+(;@541   ;)              end
+(;@542   ;)              br 0 (;@5;)
+(;@544   ;)              local.get 0
+(;@546   ;)              i64.extend_i32_u
+(;@547   ;)              i64.const 0
+(;@549   ;)              i64.const 2
+(;@54b   ;)              call 32
+(;@54d   ;)              local.set 2
+(;@54f   ;)              block ;; label = @6
+(;@551   ;)                local.get 2
+(;@553   ;)                i64.const -1
+(;@555   ;)                i64.ne
+(;@556   ;)                br_if 0 (;@6;)
+(;@558   ;)                i32.const 1
+(;@55a   ;)                return
+(;@55b   ;)              end
+(;@55c   ;)              block ;; label = @6
+(;@55e   ;)                local.get 2
+(;@560   ;)                i64.const -2
+(;@562   ;)                i64.ne
+(;@563   ;)                br_if 0 (;@6;)
+(;@565   ;)                i32.const 2
+(;@567   ;)                return
+(;@568   ;)              end
+(;@569   ;)              block ;; label = @6
+(;@56b   ;)                local.get 2
+(;@56d   ;)                i64.const -3
+(;@56f   ;)                i64.ne
+(;@570   ;)                br_if 0 (;@6;)
+(;@572   ;)                i32.const 3
+(;@574   ;)                return
+(;@575   ;)              end
+(;@576   ;)              local.get 2
+(;@578   ;)              local.set 1
+(;@57a   ;)            end
+(;@57b   ;)            local.get 0
+(;@57d   ;)            local.get 1
+(;@57f   ;)            i32.wrap_i64
+(;@580   ;)            i32.add
+(;@581   ;)            i32.const 0
+(;@583   ;)            i32.add
+(;@584   ;)            i64.const 1
+(;@586   ;)            i64.store
+(;@589   ;)            local.get 0
+(;@58b   ;)            local.get 1
+(;@58d   ;)            i32.wrap_i64
+(;@58e   ;)            i32.add
+(;@58f   ;)            i32.const 0
+(;@591   ;)            i32.add
+(;@592   ;)            i64.const 0
+(;@594   ;)            i64.store offset=8
+(;@597   ;)            local.get 1
+(;@599   ;)            i64.const 80
+(;@59c   ;)            i64.add
+(;@59d   ;)            local.set 1
+(;@59f   ;)            local.get 0
+(;@5a1   ;)            local.get 1
+(;@5a3   ;)            i32.wrap_i64
+(;@5a4   ;)            i32.add
+(;@5a5   ;)            i32.const 0
+(;@5a7   ;)            i32.add
+(;@5a8   ;)            i64.const 1
+(;@5aa   ;)            i64.store
+(;@5ad   ;)            local.get 0
+(;@5af   ;)            local.get 1
+(;@5b1   ;)            i32.wrap_i64
+(;@5b2   ;)            i32.add
+(;@5b3   ;)            i32.const 0
+(;@5b5   ;)            i32.add
+(;@5b6   ;)            i64.const 3
+(;@5b8   ;)            i64.store offset=8
+(;@5bb   ;)            local.get 1
+(;@5bd   ;)            i64.const 80
+(;@5c0   ;)            i64.add
+(;@5c1   ;)            local.set 1
+(;@5c3   ;)            local.get 0
+(;@5c5   ;)            i64.extend_i32_u
+(;@5c6   ;)            local.get 1
+(;@5c8   ;)            i64.const 0
+(;@5ca   ;)            call 14
+(;@5cc   ;)            local.set 2
+(;@5ce   ;)            block ;; label = @5
+(;@5d0   ;)              local.get 2
+(;@5d2   ;)              i64.const -1
+(;@5d4   ;)              i64.ne
+(;@5d5   ;)              br_if 0 (;@5;)
+(;@5d7   ;)              i32.const 1
+(;@5d9   ;)              return
+(;@5da   ;)            end
+(;@5db   ;)            block ;; label = @5
+(;@5dd   ;)              local.get 2
+(;@5df   ;)              i64.const -2
+(;@5e1   ;)              i64.ne
+(;@5e2   ;)              br_if 0 (;@5;)
+(;@5e4   ;)              i32.const 2
+(;@5e6   ;)              return
+(;@5e7   ;)            end
+(;@5e8   ;)            block ;; label = @5
+(;@5ea   ;)              local.get 2
+(;@5ec   ;)              i64.const -3
+(;@5ee   ;)              i64.ne
+(;@5ef   ;)              br_if 0 (;@5;)
+(;@5f1   ;)              i32.const 3
+(;@5f3   ;)              return
+(;@5f4   ;)            end
+(;@5f5   ;)            local.get 2
+(;@5f7   ;)            local.set 1
+(;@5f9   ;)            local.get 0
+(;@5fb   ;)            i64.extend_i32_u
+(;@5fc   ;)            local.get 1
+(;@5fe   ;)            call 15
+(;@600   ;)            local.set 2
+(;@602   ;)            block ;; label = @5
+(;@604   ;)              local.get 2
+(;@606   ;)              i64.const -1
+(;@608   ;)              i64.ne
+(;@609   ;)              br_if 0 (;@5;)
+(;@60b   ;)              i32.const 1
+(;@60d   ;)              return
+(;@60e   ;)            end
+(;@60f   ;)            block ;; label = @5
+(;@611   ;)              local.get 2
+(;@613   ;)              i64.const -2
+(;@615   ;)              i64.ne
+(;@616   ;)              br_if 0 (;@5;)
+(;@618   ;)              i32.const 2
+(;@61a   ;)              return
+(;@61b   ;)            end
+(;@61c   ;)            block ;; label = @5
+(;@61e   ;)              local.get 2
+(;@620   ;)              i64.const -3
+(;@622   ;)              i64.ne
+(;@623   ;)              br_if 0 (;@5;)
+(;@625   ;)              i32.const 3
+(;@627   ;)              return
+(;@628   ;)            end
+(;@629   ;)            local.get 2
+(;@62b   ;)            local.set 1
+(;@62d   ;)            local.get 0
+(;@62f   ;)            i32.const 160
+(;@632   ;)            i32.add
+(;@633   ;)            local.get 0
+(;@635   ;)            local.get 1
+(;@637   ;)            i32.wrap_i64
+(;@638   ;)            i32.add
+(;@639   ;)            i32.const -80
+(;@63c   ;)            i32.add
+(;@63d   ;)            i64.load
+(;@640   ;)            i64.store
+(;@643   ;)            local.get 0
+(;@645   ;)            i32.const 160
+(;@648   ;)            i32.add
+(;@649   ;)            local.get 0
+(;@64b   ;)            local.get 1
+(;@64d   ;)            i32.wrap_i64
+(;@64e   ;)            i32.add
+(;@64f   ;)            i32.const -80
+(;@652   ;)            i32.add
+(;@653   ;)            i64.load offset=8
+(;@656   ;)            i64.store offset=8
+(;@659   ;)            local.get 0
+(;@65b   ;)            i32.const 160
+(;@65e   ;)            i32.add
+(;@65f   ;)            local.get 0
+(;@661   ;)            local.get 1
+(;@663   ;)            i32.wrap_i64
+(;@664   ;)            i32.add
+(;@665   ;)            i32.const -80
+(;@668   ;)            i32.add
+(;@669   ;)            i64.load offset=16
+(;@66c   ;)            i64.store offset=16
+(;@66f   ;)            local.get 0
+(;@671   ;)            i32.const 160
+(;@674   ;)            i32.add
+(;@675   ;)            local.get 0
+(;@677   ;)            local.get 1
+(;@679   ;)            i32.wrap_i64
+(;@67a   ;)            i32.add
+(;@67b   ;)            i32.const -80
+(;@67e   ;)            i32.add
+(;@67f   ;)            i64.load offset=24
+(;@682   ;)            i64.store offset=24
+(;@685   ;)            local.get 0
+(;@687   ;)            i32.const 160
+(;@68a   ;)            i32.add
+(;@68b   ;)            local.get 0
+(;@68d   ;)            local.get 1
+(;@68f   ;)            i32.wrap_i64
+(;@690   ;)            i32.add
+(;@691   ;)            i32.const -80
+(;@694   ;)            i32.add
+(;@695   ;)            i64.load offset=32
+(;@698   ;)            i64.store offset=32
+(;@69b   ;)            local.get 0
+(;@69d   ;)            i32.const 160
+(;@6a0   ;)            i32.add
+(;@6a1   ;)            local.get 0
+(;@6a3   ;)            local.get 1
+(;@6a5   ;)            i32.wrap_i64
+(;@6a6   ;)            i32.add
+(;@6a7   ;)            i32.const -80
+(;@6aa   ;)            i32.add
+(;@6ab   ;)            i64.load offset=40
+(;@6ae   ;)            i64.store offset=40
+(;@6b1   ;)            local.get 0
+(;@6b3   ;)            i32.const 160
+(;@6b6   ;)            i32.add
+(;@6b7   ;)            local.get 0
+(;@6b9   ;)            local.get 1
+(;@6bb   ;)            i32.wrap_i64
+(;@6bc   ;)            i32.add
+(;@6bd   ;)            i32.const -80
+(;@6c0   ;)            i32.add
+(;@6c1   ;)            i64.load offset=48
+(;@6c4   ;)            i64.store offset=48
+(;@6c7   ;)            local.get 0
+(;@6c9   ;)            i32.const 160
+(;@6cc   ;)            i32.add
+(;@6cd   ;)            local.get 0
+(;@6cf   ;)            local.get 1
+(;@6d1   ;)            i32.wrap_i64
+(;@6d2   ;)            i32.add
+(;@6d3   ;)            i32.const -80
+(;@6d6   ;)            i32.add
+(;@6d7   ;)            i64.load offset=56
+(;@6da   ;)            i64.store offset=56
+(;@6dd   ;)            local.get 0
+(;@6df   ;)            i32.const 160
+(;@6e2   ;)            i32.add
+(;@6e3   ;)            local.get 0
+(;@6e5   ;)            local.get 1
+(;@6e7   ;)            i32.wrap_i64
+(;@6e8   ;)            i32.add
+(;@6e9   ;)            i32.const -80
+(;@6ec   ;)            i32.add
+(;@6ed   ;)            i64.load offset=64
+(;@6f0   ;)            i64.store offset=64
+(;@6f3   ;)            local.get 0
+(;@6f5   ;)            i32.const 160
+(;@6f8   ;)            i32.add
+(;@6f9   ;)            local.get 0
+(;@6fb   ;)            local.get 1
+(;@6fd   ;)            i32.wrap_i64
+(;@6fe   ;)            i32.add
+(;@6ff   ;)            i32.const -80
+(;@702   ;)            i32.add
+(;@703   ;)            i64.load offset=72
+(;@706   ;)            i64.store offset=72
+(;@709   ;)            local.get 1
+(;@70b   ;)            i64.const -80
+(;@70e   ;)            i64.add
+(;@70f   ;)            local.set 1
+(;@711   ;)            local.get 0
+(;@713   ;)            local.get 1
+(;@715   ;)            i32.wrap_i64
+(;@716   ;)            i32.add
+(;@717   ;)            i32.const 0
+(;@719   ;)            i32.add
+(;@71a   ;)            i64.const 1
+(;@71c   ;)            i64.store
+(;@71f   ;)            local.get 0
+(;@721   ;)            local.get 1
+(;@723   ;)            i32.wrap_i64
+(;@724   ;)            i32.add
+(;@725   ;)            i32.const 0
+(;@727   ;)            i32.add
+(;@728   ;)            i64.const 0
+(;@72a   ;)            i64.store offset=8
+(;@72d   ;)            local.get 1
+(;@72f   ;)            i64.const 80
+(;@732   ;)            i64.add
+(;@733   ;)            local.set 1
+(;@735   ;)            local.get 0
+(;@737   ;)            i32.const 240
+(;@73a   ;)            i32.add
+(;@73b   ;)            local.get 0
+(;@73d   ;)            local.get 1
+(;@73f   ;)            i32.wrap_i64
+(;@740   ;)            i32.add
+(;@741   ;)            i32.const -80
+(;@744   ;)            i32.add
+(;@745   ;)            i64.load
+(;@748   ;)            i64.store
+(;@74b   ;)            local.get 0
+(;@74d   ;)            i32.const 240
+(;@750   ;)            i32.add
+(;@751   ;)            local.get 0
+(;@753   ;)            local.get 1
+(;@755   ;)            i32.wrap_i64
+(;@756   ;)            i32.add
+(;@757   ;)            i32.const -80
+(;@75a   ;)            i32.add
+(;@75b   ;)            i64.load offset=8
+(;@75e   ;)            i64.store offset=8
+(;@761   ;)            local.get 0
+(;@763   ;)            i32.const 240
+(;@766   ;)            i32.add
+(;@767   ;)            local.get 0
+(;@769   ;)            local.get 1
+(;@76b   ;)            i32.wrap_i64
+(;@76c   ;)            i32.add
+(;@76d   ;)            i32.const -80
+(;@770   ;)            i32.add
+(;@771   ;)            i64.load offset=16
+(;@774   ;)            i64.store offset=16
+(;@777   ;)            local.get 0
+(;@779   ;)            i32.const 240
+(;@77c   ;)            i32.add
+(;@77d   ;)            local.get 0
+(;@77f   ;)            local.get 1
+(;@781   ;)            i32.wrap_i64
+(;@782   ;)            i32.add
+(;@783   ;)            i32.const -80
+(;@786   ;)            i32.add
+(;@787   ;)            i64.load offset=24
+(;@78a   ;)            i64.store offset=24
+(;@78d   ;)            local.get 0
+(;@78f   ;)            i32.const 240
+(;@792   ;)            i32.add
+(;@793   ;)            local.get 0
+(;@795   ;)            local.get 1
+(;@797   ;)            i32.wrap_i64
+(;@798   ;)            i32.add
+(;@799   ;)            i32.const -80
+(;@79c   ;)            i32.add
+(;@79d   ;)            i64.load offset=32
+(;@7a0   ;)            i64.store offset=32
+(;@7a3   ;)            local.get 0
+(;@7a5   ;)            i32.const 240
+(;@7a8   ;)            i32.add
+(;@7a9   ;)            local.get 0
+(;@7ab   ;)            local.get 1
+(;@7ad   ;)            i32.wrap_i64
+(;@7ae   ;)            i32.add
+(;@7af   ;)            i32.const -80
+(;@7b2   ;)            i32.add
+(;@7b3   ;)            i64.load offset=40
+(;@7b6   ;)            i64.store offset=40
+(;@7b9   ;)            local.get 0
+(;@7bb   ;)            i32.const 240
+(;@7be   ;)            i32.add
+(;@7bf   ;)            local.get 0
+(;@7c1   ;)            local.get 1
+(;@7c3   ;)            i32.wrap_i64
+(;@7c4   ;)            i32.add
+(;@7c5   ;)            i32.const -80
+(;@7c8   ;)            i32.add
+(;@7c9   ;)            i64.load offset=48
+(;@7cc   ;)            i64.store offset=48
+(;@7cf   ;)            local.get 0
+(;@7d1   ;)            i32.const 240
+(;@7d4   ;)            i32.add
+(;@7d5   ;)            local.get 0
+(;@7d7   ;)            local.get 1
+(;@7d9   ;)            i32.wrap_i64
+(;@7da   ;)            i32.add
+(;@7db   ;)            i32.const -80
+(;@7de   ;)            i32.add
+(;@7df   ;)            i64.load offset=56
+(;@7e2   ;)            i64.store offset=56
+(;@7e5   ;)            local.get 0
+(;@7e7   ;)            i32.const 240
+(;@7ea   ;)            i32.add
+(;@7eb   ;)            local.get 0
+(;@7ed   ;)            local.get 1
+(;@7ef   ;)            i32.wrap_i64
+(;@7f0   ;)            i32.add
+(;@7f1   ;)            i32.const -80
+(;@7f4   ;)            i32.add
+(;@7f5   ;)            i64.load offset=64
+(;@7f8   ;)            i64.store offset=64
+(;@7fb   ;)            local.get 0
+(;@7fd   ;)            i32.const 240
+(;@800   ;)            i32.add
+(;@801   ;)            local.get 0
+(;@803   ;)            local.get 1
+(;@805   ;)            i32.wrap_i64
+(;@806   ;)            i32.add
+(;@807   ;)            i32.const -80
+(;@80a   ;)            i32.add
+(;@80b   ;)            i64.load offset=72
+(;@80e   ;)            i64.store offset=72
+(;@811   ;)            local.get 1
+(;@813   ;)            i64.const -80
+(;@816   ;)            i64.add
+(;@817   ;)            local.set 1
+(;@819   ;)          end
+(;@81a   ;)          local.get 0
+(;@81c   ;)          i64.extend_i32_u
+(;@81d   ;)          i64.const 2
+(;@81f   ;)          i64.const 3
+(;@821   ;)          i64.const 4
+(;@823   ;)          call 16
+(;@825   ;)          local.set 2
+(;@827   ;)          block ;; label = @4
+(;@829   ;)            local.get 2
+(;@82b   ;)            i64.const -3
+(;@82d   ;)            i64.ne
+(;@82e   ;)            br_if 0 (;@4;)
+(;@830   ;)            i32.const 3
+(;@832   ;)            return
+(;@833   ;)          end
+(;@834   ;)          local.get 2
+(;@836   ;)          i64.eqz
+(;@837   ;)          if ;; label = @4
+(;@839   ;)            br 2 (;@2;)
+(;@83b   ;)          end
+(;@83c   ;)          block ;; label = @4
+(;@83e   ;)            block ;; label = @5
+(;@840   ;)              local.get 0
+(;@842   ;)              i32.const 320
+(;@845   ;)              i32.add
+(;@846   ;)              i64.load
+(;@849   ;)              i64.const 1
+(;@84b   ;)              i64.eq
+(;@84c   ;)              i32.eqz
+(;@84d   ;)              br_if 0 (;@5;)
+(;@84f   ;)              local.get 0
+(;@851   ;)              i32.const 400
+(;@854   ;)              i32.add
+(;@855   ;)              local.get 0
+(;@857   ;)              i32.const 320
+(;@85a   ;)              i32.add
+(;@85b   ;)              i64.load
+(;@85e   ;)              i64.store
+(;@861   ;)              local.get 0
+(;@863   ;)              i32.const 400
+(;@866   ;)              i32.add
+(;@867   ;)              local.get 0
+(;@869   ;)              i32.const 320
+(;@86c   ;)              i32.add
+(;@86d   ;)              i64.load offset=8
+(;@870   ;)              i64.store offset=8
+(;@873   ;)              br 1 (;@4;)
+(;@875   ;)            end
+(;@876   ;)            local.get 0
+(;@878   ;)            i64.extend_i32_u
+(;@879   ;)            i64.const 4
+(;@87b   ;)            i64.const 4
+(;@87d   ;)            i64.const 5
+(;@87f   ;)            call 7
+(;@881   ;)            drop
+(;@882   ;)          end
+(;@883   ;)          br 0 (;@3;)
+(;@885   ;)          local.get 0
+(;@887   ;)          i64.extend_i32_u
+(;@888   ;)          i64.const 4
+(;@88a   ;)          i64.const 5
+(;@88c   ;)          call 32
+(;@88e   ;)          local.set 2
+(;@890   ;)          block ;; label = @4
+(;@892   ;)            local.get 2
+(;@894   ;)            i64.const -1
+(;@896   ;)            i64.ne
+(;@897   ;)            br_if 0 (;@4;)
+(;@899   ;)            i32.const 1
+(;@89b   ;)            return
+(;@89c   ;)          end
+(;@89d   ;)          block ;; label = @4
+(;@89f   ;)            local.get 2
+(;@8a1   ;)            i64.const -2
+(;@8a3   ;)            i64.ne
+(;@8a4   ;)            br_if 0 (;@4;)
+(;@8a6   ;)            i32.const 2
+(;@8a8   ;)            return
+(;@8a9   ;)          end
+(;@8aa   ;)          block ;; label = @4
+(;@8ac   ;)            local.get 2
+(;@8ae   ;)            i64.const -3
+(;@8b0   ;)            i64.ne
+(;@8b1   ;)            br_if 0 (;@4;)
+(;@8b3   ;)            i32.const 3
+(;@8b5   ;)            return
+(;@8b6   ;)          end
+(;@8b7   ;)          local.get 2
+(;@8b9   ;)          local.set 1
+(;@8bb   ;)        end
+(;@8bc   ;)        local.get 0
+(;@8be   ;)        local.get 1
+(;@8c0   ;)        i32.wrap_i64
+(;@8c1   ;)        i32.add
+(;@8c2   ;)        i32.const 0
+(;@8c4   ;)        i32.add
+(;@8c5   ;)        local.get 0
+(;@8c7   ;)        i32.const 80
+(;@8ca   ;)        i32.add
+(;@8cb   ;)        i64.load
+(;@8ce   ;)        i64.store
+(;@8d1   ;)        local.get 0
+(;@8d3   ;)        local.get 1
+(;@8d5   ;)        i32.wrap_i64
+(;@8d6   ;)        i32.add
+(;@8d7   ;)        i32.const 0
+(;@8d9   ;)        i32.add
+(;@8da   ;)        local.get 0
+(;@8dc   ;)        i32.const 80
+(;@8df   ;)        i32.add
+(;@8e0   ;)        i64.load offset=8
+(;@8e3   ;)        i64.store offset=8
+(;@8e6   ;)        local.get 0
+(;@8e8   ;)        local.get 1
+(;@8ea   ;)        i32.wrap_i64
+(;@8eb   ;)        i32.add
+(;@8ec   ;)        i32.const 0
+(;@8ee   ;)        i32.add
+(;@8ef   ;)        local.get 0
+(;@8f1   ;)        i32.const 80
+(;@8f4   ;)        i32.add
+(;@8f5   ;)        i64.load offset=16
+(;@8f8   ;)        i64.store offset=16
+(;@8fb   ;)        local.get 0
+(;@8fd   ;)        local.get 1
+(;@8ff   ;)        i32.wrap_i64
+(;@900   ;)        i32.add
+(;@901   ;)        i32.const 0
+(;@903   ;)        i32.add
+(;@904   ;)        local.get 0
+(;@906   ;)        i32.const 80
+(;@909   ;)        i32.add
+(;@90a   ;)        i64.load offset=24
+(;@90d   ;)        i64.store offset=24
+(;@910   ;)        local.get 0
+(;@912   ;)        local.get 1
+(;@914   ;)        i32.wrap_i64
+(;@915   ;)        i32.add
+(;@916   ;)        i32.const 0
+(;@918   ;)        i32.add
+(;@919   ;)        local.get 0
+(;@91b   ;)        i32.const 80
+(;@91e   ;)        i32.add
+(;@91f   ;)        i64.load offset=32
+(;@922   ;)        i64.store offset=32
+(;@925   ;)        local.get 0
+(;@927   ;)        local.get 1
+(;@929   ;)        i32.wrap_i64
+(;@92a   ;)        i32.add
+(;@92b   ;)        i32.const 0
+(;@92d   ;)        i32.add
+(;@92e   ;)        local.get 0
+(;@930   ;)        i32.const 80
+(;@933   ;)        i32.add
+(;@934   ;)        i64.load offset=40
+(;@937   ;)        i64.store offset=40
+(;@93a   ;)        local.get 0
+(;@93c   ;)        local.get 1
+(;@93e   ;)        i32.wrap_i64
+(;@93f   ;)        i32.add
+(;@940   ;)        i32.const 0
+(;@942   ;)        i32.add
+(;@943   ;)        local.get 0
+(;@945   ;)        i32.const 80
+(;@948   ;)        i32.add
+(;@949   ;)        i64.load offset=48
+(;@94c   ;)        i64.store offset=48
+(;@94f   ;)        local.get 0
+(;@951   ;)        local.get 1
+(;@953   ;)        i32.wrap_i64
+(;@954   ;)        i32.add
+(;@955   ;)        i32.const 0
+(;@957   ;)        i32.add
+(;@958   ;)        local.get 0
+(;@95a   ;)        i32.const 80
+(;@95d   ;)        i32.add
+(;@95e   ;)        i64.load offset=56
+(;@961   ;)        i64.store offset=56
+(;@964   ;)        local.get 0
+(;@966   ;)        local.get 1
+(;@968   ;)        i32.wrap_i64
+(;@969   ;)        i32.add
+(;@96a   ;)        i32.const 0
+(;@96c   ;)        i32.add
+(;@96d   ;)        local.get 0
+(;@96f   ;)        i32.const 80
+(;@972   ;)        i32.add
+(;@973   ;)        i64.load offset=64
+(;@976   ;)        i64.store offset=64
+(;@979   ;)        local.get 0
+(;@97b   ;)        local.get 1
+(;@97d   ;)        i32.wrap_i64
+(;@97e   ;)        i32.add
+(;@97f   ;)        i32.const 0
+(;@981   ;)        i32.add
+(;@982   ;)        local.get 0
+(;@984   ;)        i32.const 80
+(;@987   ;)        i32.add
+(;@988   ;)        i64.load offset=72
+(;@98b   ;)        i64.store offset=72
+(;@98e   ;)        local.get 1
+(;@990   ;)        i64.const 80
+(;@993   ;)        i64.add
+(;@994   ;)        local.set 1
+(;@996   ;)        local.get 0
+(;@998   ;)        local.get 1
+(;@99a   ;)        i32.wrap_i64
+(;@99b   ;)        i32.add
+(;@99c   ;)        i32.const 0
+(;@99e   ;)        i32.add
+(;@99f   ;)        local.get 0
+(;@9a1   ;)        i32.const 400
+(;@9a4   ;)        i32.add
+(;@9a5   ;)        i64.load
+(;@9a8   ;)        i64.store
+(;@9ab   ;)        local.get 0
+(;@9ad   ;)        local.get 1
+(;@9af   ;)        i32.wrap_i64
+(;@9b0   ;)        i32.add
+(;@9b1   ;)        i32.const 0
+(;@9b3   ;)        i32.add
+(;@9b4   ;)        local.get 0
+(;@9b6   ;)        i32.const 400
+(;@9b9   ;)        i32.add
+(;@9ba   ;)        i64.load offset=8
+(;@9bd   ;)        i64.store offset=8
+(;@9c0   ;)        local.get 0
+(;@9c2   ;)        local.get 1
+(;@9c4   ;)        i32.wrap_i64
+(;@9c5   ;)        i32.add
+(;@9c6   ;)        i32.const 0
+(;@9c8   ;)        i32.add
+(;@9c9   ;)        local.get 0
+(;@9cb   ;)        i32.const 400
+(;@9ce   ;)        i32.add
+(;@9cf   ;)        i64.load offset=16
+(;@9d2   ;)        i64.store offset=16
+(;@9d5   ;)        local.get 0
+(;@9d7   ;)        local.get 1
+(;@9d9   ;)        i32.wrap_i64
+(;@9da   ;)        i32.add
+(;@9db   ;)        i32.const 0
+(;@9dd   ;)        i32.add
+(;@9de   ;)        local.get 0
+(;@9e0   ;)        i32.const 400
+(;@9e3   ;)        i32.add
+(;@9e4   ;)        i64.load offset=24
+(;@9e7   ;)        i64.store offset=24
+(;@9ea   ;)        local.get 0
+(;@9ec   ;)        local.get 1
+(;@9ee   ;)        i32.wrap_i64
+(;@9ef   ;)        i32.add
+(;@9f0   ;)        i32.const 0
+(;@9f2   ;)        i32.add
+(;@9f3   ;)        local.get 0
+(;@9f5   ;)        i32.const 400
+(;@9f8   ;)        i32.add
+(;@9f9   ;)        i64.load offset=32
+(;@9fc   ;)        i64.store offset=32
+(;@9ff   ;)        local.get 0
+(;@a01   ;)        local.get 1
+(;@a03   ;)        i32.wrap_i64
+(;@a04   ;)        i32.add
+(;@a05   ;)        i32.const 0
+(;@a07   ;)        i32.add
+(;@a08   ;)        local.get 0
+(;@a0a   ;)        i32.const 400
+(;@a0d   ;)        i32.add
+(;@a0e   ;)        i64.load offset=40
+(;@a11   ;)        i64.store offset=40
+(;@a14   ;)        local.get 0
+(;@a16   ;)        local.get 1
+(;@a18   ;)        i32.wrap_i64
+(;@a19   ;)        i32.add
+(;@a1a   ;)        i32.const 0
+(;@a1c   ;)        i32.add
+(;@a1d   ;)        local.get 0
+(;@a1f   ;)        i32.const 400
+(;@a22   ;)        i32.add
+(;@a23   ;)        i64.load offset=48
+(;@a26   ;)        i64.store offset=48
+(;@a29   ;)        local.get 0
+(;@a2b   ;)        local.get 1
+(;@a2d   ;)        i32.wrap_i64
+(;@a2e   ;)        i32.add
+(;@a2f   ;)        i32.const 0
+(;@a31   ;)        i32.add
+(;@a32   ;)        local.get 0
+(;@a34   ;)        i32.const 400
+(;@a37   ;)        i32.add
+(;@a38   ;)        i64.load offset=56
+(;@a3b   ;)        i64.store offset=56
+(;@a3e   ;)        local.get 0
+(;@a40   ;)        local.get 1
+(;@a42   ;)        i32.wrap_i64
+(;@a43   ;)        i32.add
+(;@a44   ;)        i32.const 0
+(;@a46   ;)        i32.add
+(;@a47   ;)        local.get 0
+(;@a49   ;)        i32.const 400
+(;@a4c   ;)        i32.add
+(;@a4d   ;)        i64.load offset=64
+(;@a50   ;)        i64.store offset=64
+(;@a53   ;)        local.get 0
+(;@a55   ;)        local.get 1
+(;@a57   ;)        i32.wrap_i64
+(;@a58   ;)        i32.add
+(;@a59   ;)        i32.const 0
+(;@a5b   ;)        i32.add
+(;@a5c   ;)        local.get 0
+(;@a5e   ;)        i32.const 400
+(;@a61   ;)        i32.add
+(;@a62   ;)        i64.load offset=72
+(;@a65   ;)        i64.store offset=72
+(;@a68   ;)        local.get 1
+(;@a6a   ;)        i64.const 80
+(;@a6d   ;)        i64.add
+(;@a6e   ;)        local.set 1
+(;@a70   ;)        block ;; label = @3
+(;@a72   ;)          block ;; label = @4
+(;@a74   ;)            local.get 0
+(;@a76   ;)            local.get 1
+(;@a78   ;)            i32.wrap_i64
+(;@a79   ;)            i32.add
+(;@a7a   ;)            i32.const -160
+(;@a7d   ;)            i32.add
+(;@a7e   ;)            i64.load
+(;@a81   ;)            i64.const 1
+(;@a83   ;)            i64.eq
+(;@a84   ;)            local.get 0
+(;@a86   ;)            local.get 1
+(;@a88   ;)            i32.wrap_i64
+(;@a89   ;)            i32.add
+(;@a8a   ;)            i32.const -80
+(;@a8d   ;)            i32.add
+(;@a8e   ;)            i64.load
+(;@a91   ;)            i64.const 1
+(;@a93   ;)            i64.eq
+(;@a94   ;)            i32.and
+(;@a95   ;)            i32.eqz
+(;@a96   ;)            br_if 0 (;@4;)
+(;@a98   ;)            local.get 0
+(;@a9a   ;)            local.get 1
+(;@a9c   ;)            i32.wrap_i64
+(;@a9d   ;)            i32.add
+(;@a9e   ;)            i32.const -160
+(;@aa1   ;)            i32.add
+(;@aa2   ;)            i64.load offset=8
+(;@aa5   ;)            local.get 0
+(;@aa7   ;)            local.get 1
+(;@aa9   ;)            i32.wrap_i64
+(;@aaa   ;)            i32.add
+(;@aab   ;)            i32.const -80
+(;@aae   ;)            i32.add
+(;@aaf   ;)            i64.load offset=8
+(;@ab2   ;)            i64.add
+(;@ab3   ;)            local.set 2
+(;@ab5   ;)            local.get 0
+(;@ab7   ;)            local.get 1
+(;@ab9   ;)            i32.wrap_i64
+(;@aba   ;)            i32.add
+(;@abb   ;)            i32.const -160
+(;@abe   ;)            i32.add
+(;@abf   ;)            i64.const 1
+(;@ac1   ;)            i64.store
+(;@ac4   ;)            local.get 0
+(;@ac6   ;)            local.get 1
+(;@ac8   ;)            i32.wrap_i64
+(;@ac9   ;)            i32.add
+(;@aca   ;)            i32.const -160
+(;@acd   ;)            i32.add
+(;@ace   ;)            local.get 2
+(;@ad0   ;)            i64.store offset=8
+(;@ad3   ;)            local.get 1
+(;@ad5   ;)            i64.const -80
+(;@ad8   ;)            i64.add
+(;@ad9   ;)            local.set 1
+(;@adb   ;)            br 1 (;@3;)
+(;@add   ;)          end
+(;@ade   ;)          local.get 0
+(;@ae0   ;)          i64.extend_i32_u
+(;@ae1   ;)          local.get 1
+(;@ae3   ;)          i64.const 0
+(;@ae5   ;)          call 0
+(;@ae7   ;)          local.set 2
+(;@ae9   ;)          block ;; label = @4
+(;@aeb   ;)            local.get 2
+(;@aed   ;)            i64.const -1
+(;@aef   ;)            i64.ne
+(;@af0   ;)            br_if 0 (;@4;)
+(;@af2   ;)            i32.const 1
+(;@af4   ;)            return
+(;@af5   ;)          end
+(;@af6   ;)          block ;; label = @4
+(;@af8   ;)            local.get 2
+(;@afa   ;)            i64.const -2
+(;@afc   ;)            i64.ne
+(;@afd   ;)            br_if 0 (;@4;)
+(;@aff   ;)            i32.const 2
+(;@b01   ;)            return
+(;@b02   ;)          end
+(;@b03   ;)          block ;; label = @4
+(;@b05   ;)            local.get 2
+(;@b07   ;)            i64.const -3
+(;@b09   ;)            i64.ne
+(;@b0a   ;)            br_if 0 (;@4;)
+(;@b0c   ;)            i32.const 3
+(;@b0e   ;)            return
+(;@b0f   ;)          end
+(;@b10   ;)          local.get 2
+(;@b12   ;)          local.set 1
+(;@b14   ;)        end
+(;@b15   ;)        local.get 0
+(;@b17   ;)        i32.const 80
+(;@b1a   ;)        i32.add
+(;@b1b   ;)        local.get 0
+(;@b1d   ;)        local.get 1
+(;@b1f   ;)        i32.wrap_i64
+(;@b20   ;)        i32.add
+(;@b21   ;)        i32.const -80
+(;@b24   ;)        i32.add
+(;@b25   ;)        i64.load
+(;@b28   ;)        i64.store
+(;@b2b   ;)        local.get 0
+(;@b2d   ;)        i32.const 80
+(;@b30   ;)        i32.add
+(;@b31   ;)        local.get 0
+(;@b33   ;)        local.get 1
+(;@b35   ;)        i32.wrap_i64
+(;@b36   ;)        i32.add
+(;@b37   ;)        i32.const -80
+(;@b3a   ;)        i32.add
+(;@b3b   ;)        i64.load offset=8
+(;@b3e   ;)        i64.store offset=8
+(;@b41   ;)        local.get 0
+(;@b43   ;)        i32.const 80
+(;@b46   ;)        i32.add
+(;@b47   ;)        local.get 0
+(;@b49   ;)        local.get 1
+(;@b4b   ;)        i32.wrap_i64
+(;@b4c   ;)        i32.add
+(;@b4d   ;)        i32.const -80
+(;@b50   ;)        i32.add
+(;@b51   ;)        i64.load offset=16
+(;@b54   ;)        i64.store offset=16
+(;@b57   ;)        local.get 0
+(;@b59   ;)        i32.const 80
+(;@b5c   ;)        i32.add
+(;@b5d   ;)        local.get 0
+(;@b5f   ;)        local.get 1
+(;@b61   ;)        i32.wrap_i64
+(;@b62   ;)        i32.add
+(;@b63   ;)        i32.const -80
+(;@b66   ;)        i32.add
+(;@b67   ;)        i64.load offset=24
+(;@b6a   ;)        i64.store offset=24
+(;@b6d   ;)        local.get 0
+(;@b6f   ;)        i32.const 80
+(;@b72   ;)        i32.add
+(;@b73   ;)        local.get 0
+(;@b75   ;)        local.get 1
+(;@b77   ;)        i32.wrap_i64
+(;@b78   ;)        i32.add
+(;@b79   ;)        i32.const -80
+(;@b7c   ;)        i32.add
+(;@b7d   ;)        i64.load offset=32
+(;@b80   ;)        i64.store offset=32
+(;@b83   ;)        local.get 0
+(;@b85   ;)        i32.const 80
+(;@b88   ;)        i32.add
+(;@b89   ;)        local.get 0
+(;@b8b   ;)        local.get 1
+(;@b8d   ;)        i32.wrap_i64
+(;@b8e   ;)        i32.add
+(;@b8f   ;)        i32.const -80
+(;@b92   ;)        i32.add
+(;@b93   ;)        i64.load offset=40
+(;@b96   ;)        i64.store offset=40
+(;@b99   ;)        local.get 0
+(;@b9b   ;)        i32.const 80
+(;@b9e   ;)        i32.add
+(;@b9f   ;)        local.get 0
+(;@ba1   ;)        local.get 1
+(;@ba3   ;)        i32.wrap_i64
+(;@ba4   ;)        i32.add
+(;@ba5   ;)        i32.const -80
+(;@ba8   ;)        i32.add
+(;@ba9   ;)        i64.load offset=48
+(;@bac   ;)        i64.store offset=48
+(;@baf   ;)        local.get 0
+(;@bb1   ;)        i32.const 80
+(;@bb4   ;)        i32.add
+(;@bb5   ;)        local.get 0
+(;@bb7   ;)        local.get 1
+(;@bb9   ;)        i32.wrap_i64
+(;@bba   ;)        i32.add
+(;@bbb   ;)        i32.const -80
+(;@bbe   ;)        i32.add
+(;@bbf   ;)        i64.load offset=56
+(;@bc2   ;)        i64.store offset=56
+(;@bc5   ;)        local.get 0
+(;@bc7   ;)        i32.const 80
+(;@bca   ;)        i32.add
+(;@bcb   ;)        local.get 0
+(;@bcd   ;)        local.get 1
+(;@bcf   ;)        i32.wrap_i64
+(;@bd0   ;)        i32.add
+(;@bd1   ;)        i32.const -80
+(;@bd4   ;)        i32.add
+(;@bd5   ;)        i64.load offset=64
+(;@bd8   ;)        i64.store offset=64
+(;@bdb   ;)        local.get 0
+(;@bdd   ;)        i32.const 80
+(;@be0   ;)        i32.add
+(;@be1   ;)        local.get 0
+(;@be3   ;)        local.get 1
+(;@be5   ;)        i32.wrap_i64
+(;@be6   ;)        i32.add
+(;@be7   ;)        i32.const -80
+(;@bea   ;)        i32.add
+(;@beb   ;)        i64.load offset=72
+(;@bee   ;)        i64.store offset=72
+(;@bf1   ;)        local.get 1
+(;@bf3   ;)        i64.const -80
+(;@bf6   ;)        i64.add
+(;@bf7   ;)        local.set 1
+(;@bf9   ;)        i32.const 12
+(;@bfb   ;)        local.set 4
+(;@bfd   ;)        br 1 (;@1;)
+(;@bff   ;)      end
+(;@c00   ;)      local.get 0
+(;@c02   ;)      local.get 1
+(;@c04   ;)      i32.wrap_i64
+(;@c05   ;)      i32.add
+(;@c06   ;)      i32.const 0
+(;@c08   ;)      i32.add
+(;@c09   ;)      local.get 0
+(;@c0b   ;)      i32.const 80
+(;@c0e   ;)      i32.add
+(;@c0f   ;)      i64.load
+(;@c12   ;)      i64.store
+(;@c15   ;)      local.get 0
+(;@c17   ;)      local.get 1
+(;@c19   ;)      i32.wrap_i64
+(;@c1a   ;)      i32.add
+(;@c1b   ;)      i32.const 0
+(;@c1d   ;)      i32.add
+(;@c1e   ;)      local.get 0
+(;@c20   ;)      i32.const 80
+(;@c23   ;)      i32.add
+(;@c24   ;)      i64.load offset=8
+(;@c27   ;)      i64.store offset=8
+(;@c2a   ;)      local.get 0
+(;@c2c   ;)      local.get 1
+(;@c2e   ;)      i32.wrap_i64
+(;@c2f   ;)      i32.add
+(;@c30   ;)      i32.const 0
+(;@c32   ;)      i32.add
+(;@c33   ;)      local.get 0
+(;@c35   ;)      i32.const 80
+(;@c38   ;)      i32.add
+(;@c39   ;)      i64.load offset=16
+(;@c3c   ;)      i64.store offset=16
+(;@c3f   ;)      local.get 0
+(;@c41   ;)      local.get 1
+(;@c43   ;)      i32.wrap_i64
+(;@c44   ;)      i32.add
+(;@c45   ;)      i32.const 0
+(;@c47   ;)      i32.add
+(;@c48   ;)      local.get 0
+(;@c4a   ;)      i32.const 80
+(;@c4d   ;)      i32.add
+(;@c4e   ;)      i64.load offset=24
+(;@c51   ;)      i64.store offset=24
+(;@c54   ;)      local.get 0
+(;@c56   ;)      local.get 1
+(;@c58   ;)      i32.wrap_i64
+(;@c59   ;)      i32.add
+(;@c5a   ;)      i32.const 0
+(;@c5c   ;)      i32.add
+(;@c5d   ;)      local.get 0
+(;@c5f   ;)      i32.const 80
+(;@c62   ;)      i32.add
+(;@c63   ;)      i64.load offset=32
+(;@c66   ;)      i64.store offset=32
+(;@c69   ;)      local.get 0
+(;@c6b   ;)      local.get 1
+(;@c6d   ;)      i32.wrap_i64
+(;@c6e   ;)      i32.add
+(;@c6f   ;)      i32.const 0
+(;@c71   ;)      i32.add
+(;@c72   ;)      local.get 0
+(;@c74   ;)      i32.const 80
+(;@c77   ;)      i32.add
+(;@c78   ;)      i64.load offset=40
+(;@c7b   ;)      i64.store offset=40
+(;@c7e   ;)      local.get 0
+(;@c80   ;)      local.get 1
+(;@c82   ;)      i32.wrap_i64
+(;@c83   ;)      i32.add
+(;@c84   ;)      i32.const 0
+(;@c86   ;)      i32.add
+(;@c87   ;)      local.get 0
+(;@c89   ;)      i32.const 80
+(;@c8c   ;)      i32.add
+(;@c8d   ;)      i64.load offset=48
+(;@c90   ;)      i64.store offset=48
+(;@c93   ;)      local.get 0
+(;@c95   ;)      local.get 1
+(;@c97   ;)      i32.wrap_i64
+(;@c98   ;)      i32.add
+(;@c99   ;)      i32.const 0
+(;@c9b   ;)      i32.add
+(;@c9c   ;)      local.get 0
+(;@c9e   ;)      i32.const 80
+(;@ca1   ;)      i32.add
+(;@ca2   ;)      i64.load offset=56
+(;@ca5   ;)      i64.store offset=56
+(;@ca8   ;)      local.get 0
+(;@caa   ;)      local.get 1
+(;@cac   ;)      i32.wrap_i64
+(;@cad   ;)      i32.add
+(;@cae   ;)      i32.const 0
+(;@cb0   ;)      i32.add
+(;@cb1   ;)      local.get 0
+(;@cb3   ;)      i32.const 80
+(;@cb6   ;)      i32.add
+(;@cb7   ;)      i64.load offset=64
+(;@cba   ;)      i64.store offset=64
+(;@cbd   ;)      local.get 0
+(;@cbf   ;)      local.get 1
+(;@cc1   ;)      i32.wrap_i64
+(;@cc2   ;)      i32.add
+(;@cc3   ;)      i32.const 0
+(;@cc5   ;)      i32.add
+(;@cc6   ;)      local.get 0
+(;@cc8   ;)      i32.const 80
+(;@ccb   ;)      i32.add
+(;@ccc   ;)      i64.load offset=72
+(;@ccf   ;)      i64.store offset=72
+(;@cd2   ;)      local.get 1
+(;@cd4   ;)      i64.const 80
+(;@cd7   ;)      i64.add
+(;@cd8   ;)      local.set 1
+(;@cda   ;)      local.get 0
+(;@cdc   ;)      i64.extend_i32_u
+(;@cdd   ;)      local.get 1
+(;@cdf   ;)      call 5
+(;@ce1   ;)      local.set 2
+(;@ce3   ;)      local.get 2
+(;@ce5   ;)      i64.eqz
+(;@ce6   ;)      if ;; label = @2
+(;@ce8   ;)        i32.const 0
+(;@cea   ;)        return
+(;@ceb   ;)      else
+(;@cec   ;)        i32.const 3
+(;@cee   ;)        return
+(;@cef   ;)      end
+(;@cf0   ;)      unreachable
+(;@cf1   ;)      local.get 0
+(;@cf3   ;)      local.get 1
+(;@cf5   ;)      i32.wrap_i64
+(;@cf6   ;)      i32.add
+(;@cf7   ;)      i32.const 0
+(;@cf9   ;)      i32.add
+(;@cfa   ;)      i64.const 0
+(;@cfc   ;)      i64.store
+(;@cff   ;)      local.get 0
+(;@d01   ;)      local.get 1
+(;@d03   ;)      i32.wrap_i64
+(;@d04   ;)      i32.add
+(;@d05   ;)      i32.const 0
+(;@d07   ;)      i32.add
+(;@d08   ;)      i64.const 0
+(;@d0a   ;)      i64.store offset=8
+(;@d0d   ;)      local.get 1
+(;@d0f   ;)      i64.const 80
+(;@d12   ;)      i64.add
+(;@d13   ;)      local.set 1
+(;@d15   ;)      local.get 0
+(;@d17   ;)      i64.extend_i32_u
+(;@d18   ;)      local.get 1
+(;@d1a   ;)      call 5
+(;@d1c   ;)      local.set 2
+(;@d1e   ;)      local.get 2
+(;@d20   ;)      i64.eqz
+(;@d21   ;)      if ;; label = @2
+(;@d23   ;)        i32.const 0
+(;@d25   ;)        return
+(;@d26   ;)      else
+(;@d27   ;)        i32.const 3
+(;@d29   ;)        return
+(;@d2a   ;)      end
+(;@d2b   ;)      unreachable
+(;@d2c   ;)    end
+(;@d2d   ;)    unreachable
+(;@d2e   ;)  )
+(;@d2f   ;))
+
+test dump_minimal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

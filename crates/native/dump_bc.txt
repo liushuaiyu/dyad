@@ -1,0 +1,38 @@
+== code 0 main n_locals=6
+    0 PushConst(0)
+    1 PushConst(1)
+    2 PushConst(2)
+    3 PushConst(3)
+    4 MakeList(4)
+    5 IterMake
+    6 StoreLocal(0)
+    7 PushConst(4)
+    8 StoreLocal(1)
+    9 IterNext { iter_slot: 0, idx_slot: 1, item_slot: 2, done: 35 }
+   10 MatchBare { slot: 2, name: 5, dst: 3 }
+   11 Jump(13)
+   12 PanicShow { slot: 2, prefix: 6 }
+   13 PushLocal(3)
+   14 StoreLocal(4)
+   15 MatchLiteral { slot: 4, lit: 0, fail: 19 }
+   16 PushConst(7)
+   17 CallBuiltin { path: 8, argc: 1 }
+   18 Jump(33)
+   19 MatchLiteral { slot: 4, lit: 1, fail: 23 }
+   20 PushConst(9)
+   21 CallBuiltin { path: 8, argc: 1 }
+   22 Jump(33)
+   23 MatchLiteral { slot: 4, lit: 2, fail: 27 }
+   24 PushConst(10)
+   25 CallBuiltin { path: 8, argc: 1 }
+   26 Jump(33)
+   27 MatchBare { slot: 4, name: 11, dst: 5 }
+   28 PushLocal(5)
+   29 StrBuild { lits: [12, 13], n_interp: 1 }
+   30 CallBuiltin { path: 8, argc: 1 }
+   31 Jump(33)
+   32 PanicShow { slot: 4, prefix: 14 }
+   33 Pop
+   34 Jump(9)
+   35 PushUnit
+   36 Ret

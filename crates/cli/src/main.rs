@@ -4,7 +4,7 @@
 //!   dyad check <file.dyad>          人读输出（码 + 位置 + 消息 + 怎么改）
 //!   dyad check <file.dyad> --json   JSON 输出（供 AI Agent 程序化消费）
 //!   dyad run <file.dyad>            类型检查通过后执行 main()
-//!   dyad run <file.dyad> --backend vm|interp  选择执行后端（默认 interp）
+//!   dyad run <file.dyad> --backend vm|interp|native  选择执行后端（默认 interp）
 //!   dyad repl                       交互式求值（:quit 退出 / :reset 重置 / :help 帮助）
 //!   dyad fmt <file.dyad>            规范化格式并写回（已是规范格式则不动）
 //!   dyad fmt <file.dyad> --check    只检查不写回：未按规范格式则退出 1（CI 用）
@@ -86,12 +86,12 @@ fn run(args: &[String]) -> Result<u8, CliError> {
     while i < strs.len() {
         if strs[i] == "--backend" {
             match strs.get(i + 1) {
-                Some(&b @ ("vm" | "interp")) => {
+                Some(&b @ ("vm" | "interp" | "native")) => {
                     backend = b;
                     i += 2;
                     continue;
                 }
-                _ => return Err(CliError::Usage("--backend 只接受 vm 或 interp".into())),
+                _ => return Err(CliError::Usage("--backend 只接受 vm、interp 或 native".into())),
             }
         }
         filtered.push(strs[i]);
@@ -208,29 +208,32 @@ fn run(args: &[String]) -> Result<u8, CliError> {
 
 /// 执行 main()，映射运行结果到进程退出码
 fn exec(prog: &Program, backend: &str, dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>) -> Result<u8, CliError> {
+    fn map_outcome(r: dyad_interp::RunOutcome) -> Result<u8, CliError> {
+        match r {
+            dyad_interp::RunOutcome::Done(_) => Ok(0),
+            dyad_interp::RunOutcome::Exit(code) => Ok((code as u32 & 0xFF) as u8),
+            dyad_interp::RunOutcome::Uncaught(v) => Err(CliError::Runtime(format!(
+                "未捕获错误: {}",
+                dyad_interp::display(&v)
+            ))),
+        }
+    }
     match backend {
         "vm" => {
             let compiled = dyad_compiler::compile(prog).map_err(CliError::Runtime)?;
             let mut vm = dyad_vm::Vm::with_dyi(std::rc::Rc::new(compiled), dyi);
-            match vm.run().map_err(CliError::Runtime)? {
-                dyad_interp::RunOutcome::Done(_) => Ok(0),
-                dyad_interp::RunOutcome::Exit(code) => Ok((code as u32 & 0xFF) as u8),
-                dyad_interp::RunOutcome::Uncaught(v) => Err(CliError::Runtime(format!(
-                    "未捕获错误: {}",
-                    dyad_interp::display(&v)
-                ))),
-            }
+            map_outcome(vm.run().map_err(CliError::Runtime)?)
+        }
+        "native" => {
+            // RFC-0004：进程内先全量编译（Cranelift JIT）后执行；Panic 映射 Runtime 错误
+            let compiled = dyad_compiler::compile(prog).map_err(CliError::Runtime)?;
+            let mut nb = dyad_native::NativeBackend::new(std::rc::Rc::new(compiled), dyi)
+                .map_err(CliError::Runtime)?;
+            map_outcome(nb.run().map_err(CliError::Runtime)?)
         }
         _ => {
             let mut it = dyad_interp::Interp::with_dyi(prog, dyi);
-            match it.run().map_err(CliError::Runtime)? {
-                dyad_interp::RunOutcome::Done(_) => Ok(0),
-                dyad_interp::RunOutcome::Exit(code) => Ok((code as u32 & 0xFF) as u8),
-                dyad_interp::RunOutcome::Uncaught(v) => Err(CliError::Runtime(format!(
-                    "未捕获错误: {}",
-                    dyad_interp::display(&v)
-                ))),
-            }
+            map_outcome(it.run().map_err(CliError::Runtime)?)
         }
     }
 }

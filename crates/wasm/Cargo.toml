@@ -1,0 +1,21 @@
+[package]
+name = "dyad-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad WASM 后端（RFC-0005）：字节码 → wasm 直线 lowering；fb 帧缓冲进 wasm 线性内存原样承载 Value 位布局，44 个 helper 与 Rt 运行时 100% 复用 dyad-native"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }
+dyad-compiler = { path = "../compiler" }
+dyad-interp = { path = "../interp" }
+dyad-vm = { path = "../vm" }
+dyad-native = { path = "../native" }
+wasmtime = { version = "50.0.1", default-features = false, features = [
+    "cranelift",
+    "runtime",
+] }
+wasm-encoder = "0.263.0"
+
+[dev-dependencies]
+wasmi = "2.0.0"
+wasmprinter = "0.261.0"

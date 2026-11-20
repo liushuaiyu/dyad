@@ -1,0 +1,5 @@
+# windows-gnu 工具链下 raw-dylib（getrandom/windows-sys，wasmtime 依赖链）需要
+# dlltool；rustup 自带 GNU dlltool 对 bcryptprimitives.def 生成导入库失败，
+# 改用 LLVM llvm-dlltool（rustc 官方推荐路径）
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "dlltool=C:/Program Files/LLVM/bin/llvm-dlltool.exe"]

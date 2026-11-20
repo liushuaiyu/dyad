@@ -1,0 +1,15 @@
+[package]
+name = "dyad-native"
+version = "0.1.0"
+edition = "2021"
+description = "Dyad native 后端（RFC-0004 MVP）：字节码 → Cranelift 直线 lowering；值表示不变，运行时语义复用 dyad-vm 桥接面"
+
+[dependencies]
+dyad-syntax = { path = "../syntax" }
+dyad-compiler = { path = "../compiler" }
+dyad-interp = { path = "../interp" }
+dyad-vm = { path = "../vm" }
+cranelift-codegen = "0.126"
+cranelift-frontend = "0.126"
+cranelift-module = "0.126"
+cranelift-jit = "0.126"

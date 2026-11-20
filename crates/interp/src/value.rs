@@ -12,40 +12,69 @@ use std::rc::Rc;
 use dyad_syntax::ast::Block;
 
 /// 运行时值
+///
+/// 布局契约（RFC-0004 native 后端，2026-11-12）：`#[repr(u64)]` + 显式判别值
+/// 保证 tag（u64）位于偏移 0、载荷位于偏移 8（全部载荷类型对齐 ≤8）。
+/// dyad-native 的内联 Int/Bool 快路径按此读取 tag/payload；`NativeBackend::new`
+/// 启动时用探针校验布局，不符则拒绝启用 native 后端。语义与之前完全一致。
 #[derive(Debug, Clone)]
+#[repr(u64)]
 pub enum Value {
-    Unit,
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Str(String),
+    Unit = 0,
+    Int(i64) = 1,
+    Float(f64) = 2,
+    Bool(bool) = 3,
+    Str(String) = 4,
     /// 微秒
-    Duration(i64),
-    List(Rc<RefCell<Vec<Value>>>),
+    Duration(i64) = 5,
+    List(Rc<RefCell<Vec<Value>>>) = 6,
     /// v0 仅支持字符串键（Map[String, T]）
-    Map(Rc<RefCell<std::collections::BTreeMap<String, Value>>>),
-    Tuple(Vec<Value>),
+    Map(Rc<RefCell<std::collections::BTreeMap<String, Value>>>) = 7,
+    Tuple(Vec<Value>) = 8,
     /// from, to, inclusive（开区间 to=None 运行时不支持，求值时报错）
-    Range(i64, i64, bool),
-    Struct(String, Rc<RefCell<HashMap<String, Value>>>),
+    Range(i64, i64, bool) = 9,
+    Struct(String, Rc<RefCell<HashMap<String, Value>>>) = 10,
     /// 枚举变体（含内建 Result/Option/JoinError）
     EnumVariant {
         enum_name: String,
         variant: String,
         payload: Vec<Value>,
-    },
-    Closure(Rc<ClosureVal>),
+    } = 11,
+    Closure(Rc<ClosureVal>) = 12,
     /// 字节码 VM 闭包（dyad-vm 专用：code object 下标 + 捕获快照；解释器不构造）
-    VmClosure(Rc<VmClosureVal>),
+    VmClosure(Rc<VmClosureVal>) = 13,
     /// 顶层具名函数的引用（可传递、可调用）
-    FnRef(String),
+    FnRef(String) = 14,
     /// 顺序语义：任务已求值完成，直接持有结果
-    Task(Box<Value>),
-    Semaphore(i32),
-    Permit,
+    Task(Box<Value>) = 15,
+    Semaphore(i32) = 16,
+    Permit = 17,
     /// Python FFI 不透明句柄（决策 #18）：use py.<模块> 导入的模块 / 类 / 对象
     /// （Rc 包装：pyo3 0.27 的 Py<T> 无条件 Clone 已移除，克隆走引用计数）
-    PyHandle(std::rc::Rc<pyo3::Py<pyo3::PyAny>>),
+    PyHandle(std::rc::Rc<pyo3::Py<pyo3::PyAny>>) = 18,
+}
+
+/// native 后端内联快路径使用的 tag 常量（与 Value 显式判别值一一对应）
+pub mod tags {
+    pub const UNIT: u64 = 0;
+    pub const INT: u64 = 1;
+    pub const FLOAT: u64 = 2;
+    pub const BOOL: u64 = 3;
+    pub const STR: u64 = 4;
+    pub const DURATION: u64 = 5;
+    pub const LIST: u64 = 6;
+    pub const MAP: u64 = 7;
+    pub const TUPLE: u64 = 8;
+    pub const RANGE: u64 = 9;
+    pub const STRUCT: u64 = 10;
+    pub const ENUM_VARIANT: u64 = 11;
+    pub const CLOSURE: u64 = 12;
+    pub const VM_CLOSURE: u64 = 13;
+    pub const FN_REF: u64 = 14;
+    pub const TASK: u64 = 15;
+    pub const SEMAPHORE: u64 = 16;
+    pub const PERMIT: u64 = 17;
+    pub const PY_HANDLE: u64 = 18;
 }
 
 /// 闭包：参数 + 单表达式体 + 定义时的作用域快照（仅可捕获不可变绑定，快照共享 Rc）

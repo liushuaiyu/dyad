@@ -116,20 +116,7 @@ impl Vm {
     // ── 顶层运行 ──
 
     pub fn run(&mut self) -> Result<RunOutcome, String> {
-        // FFI：use py 导入模块句柄（对齐 interp import_error → run 报错，决策 #16）
-        for (alias, module) in &self.prog.py_imports {
-            match dyad_interp::py::import_module(module) {
-                Ok(v) => {
-                    self.py_modules.insert(alias.clone(), v);
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "导入 Python 模块 {module} 失败：{}（检查 PYTHONPATH）",
-                        display(&e)
-                    ));
-                }
-            }
-        }
+        self.import_py_modules()?;
         let main_idx = self.prog.main.ok_or("缺少 main() 入口函数")?;
         let code = Rc::new(self.prog.code_objects[main_idx as usize].clone());
         // 对齐 interp：call_fn_def(main, vec![]) 的实参个数校验
@@ -164,6 +151,63 @@ impl Vm {
                 Err(msg)
             }
             Err(_) => unreachable!("Return/Err 不会穿透函数边界"),
+        }
+    }
+
+    /// FFI：use py 导入模块句柄（对齐 interp import_error → run 报错，决策 #16）。
+    /// pub 桥接：native 后端启动时复用同一导入路径（错误文案单一来源）
+    pub fn import_py_modules(&mut self) -> Result<(), String> {
+        for (alias, module) in &self.prog.py_imports {
+            match dyad_interp::py::import_module(module) {
+                Ok(v) => {
+                    self.py_modules.insert(alias.clone(), v);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "导入 Python 模块 {module} 失败：{}（检查 PYTHONPATH）",
+                        display(&e)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// native 后端伪帧上下文：以 code+locals 构造临时帧执行 f（must 名称解析等
+    /// 依赖 frames.last() 的运行时服务由此获得与 VM 一致的帧上下文）
+    pub fn with_frame<T>(
+        &mut self,
+        code: Rc<CodeObj>,
+        locals: Vec<Value>,
+        f: impl FnOnce(&mut Vm) -> Result<T, Flow>,
+    ) -> Result<T, Flow> {
+        let depth = self.frames.len();
+        self.frames.push(VFrame {
+            base: self.stack.len(),
+            ip: 0,
+            locals,
+            defers: Vec::new(),
+            code,
+        });
+        let r = f(self);
+        self.frames.truncate(depth);
+        r
+    }
+
+    /// native 后端桥接：Py 模块句柄查找（PushPy）
+    pub fn py_module(&mut self, alias: &str) -> Result<Value, Flow> {
+        self.py_modules
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| Flow::Panic(format!("未知 Py 模块 {alias}")))
+    }
+
+    /// native driver 桥接：孤儿任务清扫（对齐 unwind_to 尾部：跑完即丢弃）
+    pub fn sweep_orphan_tasks(&mut self) {
+        for id in 0..self.tasks.len() {
+            if matches!(self.tasks[id].state, TaskState::Pending) {
+                let _ = self.run_task_slice(id, u64::MAX);
+            }
         }
     }
 
@@ -212,7 +256,7 @@ impl Vm {
 
     /// 把 locals 中的未完成任务全部跑到完成（结构化并发 join-all）。
     /// 返回 err 侧结果的任务 → Panic（保证 #3：错误不丢）
-    fn join_leftover_tasks(&mut self, locals: &[Value]) -> Result<(), Flow> {
+    pub fn join_leftover_tasks(&mut self, locals: &[Value]) -> Result<(), Flow> {
         let ids: Vec<usize> = locals
             .iter()
             .filter_map(|v| match v {
@@ -346,40 +390,40 @@ impl Vm {
         Ok(())
     }
 
-    /// 间接调用 FnRef / VmClosure：绑定实参并压帧（对齐 interp call_value）
-    fn call_value_push(
+    /// 间接调用 FnRef / VmClosure 的实参绑定（对齐 interp call_value）。
+    /// pub 桥接：native 后端据此做 native 调用（压帧逻辑见 call_value_push）
+    pub fn bind_call(
         &mut self,
-        f: Value,
-        pos: Vec<Value>,
+        f: &Value,
+        mut pos: Vec<Value>,
         named: Vec<(String, Value)>,
-    ) -> Result<(), Flow> {
+    ) -> Result<BoundCall, Flow> {
         match f {
             Value::FnRef(name) => {
                 let idx = *self
                     .prog
                     .fns
-                    .get(&name)
+                    .get(name)
                     .ok_or_else(|| Flow::Panic(format!("未知函数 {name}")))?;
                 let code = Rc::new(self.prog.code_objects[idx as usize].clone());
                 // 对齐 interp bind_params：命名按名对位、其余按位；未匹配命名静默丢弃
                 let mut bound: Vec<Value> = Vec::new();
-                let mut pos_iter = pos;
                 for p in &code.params {
                     if code.is_method && std::ptr::eq(p, &code.params[0]) {
                         continue;
                     }
                     if let Some(i) = named.iter().position(|(n, _)| n == &p.name) {
                         bound.push(named[i].1.clone());
-                    } else if !pos_iter.is_empty() {
-                        bound.push(pos_iter.remove(0));
+                    } else if !pos.is_empty() {
+                        bound.push(pos.remove(0));
                     } else {
                         return Err(Flow::Panic(format!("参数 {} 缺少实参", p.name)));
                     }
                 }
-                if !pos_iter.is_empty() {
+                if !pos.is_empty() {
                     return Err(Flow::Panic("实参个数超出参数表".into()));
                 }
-                self.push_fn_frame(code, bound)
+                Ok(BoundCall::Fn(idx, bound))
             }
             Value::VmClosure(c) => {
                 if !named.is_empty() {
@@ -396,6 +440,26 @@ impl Vm {
                 let mut locals = c.captures.clone();
                 locals.extend(pos);
                 locals.resize(code.n_locals as usize, Value::Unit);
+                Ok(BoundCall::Closure(c.code_idx, locals))
+            }
+            _ => Err(Flow::Panic(format!("不可调用：{}", display(f)))),
+        }
+    }
+
+    /// 间接调用 FnRef / VmClosure：绑定实参并压帧（对齐 interp call_value）
+    fn call_value_push(
+        &mut self,
+        f: Value,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<(), Flow> {
+        match self.bind_call(&f, pos, named)? {
+            BoundCall::Fn(idx, args) => {
+                let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+                self.push_fn_frame(code, args)
+            }
+            BoundCall::Closure(code_idx, locals) => {
+                let code = Rc::new(self.prog.code_objects[code_idx as usize].clone());
                 self.frames.push(VFrame {
                     base: self.stack.len(),
                     ip: 0,
@@ -405,12 +469,11 @@ impl Vm {
                 });
                 Ok(())
             }
-            _ => Err(Flow::Panic(format!("不可调用：{}", display(&f)))),
         }
     }
 
     /// 立即调用并取回结果（map 回调；嵌套执行循环）
-    fn invoke_now(
+    pub fn invoke_now(
         &mut self,
         f: Value,
         pos: Vec<Value>,
@@ -418,6 +481,17 @@ impl Vm {
     ) -> Result<Value, Flow> {
         let depth = self.frames.len();
         self.call_value_push(f, pos, named)?;
+        match self.exec_frames(depth)? {
+            FrameOut::Value(v) | FrameOut::ErrVal(v) => Ok(v),
+            FrameOut::Yielded => unreachable!("budget=None 不会让出"),
+        }
+    }
+
+    /// native 后端桥接：压帧执行一个 code object 并取回结果
+    /// （对齐 VM step 中 MethodOut::Frame → push_fn_frame → exec_frames 的路径）
+    pub fn exec_frame_now(&mut self, code: Rc<CodeObj>, args: Vec<Value>) -> Result<Value, Flow> {
+        let depth = self.frames.len();
+        self.push_fn_frame(code, args)?;
         match self.exec_frames(depth)? {
             FrameOut::Value(v) | FrameOut::ErrVal(v) => Ok(v),
             FrameOut::Yielded => unreachable!("budget=None 不会让出"),
@@ -485,7 +559,7 @@ impl Vm {
     }
 
     /// 建任务并返回 TaskHandle（Task(Box(Int(id)))）
-    fn spawn_task(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Flow> {
+    pub fn spawn_task(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Flow> {
         let frame = self.build_task_frame(callee, args)?;
         let id = self.tasks.len();
         self.tasks.push(GreenTask {
@@ -547,7 +621,7 @@ impl Vm {
     /// 调度任务 id 到完成或配额耗尽。
     /// 返回 Ok(Some(join 结果)) 或 Ok(None) = 配额耗尽（Elapsed）。
     /// join 结果：任务体值是 Result 原样，否则包为 Ok
-    fn schedule_join(&mut self, id: usize, budget: Option<u64>) -> Result<Option<Value>, Flow> {
+    pub fn schedule_join(&mut self, id: usize, budget: Option<u64>) -> Result<Option<Value>, Flow> {
         let mut remaining = budget;
         while self
             .tasks
@@ -1060,16 +1134,10 @@ impl Vm {
                     // FFI：Py 句柄方法调用 → getattr(name) + call（kwargs 透传，决策 #26）；
                     // throws 按 .dyi 方法池首个声明包装 Ok；异常 → 当前函数返回 Err(PyError)
                     //（对齐 interp Flow::Err 到函数边界）
-                    if n == "as" {
-                        return Err(Flow::Panic("as[T]() 缺少类型实参".into()));
-                    }
-                    let dyi = Rc::clone(&self.dyi);
-                    let throws =
-                        dyi.method_pool(&n).first().map(|f| f.throws).unwrap_or(false);
-                    let f = dyad_interp::py::get_attr(&recv, &n).map_err(Flow::Panic)?;
-                    match dyad_interp::py::call_value(&f, &pos, &named) {
-                        Ok(r) => self.stack.push(if throws { Value::result_ok(r) } else { r }),
-                        Err(e) => return Ok(Step::Ret(Value::result_err(e), true)),
+                    match self.py_call_method(recv, &n, pos, named) {
+                        Ok(v) => self.stack.push(v),
+                        Err(Flow::Err(v)) => return Ok(Step::Ret(v, true)),
+                        Err(e) => return Err(e),
                     }
                 } else {
                     match self.call_method(recv, &n, pos, named)? {
@@ -1079,44 +1147,19 @@ impl Vm {
                 }
             }
             Instr::CallPy { path, argc, names } => {
-                // FFI：py 模块前缀调用 → 首段模块句柄 → 中段 getattr 链 → 末段调用；
-                // throws 按 .dyi 声明包装 Ok（决策 #16/#18/#19，对齐 interp）
+                // FFI：py 模块前缀调用（决策 #16/#18/#19，对齐 interp）
                 let named_vals = self.pop_n(names.len());
                 let pos = self.pop_n(argc as usize);
                 let p = self.const_name(path);
-                let segs: Vec<&str> = p.split('.').collect();
-                let mut v = self
-                    .py_modules
-                    .get(segs[0])
-                    .cloned()
-                    .ok_or_else(|| Flow::Panic(format!("未知 Py 模块 {}", segs[0])))?;
-                for s in &segs[1..segs.len() - 1] {
-                    v = dyad_interp::py::get_attr(&v, s).map_err(Flow::Panic)?;
-                }
-                let f = dyad_interp::py::get_attr(&v, segs[segs.len() - 1])
-                    .map_err(Flow::Panic)?;
                 let named: Vec<(String, Value)> = named_vals
                     .into_iter()
                     .zip(names.iter())
                     .map(|(v, n)| (self.const_name(*n), v))
                     .collect();
-                let dyi = Rc::clone(&self.dyi);
-                let seg_owned: Vec<String> = segs.iter().map(|s| s.to_string()).collect();
-                let throws = dyi
-                    .module_fn(segs[0], &seg_owned[1..])
-                    .map(|f| f.throws)
-                    .or_else(|| {
-                        if segs.len() >= 3 {
-                            dyi.class_method(segs[segs.len() - 2], segs[segs.len() - 1])
-                                .map(|f| f.throws)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(false);
-                match dyad_interp::py::call_value(&f, &pos, &named) {
-                    Ok(r) => self.stack.push(if throws { Value::result_ok(r) } else { r }),
-                    Err(e) => return Ok(Step::Ret(Value::result_err(e), true)),
+                match self.exec_call_py(&p, pos, named) {
+                    Ok(v) => self.stack.push(v),
+                    Err(Flow::Err(v)) => return Ok(Step::Ret(v, true)),
+                    Err(e) => return Err(e),
                 }
             }
             Instr::CallBuiltin { path, argc } => {
@@ -1348,7 +1391,7 @@ impl Vm {
     // ── 内建 ──
 
     /// 内建调用：返回 Some(v) = 压返回值，None = 无返回值（Exit 直接传播）
-    fn builtin_call(&mut self, path: &str, args: Vec<Value>) -> Result<Option<Value>, Flow> {
+    pub fn builtin_call(&mut self, path: &str, args: Vec<Value>) -> Result<Option<Value>, Flow> {
         let need = |n: usize, k: usize| -> Result<(), Flow> {
             if k != n {
                 return Err(Flow::Panic(format!(
@@ -1505,7 +1548,7 @@ impl Vm {
     }
 
     /// struct 字面量构造（对齐 interp：未知字段 → 位置实参 → 缺字段 三级校验 → must）
-    fn make_struct(
+    pub fn make_struct(
         &mut self,
         sname: &str,
         field_names: &[String],
@@ -1552,7 +1595,7 @@ impl Vm {
     }
 
     /// 方法分派（对齐 interp call_method）：内建表 → impl 表
-    fn call_method(
+    pub fn call_method(
         &mut self,
         recv: Value,
         name: &str,
@@ -1663,38 +1706,8 @@ impl Vm {
             (Value::Semaphore(_), "acquire") => Ok(MethodOut::Value(Value::Permit)),
             (Value::Permit, "release") => Ok(MethodOut::Value(Value::Unit)),
             _ => {
-                let tname = match &recv {
-                    Value::Struct(name, _) => name.clone(),
-                    Value::EnumVariant { enum_name, .. } => enum_name.clone(),
-                    _ => String::new(),
-                };
-                if let Some(&idx) = self
-                    .prog
-                    .methods
-                    .get(&tname)
-                    .and_then(|m| m.get(name))
-                {
+                if let Some((idx, vals)) = self.resolve_impl_method(&recv, name, pos, named)? {
                     let code = Rc::new(self.prog.code_objects[idx as usize].clone());
-                    // 对齐 interp bind_params：命名按名对位、其余按位（跳 self）；未匹配命名静默丢弃
-                    let mut bound: Vec<Value> = Vec::new();
-                    let mut pos_iter = pos;
-                    for (i, p) in code.params.iter().enumerate() {
-                        if i == 0 && code.is_method {
-                            continue; // self
-                        }
-                        if let Some(j) = named.iter().position(|(n, _)| n == &p.name) {
-                            bound.push(named[j].1.clone());
-                        } else if !pos_iter.is_empty() {
-                            bound.push(pos_iter.remove(0));
-                        } else {
-                            return Err(Flow::Panic(format!("参数 {} 缺少实参", p.name)));
-                        }
-                    }
-                    if !pos_iter.is_empty() {
-                        return Err(Flow::Panic("实参个数超出参数表".into()));
-                    }
-                    let mut vals = vec![recv];
-                    vals.extend(bound);
                     Ok(MethodOut::Frame(code, vals))
                 } else {
                     Err(Flow::Panic(format!("{} 无方法 {name}", display(&recv))))
@@ -1703,11 +1716,114 @@ impl Vm {
         }
     }
 
+    /// impl 方法解析与实参绑定（call_method 的 impl 分支抽出，native 后端复用）：
+    /// 命中 → Some((code object 下标, 含 self 的实参表))；未命中 → None
+    pub fn resolve_impl_method(
+        &mut self,
+        recv: &Value,
+        name: &str,
+        mut pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<Option<(u32, Vec<Value>)>, Flow> {
+        let tname = match recv {
+            Value::Struct(name, _) => name.clone(),
+            Value::EnumVariant { enum_name, .. } => enum_name.clone(),
+            _ => String::new(),
+        };
+        let Some(&idx) = self.prog.methods.get(&tname).and_then(|m| m.get(name)) else {
+            return Ok(None);
+        };
+        let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+        // 对齐 interp bind_params：命名按名对位、其余按位（跳 self）；未匹配命名静默丢弃
+        let mut bound: Vec<Value> = Vec::new();
+        for (i, p) in code.params.iter().enumerate() {
+            if i == 0 && code.is_method {
+                continue; // self
+            }
+            if let Some(j) = named.iter().position(|(n, _)| n == &p.name) {
+                bound.push(named[j].1.clone());
+            } else if !pos.is_empty() {
+                bound.push(pos.remove(0));
+            } else {
+                return Err(Flow::Panic(format!("参数 {} 缺少实参", p.name)));
+            }
+        }
+        if !pos.is_empty() {
+            return Err(Flow::Panic("实参个数超出参数表".into()));
+        }
+        let mut vals = vec![recv.clone()];
+        vals.extend(bound);
+        Ok(Some((idx, vals)))
+    }
+
+    /// FFI：Py 句柄方法调用桥（native 后端复用）。
+    /// Py 异常 → Err(Flow::Err(result_err(e)))，调用方按 err 侧返回处理（对齐 step 语义）
+    pub fn py_call_method(
+        &mut self,
+        recv: Value,
+        name: &str,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<Value, Flow> {
+        if name == "as" {
+            return Err(Flow::Panic("as[T]() 缺少类型实参".into()));
+        }
+        let dyi = Rc::clone(&self.dyi);
+        let throws = dyi
+            .method_pool(name)
+            .first()
+            .map(|f| f.throws)
+            .unwrap_or(false);
+        let f = dyad_interp::py::get_attr(&recv, name).map_err(Flow::Panic)?;
+        match dyad_interp::py::call_value(&f, &pos, &named) {
+            Ok(r) => Ok(if throws { Value::result_ok(r) } else { r }),
+            Err(e) => Err(Flow::Err(Value::result_err(e))),
+        }
+    }
+
+    /// FFI：py 模块前缀调用桥（native 后端复用）。
+    /// Py 异常 → Err(Flow::Err(result_err(e)))，调用方按 err 侧返回处理（对齐 step 语义）
+    pub fn exec_call_py(
+        &mut self,
+        path: &str,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<Value, Flow> {
+        let segs: Vec<&str> = path.split('.').collect();
+        let mut v = self
+            .py_modules
+            .get(segs[0])
+            .cloned()
+            .ok_or_else(|| Flow::Panic(format!("未知 Py 模块 {}", segs[0])))?;
+        for s in &segs[1..segs.len() - 1] {
+            v = dyad_interp::py::get_attr(&v, s).map_err(Flow::Panic)?;
+        }
+        let f = dyad_interp::py::get_attr(&v, segs[segs.len() - 1]).map_err(Flow::Panic)?;
+        let dyi = Rc::clone(&self.dyi);
+        let seg_owned: Vec<String> = segs.iter().map(|s| s.to_string()).collect();
+        let throws = dyi
+            .module_fn(segs[0], &seg_owned[1..])
+            .map(|f| f.throws)
+            .or_else(|| {
+                if segs.len() >= 3 {
+                    dyi.class_method(segs[segs.len() - 2], segs[segs.len() - 1])
+                        .map(|f| f.throws)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false);
+        match dyad_interp::py::call_value(&f, &pos, &named) {
+            Ok(r) => Ok(if throws { Value::result_ok(r) } else { r }),
+            Err(e) => Err(Flow::Err(Value::result_err(e))),
+        }
+    }
+
     // ── must 校验（对齐 interp apply_must/must_int/must_len；参数求值走 mini-eval）──
 
     /// `?` 传播前的 From 转换（决策 #19，对齐 interp convert_err_via_from）：
     /// err 侧载荷类型 ≠ 当前函数错误类型时，查 impl From[X] for E（methods[E]["from"]）转换
-    fn convert_err_via_from(&mut self, v: Value, code: &Rc<CodeObj>) -> Result<Value, Flow> {
+    pub fn convert_err_via_from(&mut self, v: Value, code: &Rc<CodeObj>) -> Result<Value, Flow> {
         let Some(err_ty) = &code.err_ty else { return Ok(v) };
         // 只处理 Result.Err 单载荷（JoinError 同名直通；Option 无错误收敛概念）
         let (payload_ty, payload) = match &v {
@@ -1732,7 +1848,7 @@ impl Vm {
         Ok(v)
     }
 
-    fn check_ret_musts(&mut self, code: &Rc<CodeObj>, v: &Value) -> Result<(), Flow> {
+    pub fn check_ret_musts(&mut self, code: &Rc<CodeObj>, v: &Value) -> Result<(), Flow> {
         if code.ret_musts.is_empty() {
             return Ok(());
         }
@@ -1742,7 +1858,7 @@ impl Vm {
         Ok(())
     }
 
-    fn check_field_musts(&mut self, sname: &str, field: &str, v: &Value) -> Result<(), Flow> {
+    pub fn check_field_musts(&mut self, sname: &str, field: &str, v: &Value) -> Result<(), Flow> {
         let cs = self
             .prog
             .struct_musts
@@ -1853,7 +1969,7 @@ impl Vm {
         }
     }
 
-    fn apply_must(
+    pub fn apply_must(
         &mut self,
         sname: &str,
         field: &str,
@@ -2048,10 +2164,17 @@ enum OrOut {
     Fall,
 }
 
-enum MethodOut {
+#[derive(Debug)]
+pub enum MethodOut {
     Value(Value),
     /// impl 方法：压帧执行（实参含首参 self）
     Frame(Rc<CodeObj>, Vec<Value>),
+}
+
+/// bind_call 结果：具名函数（code object 下标 + 已绑定实参）或闭包（code 下标 + 含捕获的完整槽位）
+pub enum BoundCall {
+    Fn(u32, Vec<Value>),
+    Closure(u32, Vec<Value>),
 }
 
 /// fs.glob（对齐 interp：相对路径基于当前目录；目录展开 + 通配匹配）
