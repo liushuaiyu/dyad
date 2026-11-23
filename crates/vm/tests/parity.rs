@@ -91,11 +91,11 @@ fn bracket_restore_and_negative() {
 
 #[test]
 fn interpolation_and_escape() {
-    // 词法层 Lit 段保留原始转义序列（interp/VM 一致），故输出含 \" 字面
+    // 字符串转义 v0.2（规格 §12 修订 #9）：源码 \" → "（interp/VM 一致）
     let src = "fn main():\n    let n = 3\n    log.info(\"n={n}, quote=\\\"x\\\"\")\n";
     let (out, logs) = parity(src);
     assert!(matches!(out, Out::Done(_)));
-    assert_eq!(logs, vec!["[info] n=3, quote=\\\"x\\\""]);
+    assert_eq!(logs, vec!["[info] n=3, quote=\"x\""]);
 }
 
 // ── match 各模式 ──
@@ -124,7 +124,12 @@ fn main():
     let (_, logs) = parity(src);
     assert_eq!(
         logs,
-        vec!["[info] A zero 1", "[info] A other 5", "[info] B hi", "[info] none"]
+        vec![
+            "[info] A zero 1",
+            "[info] A other 5",
+            "[info] B hi",
+            "[info] none"
+        ]
     );
 }
 
@@ -142,16 +147,19 @@ fn main():
     let (_, logs) = parity(src);
     assert_eq!(
         logs,
-        vec!["[info] one", "[info] two", "[info] str", "[info] other true"]
+        vec![
+            "[info] one",
+            "[info] two",
+            "[info] str",
+            "[info] other true"
+        ]
     );
 }
 
 #[test]
 fn match_no_arm_panics_with_value() {
     // 裸 Ident 是绑定模式（总是命中）；无匹配须用字面量/变体模式构造
-    parity_panic(
-        "fn main():\n    match 1:\n        case 2 => log.info(\"two\")\n",
-    );
+    parity_panic("fn main():\n    match 1:\n        case 2 => log.info(\"two\")\n");
 }
 
 #[test]
@@ -232,7 +240,10 @@ fn main():
     log.info(\"{false or 9}\")
 ";
     let (_, logs) = parity(src);
-    assert_eq!(logs, vec!["[info] 5", "[info] 2", "[info] true", "[info] 9"]);
+    assert_eq!(
+        logs,
+        vec!["[info] 5", "[info] 2", "[info] true", "[info] 9"]
+    );
 }
 
 #[test]
@@ -334,7 +345,15 @@ fn main():
     log.info(\"after\")
 ";
     let (_, logs) = parity(src);
-    assert_eq!(logs, vec!["[info] body", "[info] second", "[info] first", "[info] after"]);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] body",
+            "[info] second",
+            "[info] first",
+            "[info] after"
+        ]
+    );
 }
 
 #[test]
@@ -390,9 +409,7 @@ fn main():
 
 #[test]
 fn struct_must_violation_message() {
-    parity_panic(
-        "struct P:\n    n: Int must range(1..=10)\n\nfn main():\n    let p = P(n: 99)\n",
-    );
+    parity_panic("struct P:\n    n: Int must range(1..=10)\n\nfn main():\n    let p = P(n: 99)\n");
 }
 
 #[test]
@@ -667,9 +684,7 @@ fn method_named_args_missing_param_panics() {
 
 #[test]
 fn builtin_method_named_args_panic() {
-    parity_panic(
-        "fn main():\n    let xs = [1]\n    xs.push(v: 2)\n",
-    );
+    parity_panic("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n");
 }
 
 #[test]
@@ -733,4 +748,68 @@ fn main() -> Int:
     parity_panic(
         "fn down(n: Int must range(0..=10)) -> Int:\n    if n == 0:\n        return 0\n    return down(n: n - 1)\n\nfn main() -> Int:\n    return down(-3)\n",
     );
+}
+
+// ── fs 内建（docs/标准库_v1.md §3：双后端共享 dyad_interp::fs_io） ──
+
+#[test]
+fn fs_roundtrip_parity() {
+    let dir = std::env::temp_dir().join(format!("dyad-fs-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_string_lossy().to_string();
+    let src = format!(
+        "fn main() -> Result[String, String]:\n    fs.mkdir(\"{dir_str}/sub\")?\n    fs.mkdir(\"{dir_str}/sub\")?\n    fs.write(\"{dir_str}/sub/b.txt\", \"beta\")?\n    fs.write(\"{dir_str}/sub/a.txt\", \"alpha\")?\n    let names = fs.list(\"{dir_str}/sub\")?\n    let acc = \"\"\n    for n in names:\n        acc += n + \",\"\n    fs.append(\"{dir_str}/sub/a.txt\", \"!\")?\n    let content = fs.read(\"{dir_str}/sub/a.txt\")?\n    fs.remove(\"{dir_str}/sub/b.txt\")?\n    fs.remove_all(\"{dir_str}/sub\")?\n    return Ok(acc + \"|\" + content)\n"
+    );
+    let (out, _) = parity(&src);
+    assert!(matches!(out, Out::Done(s) if s == "Ok(a.txt,b.txt,|alpha!)"));
+    assert!(!dir.join("sub").exists(), "fs.remove_all 未删目录");
+}
+
+#[test]
+fn fs_error_parity() {
+    // Err 值含 os error 原文：双后端消息逐字一致
+    let src = "fn main() -> String:\n    let r = match fs.read(\"/tmp/dyad-fs-parity-missing/nope\"):\n        case Ok(v) => v\n        case Err(e) => \"E:\" + e\n    return r\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s.starts_with("E:fs.read 失败")));
+}
+
+#[test]
+fn fs_exists_parity() {
+    // 谓词语义（docs/标准库_v1.md §1.2）：双后端返回一致
+    let dir = std::env::temp_dir().join(format!("dyad-fs-ex-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("flag"), "v").unwrap();
+    let dir_str = dir.to_string_lossy().to_string();
+    let src = format!(
+        "fn main() -> String:\n    let a = fs.exists(\"{dir_str}/flag\")\n    let b = fs.exists(\"{dir_str}/nope\")\n    return \"{{a}}/{{b}}\"\n"
+    );
+    let (out, _) = parity(&src);
+    assert!(matches!(out, Out::Done(s) if s == "true/false"));
+}
+
+// ── json 内建（docs/标准库_v1.md §2：双后端共享 dyad_interp::json_*） ──
+
+#[test]
+fn json_roundtrip_parity() {
+    // parse → stringify 幂等（键序 BTreeMap 排序）；同时覆盖字符串转义（源码内嵌 JSON，字面 {{ }}）
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"name\": \"Ada\", \"nums\": [1, 2.5, null], \"flag\": false}}")?
+    let t1 = json.stringify(m)
+    let m2 = json.parse(t1)?
+    return Ok(json.stringify(m2))
+"#;
+    let (out, _) = parity(src);
+    assert!(
+        matches!(out, Out::Done(s) if s == "Ok({\"flag\":false,\"name\":\"Ada\",\"nums\":[1,2.5,null]})")
+    );
+}
+
+#[test]
+fn json_error_parity() {
+    // parse Err 消息（含偏移）双后端逐字一致
+    // （转义 v0.2：源码 {{ → {，构造非法 JSON "{bad"）
+    let src = "fn main() -> String:\n    let r = match json.parse(\"{{bad\"):\n        case Ok(_) => \"ok\"\n        case Err(e) => e\n    return r\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s.starts_with("json.parse 失败")));
 }

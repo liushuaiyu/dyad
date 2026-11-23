@@ -71,11 +71,33 @@ fn host_parts(caller: &Caller<'_, RtState>, fb: i64) -> (*mut Rt, *mut Value) {
 unsafe extern "C" fn wasm_fn_shim(rt: *mut Rt, fb: *mut Value) -> i32 {
     let rt = &mut *rt;
     let code = rt.prog.code_objects[rt.cur_idx as usize].clone();
+    let vm = &mut *rt.vm;
+    if code.name == "<defer>" {
+        // defer 体（run_defers 经 fptrs 进入）：与宿主帧共享槽位布局——全量
+        // locals 快照交 VM 执行后写回（对齐 native run_defers 共享 fb 直接
+        // 执行的可见性；defer 内错误一律吞掉、返回值丢弃，status 恒 0）
+        let mut locals: Vec<Value> = (0..code.n_locals as usize)
+            .map(|i| (*fb.add(i)).clone())
+            .collect();
+        vm.exec_defer_frame_now(Rc::new(code), &mut locals);
+        for (i, v) in locals.into_iter().enumerate() {
+            *fb.add(i) = v;
+        }
+        return 0;
+    }
     let cap = code.captures.len();
     let np = code.params.len();
-    let args: Vec<Value> = (cap..cap + np).map(|i| (*fb.add(i)).clone()).collect();
-    let vm = &mut *rt.vm;
-    match vm.exec_frame_now(Rc::new(code), args) {
+    let r = if cap > 0 {
+        // 闭包：call_buf 已把全量 locals（[captures..., params..., 局部槽]）写入
+        // fb——直接按槽位布局压帧（参数在 captures 之后，exec_frame_now 会读错位）
+        let n_locals = code.n_locals as usize;
+        let locals: Vec<Value> = (0..n_locals).map(|i| (*fb.add(i)).clone()).collect();
+        vm.exec_closure_frame_now(Rc::new(code), locals)
+    } else {
+        let args: Vec<Value> = (cap..cap + np).map(|i| (*fb.add(i)).clone()).collect();
+        vm.exec_frame_now(Rc::new(code), args)
+    };
+    match r {
         Ok(v) => {
             *rt.ret = v;
             0
@@ -99,7 +121,7 @@ pub struct WasmBackend {
     vm: Box<Vm>,
     prog: Rc<CompiledProgram>,
     rt_box: Box<Rt>,
-    engine: Engine,
+    // engine 不需持有：Store/Module 内部持 Arc 引用
     store: Store<RtState>,
     instance: Instance,
     memory: Memory,
@@ -113,9 +135,10 @@ impl WasmBackend {
         probe_layout()?;
         let emitted = emitter::emit_module(&prog)?;
 
-        let engine = Engine::default();
-        let module = Module::new(&engine, &emitted.wasm)
-            .map_err(|e| format!("wasm 模块编译失败：{e:#}"))?;
+        let engine =
+            Engine::new(&wasmtime::Config::new()).map_err(|e| format!("engine 创建失败：{e}"))?;
+        let module =
+            Module::new(&engine, &emitted.wasm).map_err(|e| format!("wasm 模块编译失败：{e:#}"))?;
 
         let vm = Box::new(Vm::with_dyi(prog.clone(), dyi.clone()));
         // Vm 先 Box 落位再建 Rt（同 native：map_closure 经 rt.vm 执行闭包体）
@@ -130,10 +153,13 @@ impl WasmBackend {
             dyi,
             prog.clone(),
         ));
-        let mut store = Store::new(&engine, RtState {
-            rt_addr: &*rt_box as *const Rt as usize,
-            mem_base: 0, // instance 后回填
-        });
+        let mut store = Store::new(
+            &engine,
+            RtState {
+                rt_addr: &*rt_box as *const Rt as usize,
+                mem_base: 0, // instance 后回填
+            },
+        );
 
         // helper host import 注册：闭包捕获裸函数地址（usize Send），经 Caller
         // 取 (rt, fb) 后直调 native helper——语义层零改动
@@ -144,25 +170,42 @@ impl WasmBackend {
             let name = h::NAMES[hidx];
             match real_args_wasm(hidx) {
                 2 => {
-                    linker.func_wrap("dyad", name, move |caller: Caller<'_, RtState>, fb: i64, sp: i64| -> i64 {
-                        let f: H2 = unsafe { std::mem::transmute(fp) };
-                        let (rt, fb) = host_parts(&caller, fb);
-                        unsafe { f(rt, fb, sp) }
-                    });
+                    let _ = linker.func_wrap(
+                        "dyad",
+                        name,
+                        move |caller: Caller<'_, RtState>, fb: i64, sp: i64| -> i64 {
+                            let f: H2 = unsafe { std::mem::transmute(fp) };
+                            let (rt, fb) = host_parts(&caller, fb);
+                            unsafe { f(rt, fb, sp) }
+                        },
+                    );
                 }
                 3 => {
-                    linker.func_wrap("dyad", name, move |caller: Caller<'_, RtState>, fb: i64, sp: i64, a: i64| -> i64 {
-                        let f: H3 = unsafe { std::mem::transmute(fp) };
-                        let (rt, fb) = host_parts(&caller, fb);
-                        unsafe { f(rt, fb, sp, a) }
-                    });
+                    let _ = linker.func_wrap(
+                        "dyad",
+                        name,
+                        move |caller: Caller<'_, RtState>, fb: i64, sp: i64, a: i64| -> i64 {
+                            let f: H3 = unsafe { std::mem::transmute(fp) };
+                            let (rt, fb) = host_parts(&caller, fb);
+                            unsafe { f(rt, fb, sp, a) }
+                        },
+                    );
                 }
                 4 => {
-                    linker.func_wrap("dyad", name, move |caller: Caller<'_, RtState>, fb: i64, sp: i64, a: i64, b: i64| -> i64 {
-                        let f: H4 = unsafe { std::mem::transmute(fp) };
-                        let (rt, fb) = host_parts(&caller, fb);
-                        unsafe { f(rt, fb, sp, a, b) }
-                    });
+                    let _ = linker.func_wrap(
+                        "dyad",
+                        name,
+                        move |caller: Caller<'_, RtState>,
+                              fb: i64,
+                              sp: i64,
+                              a: i64,
+                              b: i64|
+                              -> i64 {
+                            let f: H4 = unsafe { std::mem::transmute(fp) };
+                            let (rt, fb) = host_parts(&caller, fb);
+                            unsafe { f(rt, fb, sp, a, b) }
+                        },
+                    );
                 }
                 n => unreachable!("wasm 侧 helper 参数档位 {n} 超出 2/3/4"),
             }
@@ -186,7 +229,6 @@ impl WasmBackend {
             vm,
             prog,
             rt_box,
-            engine,
             store,
             instance,
             memory,
@@ -263,14 +305,49 @@ impl WasmBackend {
 /// helper wasm 侧参数个数（真实参数 - rt）；与 emitter.rs real_args 同源
 fn real_args_wasm(idx: usize) -> usize {
     match idx {
-        h::BINOP | h::PUSH_CONST | h::PANIC_C | h::JIF | h::QUESTION | h::GUARD
-        | h::CHECK_INT | h::MAKE_RANGE | h::PANIC_SHOW | h::PUSH_FN | h::PUSH_BARE
-        | h::GET_FIELD | h::SET_FIELD | h::MAKE_LIST | h::MAKE_TUPLE => 3, // (fb, sp, op/c)
-        h::NEG | h::RET_FN | h::RET_ERR_FN | h::ITER_MAKE | h::OR_JUMP | h::AND_JUMP
-        | h::INDEX_GET | h::INDEX_SET => 2, // (fb, sp)
-        h::CALL_BUILTIN | h::MATCH_BARE | h::CALL | h::CALL_VALUE | h::CALL_METHOD
-        | h::MAKE_STRUCT | h::MAKE_VARIANT | h::STR_BUILD | h::MATCH_VARIANT
-        | h::MATCH_LITERAL | h::MATCH_TUPLE | h::ITER_NEXT | h::MAKE_CLOSURE => 4, // (fb, sp, a, b)
-        _ => unreachable!("第 2 步未用到的 helper：{}", idx),
+        h::BINOP
+        | h::PUSH_CONST
+        | h::PANIC_C
+        | h::JIF
+        | h::QUESTION
+        | h::GUARD
+        | h::CHECK_INT
+        | h::MAKE_RANGE
+        | h::PANIC_SHOW
+        | h::PUSH_FN
+        | h::PUSH_BARE
+        | h::GET_FIELD
+        | h::SET_FIELD
+        | h::MAKE_LIST
+        | h::MAKE_TUPLE
+        | h::PUSH_PY
+        | h::AS_PY
+        | h::SPAWN_CALL
+        | h::REGISTER_DEFER
+        | h::ABORT_FRAME => 3, // (fb, sp, op/c)
+        h::NEG
+        | h::RET_FN
+        | h::RET_ERR_FN
+        | h::ITER_MAKE
+        | h::OR_JUMP
+        | h::AND_JUMP
+        | h::INDEX_GET
+        | h::INDEX_SET
+        | h::SPAWN_SEQ => 2, // (fb, sp)
+        h::CALL_BUILTIN
+        | h::MATCH_BARE
+        | h::CALL
+        | h::CALL_VALUE
+        | h::CALL_METHOD
+        | h::MAKE_STRUCT
+        | h::MAKE_VARIANT
+        | h::STR_BUILD
+        | h::MATCH_VARIANT
+        | h::MATCH_LITERAL
+        | h::MATCH_TUPLE
+        | h::ITER_NEXT
+        | h::MAKE_CLOSURE
+        | h::CALL_PY => 4, // (fb, sp, a, b)
+        _ => unreachable!("未用到的 helper：{}", idx),
     }
 }

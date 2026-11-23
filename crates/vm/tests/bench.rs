@@ -76,7 +76,10 @@ fn vm_bench(src: &str, runs: usize) -> u128 {
 #[ignore = "计时基准，手动跑：cargo test -p dyad-vm --test bench -- --ignored --nocapture"]
 fn bench_interp_vs_vm() {
     const RUNS: usize = 5;
-    println!("\n{:<38} {:>12} {:>12} {:>10}", "程序", "interp(µs)", "vm(µs)", "加速比");
+    println!(
+        "\n{:<38} {:>12} {:>12} {:>10}",
+        "程序", "interp(µs)", "vm(µs)", "加速比"
+    );
     println!("{}", "-".repeat(76));
     for (name, src) in PROGRAMS {
         let ti = interp_bench(src, RUNS);

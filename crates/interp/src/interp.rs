@@ -10,6 +10,11 @@
 //! - List/Map/Struct 内部可变：`push` 等作用于共享底层数据（Python 式）
 //! - 方法调用：impl 方法支持命名实参（按签名绑定）；内建方法仅位置实参
 //!
+//! defer 语义（2026-11-20 修复，RFC-0005 坑 11）：函数体作用域手动管理，
+//! 边界求值时可访问体级绑定（对齐 VM/native 共享槽位）。残余限制：嵌套块
+//! （if/for）内 let 的 defer 引用仍查名失败被 `let _ =` 吞掉（VM/native 无此
+//! 限制；defer 通常引用参数或体级绑定，先记录不深修）。
+//!
 //! 内存语义（RFC-0003 定案，2026-11-11）：值模型为 RC 引用语义（Rc<RefCell<Value>>），
 //! 基本类型值拷贝；引用环 v0.x 会泄漏（已知限制）——周期收集器/weak 评估结论（2026-11-12，
 //! RFC-0004）：判据未触发（无真实用户数据，语料零环面），维持已知限制，预案见 RFC-0004 §6。
@@ -21,7 +26,7 @@ use std::rc::Rc;
 use dyad_syntax::ast::*;
 use dyad_syntax::Program;
 
-use crate::value::{display, ClosureVal, Value};
+use crate::value::{display, ClosureVal, HttpResponseState, HttpServerState, Value};
 
 /// 控制流信号（以 Result 的 Err 通道传播）
 pub enum Flow {
@@ -107,16 +112,28 @@ pub fn apply_binop(op: BinOp, l: &Value, r: &Value) -> Eval {
 /// None / Elapsed / Cancelled 保持变体本身
 pub fn unwrap_err(v: Value) -> Value {
     match v {
-        Value::EnumVariant { enum_name, variant, payload } => {
+        Value::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+        } => {
             if (enum_name == "Result" && variant == "Err")
                 || (enum_name == "JoinError" && variant == "Failed")
             {
                 if payload.len() == 1 {
                     return payload.into_iter().next().unwrap();
                 }
-                return Value::EnumVariant { enum_name, variant, payload };
+                return Value::EnumVariant {
+                    enum_name,
+                    variant,
+                    payload,
+                };
             }
-            Value::EnumVariant { enum_name, variant, payload }
+            Value::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+            }
         }
         other => other,
     }
@@ -202,6 +219,12 @@ pub struct Interp {
     frames: Vec<Frame>,
     /// log 输出记录（测试断言用；info 同时 println，warn/error 同时 eprintln）
     pub logs: Vec<String>,
+    /// http 测试钩子：run() 绑定监听后写入实际端口（Arc+AtomicU16 跨线程可读；
+    /// addr ":0" 时由 OS 分配端口，测试侧轮询此值）
+    pub http_bound_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    /// http 测试钩子：run() 服务满 N 个请求后返回（生产为 None，run 永不返回——
+    /// 契约 run() -> Never；此偏离仅为单线程 interp 的可测性，docs/标准库_v1.md §4）
+    pub http_request_limit: Option<usize>,
 }
 
 impl Interp {
@@ -217,16 +240,15 @@ impl Interp {
             import_error: None,
             frames: Vec::new(),
             logs: Vec::new(),
+            http_bound_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            http_request_limit: None,
         };
         it.add_program(prog);
         it
     }
 
     /// 携带 .dyi 注册表构造（FFI：as[T]() 下转解析）
-    pub fn with_dyi(
-        prog: &Program,
-        dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>,
-    ) -> Self {
+    pub fn with_dyi(prog: &Program, dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>) -> Self {
         let mut it = Self::new(prog);
         it.dyi = dyi;
         it
@@ -243,8 +265,14 @@ impl Interp {
             py_modules: HashMap::new(),
             dyi: std::rc::Rc::new(dyad_syntax::dyi::DyiRegistry::default()),
             import_error: None,
-            frames: vec![Frame { scopes: vec![HashMap::new()], defers: Vec::new(), err_ty: None }],
+            frames: vec![Frame {
+                scopes: vec![HashMap::new()],
+                defers: Vec::new(),
+                err_ty: None,
+            }],
             logs: Vec::new(),
+            http_bound_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            http_request_limit: None,
         }
     }
 
@@ -256,8 +284,10 @@ impl Interp {
                     self.fns.insert(f.name.clone(), Rc::new(f.clone()));
                 }
                 Item::Struct(s) => {
-                    self.structs
-                        .insert(s.name.clone(), s.fields.iter().map(|f| f.name.clone()).collect());
+                    self.structs.insert(
+                        s.name.clone(),
+                        s.fields.iter().map(|f| f.name.clone()).collect(),
+                    );
                     // 字段 must 约束（仅收集非空的，运行时在构造/赋值点执行）
                     let mut musts: HashMap<String, Vec<Constraint>> = HashMap::new();
                     for f in &s.fields {
@@ -272,7 +302,10 @@ impl Interp {
                 Item::Enum(e) => {
                     self.enums.insert(
                         e.name.clone(),
-                        e.variants.iter().map(|v| (v.name.clone(), v.payload.len())).collect(),
+                        e.variants
+                            .iter()
+                            .map(|v| (v.name.clone(), v.payload.len()))
+                            .collect(),
                     );
                 }
                 Item::Impl(imp) => {
@@ -298,9 +331,10 @@ impl Interp {
                     let module = u.path[1..].join(".");
                     match crate::py::import_module(&module) {
                         Ok(v) => {
-                            let alias = u.alias.clone().unwrap_or_else(|| {
-                                u.path.last().cloned().unwrap_or_default()
-                            });
+                            let alias = u
+                                .alias
+                                .clone()
+                                .unwrap_or_else(|| u.path.last().cloned().unwrap_or_default());
                             self.py_modules.insert(alias, v);
                         }
                         Err(e) => {
@@ -355,8 +389,7 @@ impl Interp {
         // 1) 声明输入：fn / struct / enum / impl / use
         match dyad_syntax::parse(src) {
             Ok(prog) if !prog.items.is_empty() => {
-                let names: Vec<String> =
-                    prog.items.iter().map(item_name).collect();
+                let names: Vec<String> = prog.items.iter().map(item_name).collect();
                 self.add_program(&prog);
                 return Ok(SnippetOut::Defined(names));
             }
@@ -372,8 +405,7 @@ impl Interp {
                 wrapped.push('\n');
             }
         }
-        let prog = dyad_syntax::parse(&wrapped)
-            .map_err(|e| e.to_diagnostic().render())?;
+        let prog = dyad_syntax::parse(&wrapped).map_err(|e| e.to_diagnostic().render())?;
         let body = match prog.items.last() {
             Some(Item::Fn(f)) => &f.body,
             _ => return Err("无法求值：输入既非声明也非表达式".into()),
@@ -413,7 +445,13 @@ impl Interp {
             }
         }
         let layer = self.frames.last_mut().unwrap().scopes.pop().unwrap();
-        self.frames.last_mut().unwrap().scopes.last_mut().unwrap().extend(layer);
+        self.frames
+            .last_mut()
+            .unwrap()
+            .scopes
+            .last_mut()
+            .unwrap()
+            .extend(layer);
 
         match flow {
             None => Ok(SnippetOut::Value(out)),
@@ -446,7 +484,10 @@ impl Interp {
     }
 
     fn assign_name(&mut self, name: &str, v: Value) -> Eval {
-        let top = self.frames.last_mut().ok_or_else(|| Flow::Panic("无活动帧".into()))?;
+        let top = self
+            .frames
+            .last_mut()
+            .ok_or_else(|| Flow::Panic("无活动帧".into()))?;
         for s in top.scopes.iter_mut().rev() {
             if s.contains_key(name) {
                 s.insert(name.into(), v);
@@ -468,6 +509,14 @@ impl Interp {
 
     fn eval_block(&mut self, b: &Block) -> Eval {
         self.frames.last_mut().unwrap().scopes.push(HashMap::new());
+        let r = self.eval_stmts_and_tail(b);
+        self.frames.last_mut().unwrap().scopes.pop();
+        r
+    }
+
+    /// 求值语句序列 + 尾表达式（不推弹作用域——函数体层由 call_fn_def 手动
+    /// 管理，保证 defer 边界求值时块内绑定仍可见）
+    fn eval_stmts_and_tail(&mut self, b: &Block) -> Eval {
         let mut out = Value::Unit;
         for s in &b.stmts {
             if let Err(f) = self.eval_stmt(s) {
@@ -482,7 +531,6 @@ impl Interp {
                 Err(f) => return Err(f),
             }
         }
-        self.frames.last_mut().unwrap().scopes.pop();
         Ok(out)
     }
 
@@ -490,13 +538,18 @@ impl Interp {
         match s {
             Stmt::Let { pat, value, .. } => {
                 let v = self.eval_expr(value)?;
-                let b = self.match_pattern(pat, &v)?.ok_or_else(|| {
-                    Flow::Panic(format!("let 模式不匹配 {}", display(&v)))
-                })?;
+                let b = self
+                    .match_pattern(pat, &v)?
+                    .ok_or_else(|| Flow::Panic(format!("let 模式不匹配 {}", display(&v))))?;
                 self.bind_names(b);
                 Ok(())
             }
-            Stmt::Guard { pat, expr, else_body, .. } => {
+            Stmt::Guard {
+                pat,
+                expr,
+                else_body,
+                ..
+            } => {
                 let v = self.eval_expr(expr)?;
                 let mut bound: Option<Vec<(String, Value)>> = None;
                 let pass = match pat {
@@ -537,7 +590,9 @@ impl Interp {
                 }
                 Ok(())
             }
-            Stmt::If { cond, then, else_, .. } => {
+            Stmt::If {
+                cond, then, else_, ..
+            } => {
                 let c = self.eval_expr(cond)?;
                 let b = match &c {
                     Value::Bool(b) => *b,
@@ -560,7 +615,9 @@ impl Interp {
                 }
                 Ok(())
             }
-            Stmt::For { pat, iter, body, .. } => {
+            Stmt::For {
+                pat, iter, body, ..
+            } => {
                 let it = self.eval_expr(iter)?;
                 let items: Vec<Value> = match &it {
                     Value::List(l) => l.borrow().clone(),
@@ -576,11 +633,15 @@ impl Interp {
                     }
                 };
                 for item in items {
-                    let b = self.match_pattern(pat, &item)?.ok_or_else(|| {
-                        Flow::Panic(format!("for 模式不匹配 {}", display(&item)))
-                    })?;
+                    let b = self
+                        .match_pattern(pat, &item)?
+                        .ok_or_else(|| Flow::Panic(format!("for 模式不匹配 {}", display(&item))))?;
                     // 迭代变量独立层：每次迭代绑定后随块结束弹栈
-                    self.frames.last_mut().unwrap().scopes.push(b.into_iter().collect());
+                    self.frames
+                        .last_mut()
+                        .unwrap()
+                        .scopes
+                        .push(b.into_iter().collect());
                     let r = self.eval_block(body);
                     self.frames.last_mut().unwrap().scopes.pop();
                     r?;
@@ -598,7 +659,9 @@ impl Interp {
                 self.frames.last_mut().unwrap().defers.push((**e).clone());
                 Ok(())
             }
-            Stmt::Assign { target, op, value, .. } => {
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
                 let rhs = self.eval_expr(value)?;
                 match op {
                     AssignOp::Eq => {
@@ -740,10 +803,14 @@ impl Interp {
         // 可空字段：None 未提供视为满足；Some(x) 解包后校验（示例 1 age: Int? must range）
         let v_opt;
         let v = match v {
-            Value::EnumVariant { variant, payload, .. } if variant == "None" && payload.is_empty() => {
+            Value::EnumVariant {
+                variant, payload, ..
+            } if variant == "None" && payload.is_empty() => {
                 return Ok(());
             }
-            Value::EnumVariant { variant, payload, .. } if variant == "Some" && payload.len() == 1 => {
+            Value::EnumVariant {
+                variant, payload, ..
+            } if variant == "Some" && payload.len() == 1 => {
                 v_opt = &payload[0];
                 &v_opt
             }
@@ -765,7 +832,12 @@ impl Interp {
             "len" => {
                 let a = c.args.first().ok_or_else(|| fail("len()".into()))?;
                 match a {
-                    Expr::Range { from, to, inclusive, .. } => {
+                    Expr::Range {
+                        from,
+                        to,
+                        inclusive,
+                        ..
+                    } => {
                         let lo = self.must_int(from, sname, field, op)?;
                         let to = to.as_ref().ok_or_else(|| fail("len(下界..上界)".into()))?;
                         let hi = self.must_int(to, sname, field, op)?;
@@ -775,7 +847,11 @@ impl Interp {
                         } else {
                             format!("len({lo}..{hi})")
                         };
-                        let ok = if *inclusive { n >= lo && n <= hi } else { n > lo && n < hi };
+                        let ok = if *inclusive {
+                            n >= lo && n <= hi
+                        } else {
+                            n > lo && n < hi
+                        };
                         (ok, d)
                     }
                     _ => {
@@ -790,7 +866,13 @@ impl Interp {
             "range" => {
                 // 数值范围约束（规格 §4.4）：支持开区间与无上界；Int/Float
                 let a = c.args.first().ok_or_else(|| fail("range()".into()))?;
-                let Expr::Range { from, to, inclusive, .. } = a else {
+                let Expr::Range {
+                    from,
+                    to,
+                    inclusive,
+                    ..
+                } = a
+                else {
                     let other = self.eval_expr(a)?;
                     return Err(param_err("区间表达式", &other));
                 };
@@ -814,9 +896,7 @@ impl Interp {
                     (Some(hi), true) => {
                         ge_lo && num_cmp(v, hi).is_some_and(|o| o != std::cmp::Ordering::Greater)
                     }
-                    (Some(hi), false) => {
-                        ge_lo && num_cmp(v, hi) == Some(std::cmp::Ordering::Less)
-                    }
+                    (Some(hi), false) => ge_lo && num_cmp(v, hi) == Some(std::cmp::Ordering::Less),
                     (None, _) => ge_lo,
                 };
                 let d = match (&hi_v, *inclusive) {
@@ -856,9 +936,7 @@ impl Interp {
                 // 格式名是裸标识符（format(Email)）或字符串字面量，不参与求值
                 let name = match a {
                     Expr::Path { segs, .. } if segs.len() == 1 => segs[0].clone(),
-                    Expr::Str { parts, .. }
-                        if matches!(parts.as_slice(), [StrPart::Lit(_)]) =>
-                    {
+                    Expr::Str { parts, .. } if matches!(parts.as_slice(), [StrPart::Lit(_)]) => {
                         match &parts[0] {
                             StrPart::Lit(s) => s.clone(),
                             _ => return Err(param_err("格式名", v)),
@@ -994,24 +1072,23 @@ impl Interp {
                     ))),
                 }
             }
-            Expr::Method { recv, name, type_args, args, .. } => {
+            Expr::Method {
+                recv,
+                name,
+                type_args,
+                args,
+                ..
+            } => {
                 let r = self.eval_expr(recv)?;
                 // FFI：Py 句柄显式下转（决策 #18）→ Option[T]
                 if name == "as" && !type_args.is_empty() {
                     if matches!(r, Value::PyHandle(_)) {
                         if let Type::Path { path, .. } = &type_args[0] {
-                            let short =
-                                path.last().cloned().unwrap_or_default();
-                            let full = self
-                                .dyi
-                                .resolve_class(&short)
-                                .ok_or_else(|| {
-                                    Flow::Panic(format!(
-                                        "as[{short}]() 类未在 .dyi 接口声明"
-                                    ))
-                                })?;
-                            return crate::py::downcast(&r, &full)
-                                .map_err(Flow::Panic);
+                            let short = path.last().cloned().unwrap_or_default();
+                            let full = self.dyi.resolve_class(&short).ok_or_else(|| {
+                                Flow::Panic(format!("as[{short}]() 类未在 .dyi 接口声明"))
+                            })?;
+                            return crate::py::downcast(&r, &full).map_err(Flow::Panic);
                         }
                     }
                 }
@@ -1059,9 +1136,7 @@ impl Interp {
                         .cloned()
                         .ok_or_else(|| Flow::Panic(format!("Map 无键 {k}"))),
                     // FFI：Py 句柄下标（决策 #18）
-                    (Value::PyHandle(_), _) => {
-                        crate::py::get_item(&r, &i).map_err(Flow::Panic)
-                    }
+                    (Value::PyHandle(_), _) => crate::py::get_item(&r, &i).map_err(Flow::Panic),
                     _ => Err(Flow::Panic(format!(
                         "不支持下标访问：{}[{}]",
                         display(&r),
@@ -1094,7 +1169,12 @@ impl Interp {
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => self.eval_binary(*op, lhs, rhs),
-            Expr::Range { from, to, inclusive, .. } => {
+            Expr::Range {
+                from,
+                to,
+                inclusive,
+                ..
+            } => {
                 let f = self.eval_expr(from)?;
                 let Value::Int(f) = f else {
                     return Err(Flow::Panic("range 起点应为 Int".into()));
@@ -1104,17 +1184,21 @@ impl Interp {
                         Value::Int(n) => n,
                         _ => return Err(Flow::Panic("range 终点应为 Int".into())),
                     },
-                    None => {
-                        return Err(Flow::Panic("开区间 range 暂不支持运行时迭代".into()))
-                    }
+                    None => return Err(Flow::Panic("开区间 range 暂不支持运行时迭代".into())),
                 };
                 Ok(Value::Range(f, t, *inclusive))
             }
-            Expr::Match { scrutinee, arms, .. } => {
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
                 let v = self.eval_expr(scrutinee)?;
                 for arm in arms {
                     if let Some(b) = self.match_pattern(&arm.pat, &v)? {
-                        self.frames.last_mut().unwrap().scopes.push(b.into_iter().collect());
+                        self.frames
+                            .last_mut()
+                            .unwrap()
+                            .scopes
+                            .push(b.into_iter().collect());
                         let r = match &arm.body {
                             MatchBody::Expr(x) => self.eval_expr(x),
                             MatchBody::Block(blk) => self.eval_block(blk),
@@ -1190,9 +1274,7 @@ impl Interp {
                         .cloned()
                         .ok_or_else(|| Flow::Panic(format!("无字段 {name}")))?,
                     // FFI：Py 句柄 getattr（transformers.AutoTokenizer 属性链）
-                    Value::PyHandle(_) => {
-                        crate::py::get_attr(&v, name).map_err(Flow::Panic)?
-                    }
+                    Value::PyHandle(_) => crate::py::get_attr(&v, name).map_err(Flow::Panic)?,
                     _ => {
                         return Err(Flow::Panic(format!(
                             "不能访问非 struct 值的字段：{}.{}",
@@ -1214,9 +1296,11 @@ impl Interp {
         let Some(err_ty) = err_ty else { return v };
         // 只处理 Result.Err 单载荷（JoinError 同名直通；Option 无错误收敛概念）
         let (payload_ty, payload) = match &v {
-            Value::EnumVariant { enum_name, variant, payload }
-                if enum_name == "Result" && variant == "Err" && payload.len() == 1 =>
-            {
+            Value::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+            } if enum_name == "Result" && variant == "Err" && payload.len() == 1 => {
                 (payload_type_name(&payload[0]), payload[0].clone())
             }
             _ => return v,
@@ -1224,7 +1308,11 @@ impl Interp {
         if payload_ty.as_deref() == Some(err_ty.as_str()) {
             return v; // 同类型，无需转换
         }
-        let conv = self.methods.get(&err_ty).and_then(|m| m.get("from")).cloned();
+        let conv = self
+            .methods
+            .get(&err_ty)
+            .and_then(|m| m.get("from"))
+            .cloned();
         if let Some(conv) = conv {
             if let Ok(converted) = self.call_fn_def(&conv, vec![payload]) {
                 return Value::EnumVariant {
@@ -1245,7 +1333,10 @@ impl Interp {
                 match &l {
                     Value::Bool(false) => Ok(Value::Bool(false)),
                     Value::Bool(true) => self.eval_expr(rhs),
-                    _ => Err(Flow::Panic(format!("and 左侧应为 Bool，得到 {}", display(&l)))),
+                    _ => Err(Flow::Panic(format!(
+                        "and 左侧应为 Bool，得到 {}",
+                        display(&l)
+                    ))),
                 }
             }
             BinOp::Or => {
@@ -1253,7 +1344,9 @@ impl Interp {
                 match &l {
                     Value::Bool(false) => self.eval_expr(rhs),
                     Value::Bool(true) => Ok(Value::Bool(true)),
-                    Value::EnumVariant { enum_name, variant, .. } if enum_name == "Option" => {
+                    Value::EnumVariant {
+                        enum_name, variant, ..
+                    } if enum_name == "Option" => {
                         if variant == "Some" {
                             Ok(l.ok_payload().unwrap().clone())
                         } else {
@@ -1335,6 +1428,28 @@ impl Interp {
                         _ => return Err(Flow::Panic("Semaphore 参数应为 Int".into())),
                     };
                     return Ok(Value::Semaphore(n as i32));
+                }
+                "Server" => {
+                    // http server 构造（docs/标准库_v1.md §4.1）：Server(addr, state)，
+                    // 支持命名实参（示例 1：Server(addr: ":8000", state: state)）
+                    require_args(name, &pos, &named, 2)?;
+                    let arg = |key: &str, i: usize| -> Result<Value, Flow> {
+                        if let Some((_, v)) = named.iter().find(|(n, _)| n == key) {
+                            return Ok(v.clone());
+                        }
+                        pos.get(i)
+                            .cloned()
+                            .ok_or_else(|| Flow::Panic(format!("Server 缺少实参 {key}")))
+                    };
+                    let Value::Str(addr) = arg("addr", 0)? else {
+                        return Err(Flow::Panic("Server 地址参数应为 String".into()));
+                    };
+                    let state = arg("state", 1)?;
+                    return Ok(Value::HttpServer(Rc::new(RefCell::new(HttpServerState {
+                        addr,
+                        state,
+                        routes: Vec::new(),
+                    }))));
                 }
                 "range" => {
                     require_args(name, &pos, &named, 1)?;
@@ -1434,12 +1549,91 @@ impl Interp {
                         Err(_) => Value::option_none(),
                     });
                 }
+                ("json", op @ ("parse" | "stringify")) => {
+                    // 签名契约见 docs/标准库_v1.md §2：parse → Result[Map, String]；
+                    // stringify 收 JsonValue，类型不符按程序员 bug 处理（Panic）
+                    require_args(&format!("json.{op}"), &pos, &named, 1)?;
+                    if op == "parse" {
+                        let Value::Str(text) = &pos[0] else {
+                            return Err(Flow::Panic("json.parse 参数应为 String".to_string()));
+                        };
+                        return Ok(match json_parse(text) {
+                            Ok(v) => Value::result_ok(v),
+                            Err(msg) => Value::result_err(Value::Str(msg)),
+                        });
+                    }
+                    return json_stringify(&pos[0]).map_err(Flow::Panic);
+                }
+                (
+                    "fs",
+                    op @ ("read" | "write" | "append" | "mkdir" | "mkdir_all" | "remove"
+                    | "remove_all" | "list"),
+                ) => {
+                    // 签名契约见 docs/标准库_v1.md §3：错误统一 Err(String) 沿 `?` 传播
+                    let arity = if op == "write" || op == "append" {
+                        2
+                    } else {
+                        1
+                    };
+                    require_args(&format!("fs.{op}"), &pos, &named, arity)?;
+                    let Value::Str(p) = &pos[0] else {
+                        return Err(Flow::Panic(format!("fs.{op} 参数应为 String")));
+                    };
+                    let content = if arity == 2 {
+                        match &pos[1] {
+                            Value::Str(s) => Some(s.as_str()),
+                            _ => return Err(Flow::Panic(format!("fs.{op} 内容参数应为 String"))),
+                        }
+                    } else {
+                        None
+                    };
+                    return Ok(match fs_io(op, p, content) {
+                        Ok(v) => Value::result_ok(v),
+                        Err(msg) => Value::result_err(Value::Str(msg)),
+                    });
+                }
+                ("fs", "exists") => {
+                    // 签名契约 docs/标准库_v1.md §1.2：谓词语义，不失败，返回 Bool
+                    require_args("fs.exists", &pos, &named, 1)?;
+                    let Value::Str(p) = &pos[0] else {
+                        return Err(Flow::Panic("fs.exists 参数应为 String".into()));
+                    };
+                    return Ok(Value::Bool(std::path::Path::new(p).exists()));
+                }
                 ("fs", "glob") => {
                     require_args("fs.glob", &pos, &named, 1)?;
                     let Value::Str(pat) = &pos[0] else {
                         return Err(Flow::Panic("fs.glob 参数应为 String".into()));
                     };
                     return self.fs_glob(pat);
+                }
+                ("http", op @ ("get" | "post" | "put" | "delete")) => {
+                    // 签名契约 docs/标准库_v1.md §4.4：连接失败/DNS → Err(String) 沿
+                    // `?` 传播；非 2xx 不是错误（status() 是数据），统一 Ok(Response)
+                    let arity = if op == "get" || op == "delete" { 1 } else { 2 };
+                    require_args(&format!("http.{op}"), &pos, &named, arity)?;
+                    let Value::Str(url) = &pos[0] else {
+                        return Err(Flow::Panic(format!("http.{op} url 参数应为 String")));
+                    };
+                    let body = if arity == 2 {
+                        match &pos[1] {
+                            Value::Str(s) => Some(s.as_str()),
+                            _ => {
+                                return Err(Flow::Panic(format!("http.{op} body 参数应为 String")))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    return Ok(match http_client_request(&op.to_uppercase(), url, body) {
+                        Ok((status, resp_body)) => {
+                            Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
+                                status,
+                                body: resp_body,
+                            })))
+                        }
+                        Err(msg) => Value::result_err(Value::Str(msg)),
+                    });
                 }
                 ("csv", "read") => {
                     // checker 契约 Result[List[Map[String,String]], String]：
@@ -1529,8 +1723,11 @@ impl Interp {
                 }
                 let params: HashMap<String, Value> =
                     c.params.iter().cloned().zip(args.drain(..)).collect();
-                let mut frame =
-                    Frame { scopes: c.env.clone(), defers: Vec::new(), err_ty: None };
+                let mut frame = Frame {
+                    scopes: c.env.clone(),
+                    defers: Vec::new(),
+                    err_ty: None,
+                };
                 frame.scopes.push(params);
                 self.frames.push(frame);
                 let r = self.eval_block(&c.body);
@@ -1577,11 +1774,15 @@ impl Interp {
             err_ty: err_type_name(&f.ret),
         };
         self.frames.push(frame);
-        let r = self.eval_block(&f.body);
-        // defer：LIFO 执行（return/Err/Exit 均触发）；defer 内控制流忽略
+        // 函数体块作用域手动管理：defer 在边界求值时需仍能访问块内绑定
+        // （对齐 VM/native 共享槽位语义——原实现 eval_block 成功路径先弹层，
+        // defer 引用块内局部变量会因查名失败被 `let _ =` 静默吞掉）
+        self.frames.last_mut().unwrap().scopes.push(HashMap::new());
+        let r = self.eval_stmts_and_tail(&f.body);
         while let Some(d) = self.frames.last_mut().unwrap().defers.pop() {
             let _ = self.eval_expr(&d);
         }
+        self.frames.last_mut().unwrap().scopes.pop();
         self.frames.pop();
         // 函数边界：return / `?` 提前返回均成为函数返回值（不再向外传播）
         match r {
@@ -1619,7 +1820,12 @@ impl Interp {
                 return Err(Flow::Panic("as[T]() 缺少类型实参".into()));
             }
             let f = crate::py::get_attr(&recv, name).map_err(Flow::Panic)?;
-            let throws = self.dyi.method_pool(name).first().map(|f| f.throws).unwrap_or(false);
+            let throws = self
+                .dyi
+                .method_pool(name)
+                .first()
+                .map(|f| f.throws)
+                .unwrap_or(false);
             return crate::py::call_value(&f, &pos, &named)
                 .map(|r| if throws { Value::result_ok(r) } else { r })
                 .map_err(|e| Flow::Err(Value::result_err(e)));
@@ -1698,6 +1904,50 @@ impl Interp {
             (Value::Permit, "release") => {
                 return Ok(Value::Unit);
             }
+            (Value::HttpServer(s), m @ ("get" | "post" | "put" | "delete")) => {
+                // 路由注册（docs/标准库_v1.md §4.1）：server.get(path, handler) → Unit
+                if pos.len() != 2 {
+                    return Err(Flow::Panic(format!("{m} 需要 2 个参数（path, handler）")));
+                }
+                let Value::Str(path) = &pos[0] else {
+                    return Err(Flow::Panic(format!("{m} 路径参数应为 String")));
+                };
+                s.borrow_mut()
+                    .routes
+                    .push((m.to_uppercase(), path.clone(), pos[1].clone()));
+                return Ok(Value::Unit);
+            }
+            (Value::HttpServer(s), "run") => {
+                // 阻塞执行（§4.1：run -> Never；单线程顺序处理请求，v1 决策）
+                let st = s.clone();
+                return self.http_server_run(&st);
+            }
+            (Value::HttpResponse(r), m @ ("status" | "body" | "json")) => {
+                // 只读访问器（docs/标准库_v1.md §4.4），不接受实参
+                if !pos.is_empty() || !named.is_empty() {
+                    return Err(Flow::Panic(format!("{m} 不接受实参")));
+                }
+                match m {
+                    "status" => {
+                        // 反向映射 §4.3 表；表外码 → Other(Int)（与「变体带 Int
+                        // 载荷时以载荷为准」双向兼容）
+                        let (variant, payload) = status_code_variant(r.status);
+                        return Ok(Value::EnumVariant {
+                            enum_name: "Status".into(),
+                            variant: variant.into(),
+                            payload,
+                        });
+                    }
+                    "body" => return Ok(Value::Str(r.body.clone())),
+                    _ => {
+                        // json() = json.parse 的便捷入口：解析失败 Err(String)
+                        return Ok(match json_parse(&r.body) {
+                            Ok(v) => Value::result_ok(v),
+                            Err(msg) => Value::result_err(Value::Str(msg)),
+                        });
+                    }
+                }
+            }
             _ => {}
         }
         // 2) impl 方法（struct / enum）：命名实参按签名绑定（跳 self），位置兜底
@@ -1706,7 +1956,12 @@ impl Interp {
             Value::EnumVariant { enum_name, .. } => enum_name.clone(),
             _ => String::new(),
         };
-        if let Some(def) = self.methods.get(&type_name).and_then(|m| m.get(name)).cloned() {
+        if let Some(def) = self
+            .methods
+            .get(&type_name)
+            .and_then(|m| m.get(name))
+            .cloned()
+        {
             let mut vals = vec![recv];
             let mut bound = bind_params(&def.params, pos, named)?;
             vals.append(&mut bound);
@@ -1718,16 +1973,15 @@ impl Interp {
     // ── 模式匹配 ────────────────────────────────────────────
 
     /// 返回绑定量；None = 不匹配
-    fn match_pattern(
-        &self,
-        p: &Pattern,
-        v: &Value,
-    ) -> Result<Option<Vec<(String, Value)>>, Flow> {
+    fn match_pattern(&self, p: &Pattern, v: &Value) -> Result<Option<Vec<(String, Value)>>, Flow> {
         match p {
             Pattern::Wildcard => Ok(Some(vec![])),
             Pattern::Binding(name) => {
                 // 裸 Ident 若与 scrutinee 枚举的无载荷变体同名 → 变体匹配（不绑定）
-                if let Value::EnumVariant { variant, payload, .. } = v {
+                if let Value::EnumVariant {
+                    variant, payload, ..
+                } = v
+                {
                     if payload.is_empty() && variant == name {
                         return Ok(Some(vec![]));
                     }
@@ -1748,32 +2002,30 @@ impl Interp {
                 _ => Ok(None),
             },
             Pattern::Variant { path, payloads } => match v {
-                Value::EnumVariant { variant, payload, .. }
-                    if variant == &path[path.len() - 1] =>
-                {
-                    match payloads {
-                        None => {
-                            if payload.is_empty() {
-                                Ok(Some(vec![]))
-                            } else {
-                                Ok(None)
-                            }
-                        }
-                        Some(ps) => {
-                            if ps.len() != payload.len() {
-                                return Ok(None);
-                            }
-                            let mut out = vec![];
-                            for (pp, vv) in ps.iter().zip(payload) {
-                                match self.match_pattern(pp, vv)? {
-                                    Some(b) => out.extend(b),
-                                    None => return Ok(None),
-                                }
-                            }
-                            Ok(Some(out))
+                Value::EnumVariant {
+                    variant, payload, ..
+                } if variant == &path[path.len() - 1] => match payloads {
+                    None => {
+                        if payload.is_empty() {
+                            Ok(Some(vec![]))
+                        } else {
+                            Ok(None)
                         }
                     }
-                }
+                    Some(ps) => {
+                        if ps.len() != payload.len() {
+                            return Ok(None);
+                        }
+                        let mut out = vec![];
+                        for (pp, vv) in ps.iter().zip(payload) {
+                            match self.match_pattern(pp, vv)? {
+                                Some(b) => out.extend(b),
+                                None => return Ok(None),
+                            }
+                        }
+                        Ok(Some(out))
+                    }
+                },
                 _ => Ok(None),
             },
             Pattern::Literal(l) => {
@@ -1807,15 +2059,1014 @@ impl Interp {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if wildcard_match(file_pat, &name) {
-                out.push(Value::Str(if dir == "." { name } else { format!("{dir}/{name}") }));
+                out.push(Value::Str(if dir == "." {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                }));
             }
         }
         out.sort_by_key(|v| display(v));
         Ok(Value::List(Rc::new(RefCell::new(out))))
     }
+
+    // ── http server（docs/标准库_v1.md §4.1~4.3，v1 仅 interp 后端）────
+    //
+    // v1 决策：单线程顺序处理请求（vm 单线程协作式调度 accept 会阻塞、wasm 无
+    // 网络）；「每请求一个绿色线程」挂账。测试钩子：http_bound_port / http_request_limit。
+
+    fn http_server_run(&mut self, st: &Rc<RefCell<HttpServerState>>) -> Eval {
+        use std::io::Write;
+        let addr = st.borrow().addr.clone();
+        let bind_addr = if addr.starts_with(':') {
+            format!("127.0.0.1{addr}")
+        } else {
+            addr.clone()
+        };
+        let listener = std::net::TcpListener::bind(&bind_addr)
+            .map_err(|e| Flow::Panic(format!("server.run 绑定失败 {bind_addr}：{e}")))?;
+        if let Ok(local) = listener.local_addr() {
+            self.http_bound_port
+                .store(local.port(), std::sync::atomic::Ordering::Release);
+        }
+        let limit = self.http_request_limit;
+        let mut served = 0usize;
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let Some(req) = read_http_request(&mut stream) else {
+                continue;
+            };
+            served += 1;
+            let resp = match self.http_handle_request(st, &req) {
+                Ok(Value::Str(s)) => s,
+                Ok(_) => http_response(500, "Internal Server Error", &json_error_body("内部错误")),
+                Err(Flow::Exit(c)) => return Err(Flow::Exit(c)),
+                Err(Flow::Panic(p)) => {
+                    http_response(500, "Internal Server Error", &json_error_body(&p))
+                }
+                Err(_) => http_response(500, "Internal Server Error", &json_error_body("内部错误")),
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = std::io::Write::flush(&mut stream);
+            if let Some(n) = limit {
+                if served >= n {
+                    break;
+                }
+            }
+        }
+        // 仅在 http_request_limit 测试钩子下到达；生产 run() -> Never
+        Ok(Value::Unit)
+    }
+
+    /// 单请求处理：路由匹配（§4.2 框架行为 404/405）→ 装配实参 → 调 handler →
+    /// Ok→200 + json.stringify / Err→status() 接管否则 500（§4.2）
+    fn http_handle_request(
+        &mut self,
+        st: &Rc<RefCell<HttpServerState>>,
+        req: &HttpRequest,
+    ) -> Eval {
+        let routes = st.borrow().routes.clone();
+        let mut found: Option<(Vec<(String, String)>, Value)> = None;
+        let mut path_exists = false;
+        for (m, pat, h) in &routes {
+            if let Some(caps) = match_route(pat, &req.path) {
+                path_exists = true;
+                if *m == req.method {
+                    found = Some((caps, h.clone()));
+                    break;
+                }
+            }
+        }
+        let Some((caps, handler)) = found else {
+            let (code, reason) = if path_exists {
+                (405u16, "Method Not Allowed")
+            } else {
+                (404, "Not Found")
+            };
+            let body = json_error_body(&format!("{} {}", req.method, req.path));
+            return Ok(Value::Str(http_response(code, reason, &body)));
+        };
+        let state = st.borrow().state.clone();
+        match self.http_call_handler(&handler, &caps, req, &state) {
+            Ok(Ok(v)) => {
+                // handler 返回 Result[R, E]：Ok → 200 + json.stringify；非 Result 值宽容同 Ok
+                if let Value::EnumVariant {
+                    enum_name,
+                    variant,
+                    payload,
+                } = &v
+                {
+                    if enum_name == "Result" {
+                        if variant == "Ok" && payload.len() == 1 {
+                            return self.http_json_response(200, &payload[0]);
+                        }
+                        if variant == "Err" && payload.len() == 1 {
+                            let code = self.err_status_code(&payload[0]);
+                            return self.http_json_response(code, &payload[0]);
+                        }
+                    }
+                }
+                self.http_json_response(200, &v)
+            }
+            Ok(Err((code, msg))) => {
+                // 装配层框架错误（路径参数 400 / body·query 422 / handler 500）
+                let (reason, _) = response_reason(code);
+                Ok(Value::Str(http_response(
+                    code,
+                    reason,
+                    &json_error_body(&msg),
+                )))
+            }
+            Err(Flow::Panic(p)) => Ok(Value::Str(http_response(
+                500,
+                "Internal Server Error",
+                &json_error_body(&p),
+            ))),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// handler 返回值 → HTTP 响应文本（json.stringify；不可序列化值——如裸 Status
+    /// 变体——收敛为 {"error": "<display>"}，不终止服务器）
+    fn http_json_response(&mut self, code: u16, v: &Value) -> Eval {
+        let body = match json_stringify(v) {
+            Ok(Value::Str(s)) => s,
+            _ => json_error_body(&display(v)),
+        };
+        let (reason, ct) = response_reason(code);
+        Ok(Value::Str(http_response_ct(code, reason, &body, ct)))
+    }
+
+    /// 错误值的状态码：E 实现 status() 即接管（§4.2），否则 500
+    fn err_status_code(&mut self, e: &Value) -> u16 {
+        if let Some(tn) = payload_type_name(e) {
+            if self
+                .methods
+                .get(&tn)
+                .map(|m| m.contains_key("status"))
+                .unwrap_or(false)
+            {
+                if let Ok(v) = self.call_method(e.clone(), "status", Vec::new(), Vec::new()) {
+                    if let Some(code) = status_variant_code(&v) {
+                        return code;
+                    }
+                }
+            }
+        }
+        500
+    }
+
+    /// handler 实参装配（§4.1 装配表）：路径参数按名绑定 / 有默认值形参 → query /
+    /// 带 must 的 struct 形参 → JSON body（失败 422）/ 剩余唯一形参 → state 注入。
+    /// Ok(Ok(v)) = handler 返回值；Ok(Err((code, msg))) = 装配层框架错误；Err(Flow) 透传
+    fn http_call_handler(
+        &mut self,
+        handler: &Value,
+        caps: &[(String, String)],
+        req: &HttpRequest,
+        state: &Value,
+    ) -> Result<Result<Value, (u16, String)>, Flow> {
+        match handler {
+            Value::FnRef(name) => {
+                let Some(def) = self.fns.get(name).cloned() else {
+                    return Ok(Err((500, format!("未知 handler {name}"))));
+                };
+                let mut args: Vec<Value> = Vec::new();
+                let mut state_used = false;
+                for p in &def.params {
+                    if p.self_ {
+                        continue;
+                    }
+                    if let Some((_, raw)) = caps.iter().find(|(n, _)| n == &p.name) {
+                        match parse_typed(raw, &p.ty) {
+                            Ok(v) => args.push(v),
+                            Err(e) => return Ok(Err((400, format!("路径参数 {}：{e}", p.name)))),
+                        }
+                        continue;
+                    }
+                    if p.default.is_some() {
+                        match req.query.get(&p.name) {
+                            Some(raw) => match parse_typed(raw, &p.ty) {
+                                Ok(v) => args.push(v),
+                                Err(e) => {
+                                    return Ok(Err((422, format!("query 参数 {}：{e}", p.name))))
+                                }
+                            },
+                            None => match self.eval_expr(p.default.as_ref().unwrap()) {
+                                Ok(v) => args.push(v),
+                                Err(Flow::Panic(p)) => return Err(Flow::Panic(p)),
+                                Err(_) => {
+                                    return Ok(Err((
+                                        500,
+                                        format!("参数 {} 默认值求值失败", p.name),
+                                    )))
+                                }
+                            },
+                        }
+                        continue;
+                    }
+                    if let Some(sname) = type_last_name(&p.ty) {
+                        if self.struct_musts.contains_key(&sname) {
+                            match self.build_body_struct(&sname, &req.body) {
+                                Ok(v) => args.push(v),
+                                Err(e) => return Ok(Err((422, e))),
+                            }
+                            continue;
+                        }
+                    }
+                    if state_used {
+                        return Ok(Err((
+                            500,
+                            format!(
+                            "handler 形参 {} 无法装配（路径参数/query/state 至多一个 state 形参）",
+                            p.name
+                        ),
+                        )));
+                    }
+                    state_used = true;
+                    args.push(state.clone());
+                }
+                // handler 内 return/?/panic 均在函数边界收敛为返回值（call_fn_def 契约）
+                self.call_fn_def(&def, args).map(Ok)
+            }
+            Value::Closure(_) => {
+                // 最小面：闭包 handler 无类型/名信息，按位装配（路径参数 → state）
+                let mut args: Vec<Value> =
+                    caps.iter().map(|(_, v)| Value::Str(v.clone())).collect();
+                args.push(state.clone());
+                self.call_value(handler.clone(), args, Vec::new()).map(Ok)
+            }
+            _ => Ok(Err((500, "handler 必须是具名函数或闭包".into()))),
+        }
+    }
+
+    /// JSON body → must struct（§4.1 第 4 行）：json.parse + 字段齐全性 + must 校验；
+    /// 任一失败 → Err(String)（调用侧收敛为 422，不进入 handler）
+    fn build_body_struct(&mut self, sname: &str, body: &str) -> Result<Value, String> {
+        let parsed = json_parse(body).map_err(|e| format!("JSON body 解析失败：{e}"))?;
+        let Value::Map(m) = parsed else {
+            return Err("JSON body 应为对象".into());
+        };
+        let field_names = self
+            .structs
+            .get(sname)
+            .cloned()
+            .ok_or_else(|| format!("未知 struct {sname}"))?;
+        let mut fields: HashMap<String, Value> = HashMap::new();
+        for f in field_names {
+            let v = m
+                .borrow()
+                .get(&f)
+                .cloned()
+                .ok_or_else(|| format!("缺少字段 {f}"))?;
+            fields.insert(f, v);
+        }
+        self.check_struct_musts(sname, &fields)
+            .map_err(|f| match f {
+                Flow::Panic(p) => p,
+                _ => "must 校验失败".into(),
+            })?;
+        Ok(Value::Struct(
+            sname.to_string(),
+            Rc::new(RefCell::new(fields)),
+        ))
+    }
 }
 
 // ── 自由函数 ────────────────────────────────────────────────
+
+// ── http server 共享辅助（docs/标准库_v1.md §4，v1 仅 interp 后端）──
+
+/// 已解析的 HTTP 请求（方法 / 路径 / query / body）
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub body: String,
+}
+
+/// 最小 HTTP 解析：request line + 头（只取 Content-Length）+ body。
+/// 连接关闭 / 截断 → None（跳过该连接）
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<HttpRequest> {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_uppercase();
+    let target = parts.next()?.to_string();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    drop(reader);
+    let (path, query_str) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let mut query = HashMap::new();
+    for pair in query_str.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        query.insert(url_decode(k), url_decode(v));
+    }
+    Some(HttpRequest {
+        method,
+        path,
+        query,
+        body: String::from_utf8_lossy(&body).to_string(),
+    })
+}
+
+/// 路由匹配：模式段 `:name` 捕获路径段；段数不等或字面段不符 → None
+fn match_route(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
+    let ps: Vec<&str> = pattern.split('/').collect();
+    let vs: Vec<&str> = path.split('/').collect();
+    if ps.len() != vs.len() {
+        return None;
+    }
+    let mut caps = Vec::new();
+    for (p, v) in ps.iter().zip(&vs) {
+        if let Some(name) = p.strip_prefix(':') {
+            caps.push((name.to_string(), url_decode(v)));
+        } else if p != v {
+            return None;
+        }
+    }
+    Some(caps)
+}
+
+/// query/路径段百分号解码（+ → 空格；非法 % 序列原样保留）
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    Ok(c) => out.push(c),
+                    Err(_) => out.push(b'%'),
+                }
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 字符串按形参声明类型解析（§4.1：路径参数类型必须可解析 Int/Float/String；
+/// query 参数同规则，另收 Bool）
+fn parse_typed(s: &str, ty: &Type) -> Result<Value, String> {
+    if let Type::Path { path, args } = ty {
+        if args.is_empty() && path.len() == 1 {
+            return match path[0].as_str() {
+                "Int" => s
+                    .parse::<i64>()
+                    .map(Value::Int)
+                    .map_err(|_| format!("应为 Int，得到 \"{s}\"")),
+                "Float" => s
+                    .parse::<f64>()
+                    .map(Value::Float)
+                    .map_err(|_| format!("应为 Float，得到 \"{s}\"")),
+                "Bool" => match s {
+                    "true" => Ok(Value::Bool(true)),
+                    "false" => Ok(Value::Bool(false)),
+                    _ => Err(format!("应为 Bool，得到 \"{s}\"")),
+                },
+                "String" => Ok(Value::Str(s.to_string())),
+                other => Err(format!("类型 {other} 不可从请求装配")),
+            };
+        }
+    }
+    Err("类型不可从请求装配".into())
+}
+
+/// Status 枚举变体 → HTTP 状态码（§4.3；变体带 Int 载荷时以载荷为准）
+fn status_variant_code(v: &Value) -> Option<u16> {
+    if let Value::EnumVariant {
+        enum_name,
+        variant,
+        payload,
+    } = v
+    {
+        if enum_name == "Status" {
+            if let Some(Value::Int(n)) = payload.first() {
+                return Some(*n as u16);
+            }
+            return Some(match variant.as_str() {
+                "Ok" => 200,
+                "Created" => 201,
+                "NoContent" => 204,
+                "BadRequest" => 400,
+                "Unauthorized" => 401,
+                "Forbidden" => 403,
+                "NotFound" => 404,
+                "Conflict" => 409,
+                "UnprocessableEntity" => 422,
+                "InternalServerError" => 500,
+                "NotImplemented" => 501,
+                "ServiceUnavailable" => 503,
+                _ => return None,
+            });
+        }
+    }
+    None
+}
+
+fn response_reason(code: u16) -> (&'static str, &'static str) {
+    match code {
+        200 => ("OK", "application/json"),
+        201 => ("Created", "application/json"),
+        204 => ("No Content", "application/json"),
+        400 => ("Bad Request", "application/json"),
+        401 => ("Unauthorized", "application/json"),
+        403 => ("Forbidden", "application/json"),
+        404 => ("Not Found", "application/json"),
+        405 => ("Method Not Allowed", "application/json"),
+        409 => ("Conflict", "application/json"),
+        422 => ("Unprocessable Entity", "application/json"),
+        500 => ("Internal Server Error", "application/json"),
+        501 => ("Not Implemented", "application/json"),
+        503 => ("Service Unavailable", "application/json"),
+        _ => ("OK", "application/json"),
+    }
+}
+
+/// HTTP/1.1 响应文本（Connection: close，Content-Length 精确）
+fn http_response(code: u16, reason: &str, body: &str) -> String {
+    http_response_ct(code, reason, body, "application/json")
+}
+
+fn http_response_ct(code: u16, reason: &str, body: &str, ct: &str) -> String {
+    format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// 框架错误响应体：{"error": "..."}（字符串经 JSON 转义；Rust 字面量单花括号，
+/// `{{` 形态仅 Dyad 源码内的转义约定）
+fn json_error_body(msg: &str) -> String {
+    let mut out = String::from("{\"error\": \"");
+    for c in msg.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push_str("\"}");
+    out
+}
+
+// ── http client 共享辅助（docs/标准库_v1.md §4.4，interp/vm 双后端一致）──
+//
+// v1 决策：client 为有界阻塞调用（同 fs.read 先例，vm 可复用）；仅支持 http://
+// （https 需 TLS，挂账）；无超时参数（§4.4：出现真实需求走 RFC）；响应仅识别
+// Content-Length，否则读到连接关闭（chunked 挂账）。连接失败 / DNS / 非法
+// URL → Err(String)；非 2xx 不是错误，status() 是数据。
+
+/// 最小 HTTP/1.1 客户端请求：返回 (状态码, 响应体文本)
+pub fn http_client_request(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    use std::io::Write;
+    let (host, port, path) = parse_http_url(url)?;
+    let mut stream = std::net::TcpStream::connect((host.as_str(), port))
+        .map_err(|e| format!("连接 {host}:{port} 失败：{e}"))?;
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    if let Some(b) = body {
+        // §4.4 冻结：post/put 以 application/json 发送
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ));
+    }
+    req.push_str("\r\n");
+    if let Some(b) = body {
+        req.push_str(b);
+    }
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("http 请求发送失败：{e}"))?;
+    read_http_response(&mut stream)
+}
+
+/// URL 解析：仅 http://host[:port]/path（默认端口 80；路径缺省 "/"）
+fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "仅支持 http:// URL（v1 不做 https）".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err("URL 缺少主机名".into());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| format!("非法端口 \"{p}\""))?,
+        ),
+        None => (authority.to_string(), 80),
+    };
+    Ok((host, port, path.to_string()))
+}
+
+/// 读响应：状态行 + 头（只取 Content-Length）+ body（定长或读到关闭）
+fn read_http_response(stream: &mut std::net::TcpStream) -> Result<(u16, String), String> {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("http 响应读取失败：{e}"))?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| format!("非法响应状态行：{}", status_line.trim()))?;
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let t = line.trim_end();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().ok();
+            }
+        }
+    }
+    let body = match content_length {
+        Some(n) => {
+            let mut buf = vec![0u8; n];
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| format!("http 响应体读取失败：{e}"))?;
+            String::from_utf8_lossy(&buf).to_string()
+        }
+        None => {
+            let mut buf = Vec::new();
+            reader
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("http 响应体读取失败：{e}"))?;
+            String::from_utf8_lossy(&buf).to_string()
+        }
+    };
+    Ok((code, body))
+}
+
+/// 状态码 → Status 变体（§4.3 表的反向映射）；表外码 → Other(Int)，
+/// 与「变体带 Int 载荷时以载荷为准」双向兼容（status_variant_code 的镜像）
+pub fn status_code_variant(code: u16) -> (&'static str, Vec<Value>) {
+    match code {
+        200 => ("Ok", Vec::new()),
+        201 => ("Created", Vec::new()),
+        204 => ("NoContent", Vec::new()),
+        400 => ("BadRequest", Vec::new()),
+        401 => ("Unauthorized", Vec::new()),
+        403 => ("Forbidden", Vec::new()),
+        404 => ("NotFound", Vec::new()),
+        409 => ("Conflict", Vec::new()),
+        422 => ("UnprocessableEntity", Vec::new()),
+        500 => ("InternalServerError", Vec::new()),
+        501 => ("NotImplemented", Vec::new()),
+        503 => ("ServiceUnavailable", Vec::new()),
+        _ => ("Other", vec![Value::Int(code as i64)]),
+    }
+}
+
+/// fs 内建统一实现（interp/vm 共享，保证双后端语义一致；签名契约 docs/标准库_v1.md §3）。
+/// op ∈ read|write|append|mkdir|mkdir_all|remove|remove_all|list。
+/// 错误统一 Err(String)（含 os error 原文），调用侧包装 result_err 沿 `?` 传播。
+pub fn fs_io(op: &str, path: &str, content: Option<&str>) -> Result<Value, String> {
+    match op {
+        "read" => std::fs::read_to_string(path)
+            .map(Value::Str)
+            .map_err(|e| format!("fs.read 失败 {path}：{e}")),
+        "write" => {
+            let c = content.ok_or("fs.write 缺少内容参数")?;
+            std::fs::write(path, c)
+                .map(|_| Value::Unit)
+                .map_err(|e| format!("fs.write 失败 {path}：{e}"))
+        }
+        "append" => {
+            let c = content.ok_or("fs.append 缺少内容参数")?;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("fs.append 失败 {path}：{e}"))?;
+            std::io::Write::write_all(&mut f, c.as_bytes())
+                .map(|_| Value::Unit)
+                .map_err(|e| format!("fs.append 失败 {path}：{e}"))
+        }
+        "mkdir" => {
+            // 幂等：已是目录 → Ok；已存在但非目录 → Err
+            match std::fs::metadata(path) {
+                Ok(m) if m.is_dir() => Ok(Value::Unit),
+                Ok(_) => Err(format!("fs.mkdir 失败 {path}：已存在同名文件")),
+                Err(_) => std::fs::create_dir(path)
+                    .map(|_| Value::Unit)
+                    .map_err(|e| format!("fs.mkdir 失败 {path}：{e}")),
+            }
+        }
+        "mkdir_all" => std::fs::create_dir_all(path)
+            .map(|_| Value::Unit)
+            .map_err(|e| format!("fs.mkdir_all 失败 {path}：{e}")),
+        "remove" => {
+            // 仅文件/空目录（签名契约）：先按文件删，目录则按空目录删
+            match std::fs::remove_file(path) {
+                Ok(_) => Ok(Value::Unit),
+                Err(file_e) => match std::fs::remove_dir(path) {
+                    Ok(_) => Ok(Value::Unit),
+                    Err(_) => Err(format!("fs.remove 失败 {path}：{file_e}")),
+                },
+            }
+        }
+        "remove_all" => {
+            // 递归删除；普通文件也可删（remove_dir_all 不收普通文件，先判类型）
+            match std::fs::metadata(path) {
+                Ok(m) if m.is_file() => std::fs::remove_file(path),
+                _ => std::fs::remove_dir_all(path),
+            }
+            .map(|_| Value::Unit)
+            .map_err(|e| format!("fs.remove_all 失败 {path}：{e}"))
+        }
+        "list" => {
+            let entries =
+                std::fs::read_dir(path).map_err(|e| format!("fs.list 失败 {path}：{e}"))?;
+            let mut out: Vec<Value> = entries
+                .flatten()
+                .map(|e| Value::Str(e.file_name().to_string_lossy().to_string()))
+                .collect();
+            // 确定性顺序（对齐 fs.glob 的排序口径），便于双后端对照
+            out.sort_by_key(|v| match v {
+                Value::Str(s) => s.clone(),
+                _ => String::new(),
+            });
+            Ok(Value::List(Rc::new(RefCell::new(out))))
+        }
+        _ => Err(format!("fs.{op} 不存在")),
+    }
+}
+
+/// json.parse：JSON 文本 → 值（v0 过渡限顶层对象，docs/标准库_v1.md §2）。
+/// 值映射：null→Option None / true|false→Bool / 整数→Int / 小数或指数→Float /
+/// string→Str / array→List / object→Map（键须 String）。错误统一 Err(String)（含原因与偏移）。
+pub fn json_parse(text: &str) -> Result<Value, String> {
+    let mut p = JsonParser {
+        c: text.chars().collect(),
+        i: 0,
+    };
+    p.ws();
+    match p.peek() {
+        Some('{') => {
+            let v = p.object()?;
+            p.ws();
+            if p.i < p.c.len() {
+                return Err(p.err("顶层对象后有多余内容"));
+            }
+            Ok(v)
+        }
+        Some(_) => {
+            Err("json.parse 失败：仅支持顶层对象（v0 过渡限制，docs/标准库_v1.md §2）".into())
+        }
+        None => Err("json.parse 失败：空输入".into()),
+    }
+}
+
+struct JsonParser {
+    c: Vec<char>,
+    i: usize,
+}
+
+impl JsonParser {
+    fn err(&self, msg: &str) -> String {
+        format!("json.parse 失败：{}（偏移 {}）", msg, self.i)
+    }
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.i).copied()
+    }
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(ch) if ch.is_whitespace()) {
+            self.i += 1;
+        }
+    }
+    fn lit(&mut self, word: &str) -> Result<(), String> {
+        if self.c[self.i..]
+            .iter()
+            .collect::<String>()
+            .starts_with(word)
+        {
+            self.i += word.chars().count();
+            Ok(())
+        } else {
+            Err(self.err(&format!("非法字面量，应为 {word}")))
+        }
+    }
+    fn value(&mut self) -> Result<Value, String> {
+        self.ws();
+        match self.peek() {
+            Some('{') => self.object(),
+            Some('[') => self.array(),
+            Some('"') => Ok(Value::Str(self.string()?)),
+            Some('t') => self.lit("true").map(|_| Value::Bool(true)),
+            Some('f') => self.lit("false").map(|_| Value::Bool(false)),
+            Some('n') => self.lit("null").map(|_| Value::option_none()),
+            Some(ch) if ch == '-' || ch.is_ascii_digit() => self.number(),
+            _ => Err(self.err("非法字符")),
+        }
+    }
+    fn object(&mut self) -> Result<Value, String> {
+        self.i += 1; // '{'
+        let mut m = std::collections::BTreeMap::new();
+        self.ws();
+        if self.peek() == Some('}') {
+            self.i += 1;
+            return Ok(Value::Map(Rc::new(RefCell::new(m))));
+        }
+        loop {
+            self.ws();
+            if self.peek() != Some('"') {
+                return Err(self.err("对象键应为字符串"));
+            }
+            let k = self.string()?;
+            self.ws();
+            if self.peek() != Some(':') {
+                return Err(self.err("对象键后应为 ':'"));
+            }
+            self.i += 1;
+            let v = self.value()?;
+            m.insert(k, v);
+            self.ws();
+            match self.peek() {
+                Some(',') => self.i += 1,
+                Some('}') => {
+                    self.i += 1;
+                    return Ok(Value::Map(Rc::new(RefCell::new(m))));
+                }
+                _ => return Err(self.err("对象成员后应为 ',' 或 '}'")),
+            }
+        }
+    }
+    fn array(&mut self) -> Result<Value, String> {
+        self.i += 1; // '['
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(']') {
+            self.i += 1;
+            return Ok(Value::List(Rc::new(RefCell::new(items))));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            match self.peek() {
+                Some(',') => self.i += 1,
+                Some(']') => {
+                    self.i += 1;
+                    return Ok(Value::List(Rc::new(RefCell::new(items))));
+                }
+                _ => return Err(self.err("数组元素后应为 ',' 或 ']'")),
+            }
+        }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        self.i += 1; // '"'
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.err("字符串未闭合")),
+                Some('"') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some('\\') => {
+                    self.i += 1;
+                    match self.peek() {
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some('/') => out.push('/'),
+                        Some('b') => out.push('\u{08}'),
+                        Some('f') => out.push('\u{0c}'),
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some('u') => {
+                            self.i += 1;
+                            let hi = self.hex4()?;
+                            let scalar = if (0xD800..=0xDBFF).contains(&hi) {
+                                // 代理对：\uXXXX\uXXXX 合成
+                                if self.c.get(self.i) != Some(&'\\')
+                                    || self.c.get(self.i + 1) != Some(&'u')
+                                {
+                                    return Err(self.err("孤立高代理，缺少低代理"));
+                                }
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return Err(self.err("低代理越界"));
+                                }
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                hi
+                            };
+                            match char::from_u32(scalar) {
+                                Some(ch) => out.push(ch),
+                                None => return Err(self.err("非法 Unicode 码点")),
+                            }
+                        }
+                        _ => return Err(self.err("非法转义")),
+                    }
+                    self.i += 1;
+                }
+                Some(ch) => {
+                    out.push(ch);
+                    self.i += 1;
+                }
+            }
+        }
+    }
+    fn hex4(&mut self) -> Result<u32, String> {
+        let s: String = self
+            .c
+            .get(self.i..self.i + 4)
+            .unwrap_or(&[])
+            .iter()
+            .collect();
+        if s.chars().count() != 4 || !s.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(self.err("\\u 后应为 4 位十六进制"));
+        }
+        let v = u32::from_str_radix(&s, 16).map_err(|_| self.err("\\u 解析失败"))?;
+        self.i += 4;
+        Ok(v)
+    }
+    fn number(&mut self) -> Result<Value, String> {
+        let start = self.i;
+        if self.peek() == Some('-') {
+            self.i += 1;
+        }
+        while matches!(self.peek(), Some(ch) if ch.is_ascii_digit()) {
+            self.i += 1;
+        }
+        let mut is_float = false;
+        if self.peek() == Some('.') {
+            is_float = true;
+            self.i += 1;
+            while matches!(self.peek(), Some(ch) if ch.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e') | Some('E')) {
+            is_float = true;
+            self.i += 1;
+            if matches!(self.peek(), Some('+') | Some('-')) {
+                self.i += 1;
+            }
+            while matches!(self.peek(), Some(ch) if ch.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        let text: String = self.c[start..self.i].iter().collect();
+        if !is_float {
+            if let Ok(n) = text.parse::<i64>() {
+                return Ok(Value::Int(n));
+            }
+        }
+        text.parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| self.err("非法数字"))
+    }
+}
+
+/// json.stringify：值 → JSON 文本（docs/标准库_v1.md §2）。
+/// None→null / Bool / Int / Float / Str / List / Map（键须 String）；Option Some 展开、
+/// 其他 enum/struct/tuple/Task 等非 JsonValue → Err（调用方按契约转 Panic——类型不符是程序员 bug）。
+pub fn json_stringify(v: &Value) -> Result<Value, String> {
+    let mut out = String::new();
+    stringify_into(v, &mut out)?;
+    Ok(Value::Str(out))
+}
+
+fn stringify_into(v: &Value, out: &mut String) -> Result<(), String> {
+    match v {
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(n) => out.push_str(&n.to_string()),
+        Value::Float(f) => {
+            if f.is_finite() {
+                out.push_str(&f.to_string());
+            } else {
+                return Err("json.stringify 不支持非有限浮点（NaN/inf 不是合法 JSON）".into());
+            }
+        }
+        Value::Str(s) => quote_into(s, out),
+        Value::List(items) => {
+            out.push('[');
+            for (i, it) in items.borrow().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                stringify_into(it, out)?;
+            }
+            out.push(']');
+        }
+        Value::Map(m) => {
+            out.push('{');
+            for (i, (k, val)) in m.borrow().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                quote_into(k, out);
+                out.push(':');
+                stringify_into(val, out)?;
+            }
+            out.push('}');
+        }
+        Value::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+        } if enum_name == "Option" => match (variant.as_str(), payload.len()) {
+            ("None", 0) => out.push_str("null"),
+            ("Some", 1) => stringify_into(&payload[0], out)?,
+            _ => return Err("json.stringify 不支持非法 Option 变体".into()),
+        },
+        Value::EnumVariant { enum_name, .. } => {
+            return Err(format!("json.stringify 不支持 enum {enum_name}（契约仅收 JsonValue，docs/标准库_v1.md §2）"));
+        }
+        Value::Unit => return Err("json.stringify 不支持 Unit".into()),
+        Value::Tuple(_) => return Err("json.stringify 不支持元组".into()),
+        Value::Struct(name, _) => {
+            return Err(format!(
+                "json.stringify 不支持 struct {name}（契约仅收 JsonValue，docs/标准库_v1.md §2）"
+            ));
+        }
+        _ => return Err("json.stringify 参数不是合法 JSON 值".into()),
+    }
+    Ok(())
+}
+
+fn quote_into(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
 
 /// csv.read：读 CSV 文件解析为行记录（首行表头 → List[Map[String,String]]）。
 /// checker 契约 Result[.., String]：错误以 Err(Str(消息)) 呈现，沿 `?` 传播。
@@ -1923,7 +3174,12 @@ fn bind_params(
     Ok(out)
 }
 
-pub fn require_args(name: &str, pos: &[Value], named: &[(String, Value)], n: usize) -> Result<(), Flow> {
+pub fn require_args(
+    name: &str,
+    pos: &[Value],
+    named: &[(String, Value)],
+    n: usize,
+) -> Result<(), Flow> {
     if pos.len() + named.len() != n {
         return Err(Flow::Panic(format!(
             "{name} 参数个数不符：期望 {n}，实际 {}",
@@ -1966,8 +3222,16 @@ pub fn value_eq(l: &Value, r: &Value) -> bool {
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Unit, Value::Unit) => true,
         (
-            Value::EnumVariant { enum_name: ea, variant: va, payload: pa },
-            Value::EnumVariant { enum_name: eb, variant: vb, payload: pb },
+            Value::EnumVariant {
+                enum_name: ea,
+                variant: va,
+                payload: pa,
+            },
+            Value::EnumVariant {
+                enum_name: eb,
+                variant: vb,
+                payload: pb,
+            },
         ) => {
             ea == eb
                 && va == vb

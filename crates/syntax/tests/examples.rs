@@ -1,15 +1,15 @@
 //! 验收测试：三个 Phase 0 示例必须零错误词法解析 + 零错误解析
 //! （docs/语法规格_EBNF_v0.1.md 的验收标准）
 
-use dyad_syntax::{parse, lex};
 use dyad_syntax::ast::Item;
+use dyad_syntax::{lex, parse};
 
 #[test]
 fn lexes_all_phase0_examples() {
     for name in ["main.dyad", "infer.dyad", "batch.dyad"] {
         let path = format!("{}/../../examples/{}", env!("CARGO_MANIFEST_DIR"), name);
-        let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("读取 {path} 失败: {e}"));
+        let src =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 {path} 失败: {e}"));
         if let Err(e) = lex(&src) {
             panic!("{name}: {e}");
         }
@@ -20,14 +20,14 @@ fn lexes_all_phase0_examples() {
 #[test]
 fn parses_all_phase0_examples() {
     let cases = [
-        ("main.dyad", 13usize),   // use 4 + struct 3 + enum 1 + impl 1 + fn 4
-        ("infer.dyad", 16usize),  // use 7 + struct 2 + enum 1 + impl 2 + fn 4
-        ("batch.dyad", 9usize),   // use 5 + enum 1 + impl 1 + fn 2
+        ("main.dyad", 13usize),  // use 4 + struct 3 + enum 1 + impl 1 + fn 4
+        ("infer.dyad", 16usize), // use 7 + struct 2 + enum 1 + impl 2 + fn 4
+        ("batch.dyad", 9usize),  // use 5 + enum 1 + impl 1 + fn 2
     ];
     for (name, want) in cases {
         let path = format!("{}/../../examples/{}", env!("CARGO_MANIFEST_DIR"), name);
-        let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("读取 {path} 失败: {e}"));
+        let src =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 {path} 失败: {e}"));
         let prog = parse(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(prog.items.len(), want, "{name} 顶层 item 数不符");
     }

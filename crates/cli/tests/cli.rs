@@ -53,7 +53,10 @@ fn check_json_output_on_real_example() {
     let (out, err) = str_out(&o);
     assert_eq!(code(&o), 0, "stderr: {err}");
     // 稳定信封：ok/file/items/diagnostics 四键齐备
-    assert!(out.trim_start().starts_with("{\"ok\":true"), "stdout: {out}");
+    assert!(
+        out.trim_start().starts_with("{\"ok\":true"),
+        "stdout: {out}"
+    );
     assert!(out.contains("\"file\""), "stdout: {out}");
     assert!(out.contains("\"items\""), "stdout: {out}");
     assert!(out.contains("\"diagnostics\":[]"), "stdout: {out}");
@@ -73,7 +76,10 @@ fn check_reports_syntax_error_with_exit_1() {
 #[test]
 fn check_reports_type_error_d0101_with_exit_1() {
     // Some 是单载荷构造器，两实参触发 D0101
-    let path = temp_src("dyad_cli_type_err.dyad", "fn main():\n    let x = Some(1, 2)\n");
+    let path = temp_src(
+        "dyad_cli_type_err.dyad",
+        "fn main():\n    let x = Some(1, 2)\n",
+    );
     let o = dyad(&["check", &path]);
     let (out, err) = str_out(&o);
     let _ = std::fs::remove_file(&path);
@@ -83,7 +89,10 @@ fn check_reports_type_error_d0101_with_exit_1() {
 
 #[test]
 fn check_json_on_type_error() {
-    let path = temp_src("dyad_cli_type_err_json.dyad", "fn main():\n    let x = Some(1, 2)\n");
+    let path = temp_src(
+        "dyad_cli_type_err_json.dyad",
+        "fn main():\n    let x = Some(1, 2)\n",
+    );
     let o = dyad(&["check", &path, "--json"]);
     let (out, _) = str_out(&o);
     let _ = std::fs::remove_file(&path);
@@ -129,9 +138,15 @@ fn run_demo_api_prints_and_exits_0() {
     // log.info → stdout（含 defer 输出）；log.error → stderr
     assert!(out.contains("hello, Ada"), "stdout: {out}");
     assert!(out.contains("hello, Grace"), "stdout: {out}");
-    assert!(out.contains("served user 2"), "defer 应在返回前执行: stdout {out}");
+    assert!(
+        out.contains("served user 2"),
+        "defer 应在返回前执行: stdout {out}"
+    );
     assert!(err.contains("user 3 not found"), "stderr: {err}");
-    assert!(err.contains("bad data: id must be positive"), "stderr: {err}");
+    assert!(
+        err.contains("bad data: id must be positive"),
+        "stderr: {err}"
+    );
 }
 
 #[test]
@@ -145,7 +160,10 @@ fn run_demo_batch_exit_1_on_failure() {
 
 #[test]
 fn run_propagates_exit_code() {
-    let path = temp_src("dyad_cli_exit.dyad", "fn main():\n    log.info(\"bye\")\n    exit(7)\n");
+    let path = temp_src(
+        "dyad_cli_exit.dyad",
+        "fn main():\n    log.info(\"bye\")\n    exit(7)\n",
+    );
     let o = dyad(&["run", &path]);
     let (out, _) = str_out(&o);
     let _ = std::fs::remove_file(&path);
@@ -169,7 +187,10 @@ fn run_reports_uncaught_err_with_exit_1() {
 
 #[test]
 fn run_reports_missing_main_with_exit_1() {
-    let path = temp_src("dyad_cli_no_main.dyad", "fn not_main():\n    log.info(\"x\")\n");
+    let path = temp_src(
+        "dyad_cli_no_main.dyad",
+        "fn not_main():\n    log.info(\"x\")\n",
+    );
     let o = dyad(&["run", &path]);
     let (out, err) = str_out(&o);
     let _ = std::fs::remove_file(&path);
@@ -240,7 +261,10 @@ fn repl_reset_clears_bindings() {
     assert_eq!(code(&o), 0);
     assert!(out.contains("会话已重置"), "stdout: {out}");
     // 重置后 v 不可见 → 错误提示
-    assert!(out.contains("未知名称：v"), "reset 应清空绑定: stdout {out}");
+    assert!(
+        out.contains("未知名称：v"),
+        "reset 应清空绑定: stdout {out}"
+    );
 }
 
 // ── lsp ─────────────────────────────────────────────────────
@@ -284,7 +308,8 @@ mod lsp_io {
     }
 }
 
-const LSP_SRC: &str = "fn helper(x: Int) -> Int:\n    return x + 1\n\nfn main():\n    let y = helper(2)\n";
+const LSP_SRC: &str =
+    "fn helper(x: Int) -> Int:\n    return x + 1\n\nfn main():\n    let y = helper(2)\n";
 
 #[test]
 fn lsp_stdio_handshake_hover_definition() {
@@ -298,10 +323,19 @@ fn lsp_stdio_handshake_hover_definition() {
         .expect("启动 dyad lsp 失败");
 
     let uri = "file:///F:/down/code/lsp_test.dyad";
-    send(&mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
+    send(
+        &mut child,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
     let init = recv(&mut child);
-    assert!(init.contains("\"dyad-lsp\""), "initialize 应返回服务器名: {init}");
-    send(&mut child, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+    assert!(
+        init.contains("\"dyad-lsp\""),
+        "initialize 应返回服务器名: {init}"
+    );
+    send(
+        &mut child,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    );
     let open = format!(
         r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"dyad","version":1,"text":{:?}}}}}}}"#,
         LSP_SRC
@@ -310,7 +344,10 @@ fn lsp_stdio_handshake_hover_definition() {
 
     // didOpen 先触发一次 publishDiagnostics（干净源码 → 空诊断）
     let note = recv(&mut child);
-    assert!(note.contains("\"method\":\"textDocument/publishDiagnostics\""), "didOpen 应推送诊断: {note}");
+    assert!(
+        note.contains("\"method\":\"textDocument/publishDiagnostics\""),
+        "didOpen 应推送诊断: {note}"
+    );
 
     // hover：helper 调用处（0 起始 4:12）→ 函数类型
     send(
@@ -318,7 +355,10 @@ fn lsp_stdio_handshake_hover_definition() {
         r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///F:/down/code/lsp_test.dyad"},"position":{"line":4,"character":12}}}"#,
     );
     let hover = recv(&mut child);
-    assert!(hover.contains("fn(Int) -> Int"), "hover 应显示推断类型: {hover}");
+    assert!(
+        hover.contains("fn(Int) -> Int"),
+        "hover 应显示推断类型: {hover}"
+    );
 
     // gotoDefinition：helper 调用处 → 声明（0 起始 0:3）
     send(
@@ -326,10 +366,16 @@ fn lsp_stdio_handshake_hover_definition() {
         r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///F:/down/code/lsp_test.dyad"},"position":{"line":4,"character":12}}}"#,
     );
     let def = recv(&mut child);
-    assert!(def.contains("\"uri\":\"file:///F:/down/code/lsp_test.dyad\""), "应返回同文件 Location: {def}");
+    assert!(
+        def.contains("\"uri\":\"file:///F:/down/code/lsp_test.dyad\""),
+        "应返回同文件 Location: {def}"
+    );
     assert!(def.contains("\"line\":0"), "应跳到 fn helper 声明行: {def}");
 
-    send(&mut child, r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#);
+    send(
+        &mut child,
+        r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#,
+    );
     let _ = recv(&mut child);
     send(&mut child, r#"{"jsonrpc":"2.0","method":"exit"}"#);
     let status = child.wait().unwrap();
@@ -348,9 +394,15 @@ fn lsp_publishes_diagnostics_on_open() {
         .expect("启动 dyad lsp 失败");
 
     let uri = "file:///F:/down/code/lsp_bad.dyad";
-    send(&mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
+    send(
+        &mut child,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
     let _ = recv(&mut child);
-    send(&mut child, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+    send(
+        &mut child,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    );
     let text = "fn main(:\n    return 1";
     let open = format!(
         r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"dyad","version":1,"text":{:?}}}}}}}"#,
@@ -362,12 +414,18 @@ fn lsp_publishes_diagnostics_on_open() {
         note.contains("\"method\":\"textDocument/publishDiagnostics\""),
         "didOpen 应推送诊断: {note}"
     );
-    assert!(note.contains("\"source\":\"dyad\""), "诊断应带 dyad 来源: {note}");
+    assert!(
+        note.contains("\"source\":\"dyad\""),
+        "诊断应带 dyad 来源: {note}"
+    );
     assert!(note.contains("\"code\""), "诊断应带错误码: {note}");
     // 1 起始行列 → 0 起始
     assert!(!note.contains("\"line\":-1"), "行列不应为负: {note}");
 
-    send(&mut child, r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#);
+    send(
+        &mut child,
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#,
+    );
     let _ = recv(&mut child);
     send(&mut child, r#"{"jsonrpc":"2.0","method":"exit"}"#);
     child.wait().unwrap();

@@ -27,8 +27,8 @@ pub use checker::Checker;
 pub use types::{ty_display, Ty};
 
 use dyad_diagnostics::Diagnostic;
-use dyad_syntax::{ImplTarget, Item, Program};
 use dyad_syntax::dyi::DyiRegistry;
+use dyad_syntax::{ImplTarget, Item, Program};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -38,9 +38,7 @@ pub fn check(prog: &Program) -> Vec<Diagnostic> {
 }
 
 /// 检查程序（无 .dyi 接口，FFI 全部走宽容路径）
-pub fn check_detailed(
-    prog: &Program,
-) -> (Vec<Diagnostic>, HashMap<String, String>, Vec<String>) {
+pub fn check_detailed(prog: &Program) -> (Vec<Diagnostic>, HashMap<String, String>, Vec<String>) {
     check_detailed_with_dyi(prog, &DyiRegistry::default())
 }
 
@@ -115,7 +113,11 @@ pub fn analyze(prog: &Program) -> Analysis {
         .iter()
         .map(|(k, t)| (*k, ty_display(&c.sub.resolve(t))))
         .collect();
-    Analysis { diags: c.diags, types, symbols: collect_symbols(prog) }
+    Analysis {
+        diags: c.diags,
+        types,
+        symbols: collect_symbols(prog),
+    }
 }
 
 /// 遍历顶层 item 采集符号定义位置（v0：同文件）

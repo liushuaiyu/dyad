@@ -35,7 +35,14 @@ pub fn parse_version_segs(s: &str) -> Result<(Version, u8), String> {
     let s = s.trim();
     let parts: Vec<&str> = s.split('.').collect();
     match parts.len() {
-        1 => Ok((Version { major: parse_num(parts[0], "版本")?, minor: 0, patch: 0 }, 1)),
+        1 => Ok((
+            Version {
+                major: parse_num(parts[0], "版本")?,
+                minor: 0,
+                patch: 0,
+            },
+            1,
+        )),
         2 => Ok((
             Version {
                 major: parse_num(parts[0], "版本")?,
@@ -78,13 +85,41 @@ pub fn parse_req(s: &str) -> Result<Req, String> {
 /// caret 上界（不含）；段数决定 major=0 时的锁定层级（对齐 cargo：^0→<1、^0.3→<0.4、^0.0.3→<0.0.4）
 fn caret_upper(v: &Version, segs: u8) -> Version {
     match segs {
-        1 if v.major > 0 => Version { major: v.major + 1, minor: 0, patch: 0 },
-        1 => Version { major: 1, minor: 0, patch: 0 },
-        2 if v.major > 0 => Version { major: v.major + 1, minor: 0, patch: 0 },
-        2 => Version { major: 0, minor: v.minor + 1, patch: 0 },
-        _ if v.major > 0 => Version { major: v.major + 1, minor: 0, patch: 0 },
-        _ if v.minor > 0 => Version { major: 0, minor: v.minor + 1, patch: 0 },
-        _ => Version { major: 0, minor: 0, patch: v.patch + 1 },
+        1 if v.major > 0 => Version {
+            major: v.major + 1,
+            minor: 0,
+            patch: 0,
+        },
+        1 => Version {
+            major: 1,
+            minor: 0,
+            patch: 0,
+        },
+        2 if v.major > 0 => Version {
+            major: v.major + 1,
+            minor: 0,
+            patch: 0,
+        },
+        2 => Version {
+            major: 0,
+            minor: v.minor + 1,
+            patch: 0,
+        },
+        _ if v.major > 0 => Version {
+            major: v.major + 1,
+            minor: 0,
+            patch: 0,
+        },
+        _ if v.minor > 0 => Version {
+            major: 0,
+            minor: v.minor + 1,
+            patch: 0,
+        },
+        _ => Version {
+            major: 0,
+            minor: 0,
+            patch: v.patch + 1,
+        },
     }
 }
 
@@ -106,7 +141,11 @@ impl std::fmt::Display for Version {
 
 #[cfg(test)]
 pub(crate) fn v(major: u32, minor: u32, patch: u32) -> Version {
-    Version { major, minor, patch }
+    Version {
+        major,
+        minor,
+        patch,
+    }
 }
 
 #[cfg(test)]
@@ -114,7 +153,11 @@ mod tests {
     use super::*;
 
     fn v(m: u32, n: u32, p: u32) -> Version {
-        Version { major: m, minor: n, patch: p }
+        Version {
+            major: m,
+            minor: n,
+            patch: p,
+        }
     }
 
     #[test]

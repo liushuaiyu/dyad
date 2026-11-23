@@ -18,7 +18,12 @@ fn ws_root() -> PathBuf {
 }
 
 fn example(p: &str) -> String {
-    ws_root().join("examples").join(p).to_str().unwrap().to_string()
+    ws_root()
+        .join("examples")
+        .join(p)
+        .to_str()
+        .unwrap()
+        .to_string()
 }
 
 fn run_backend(file: &str, backend: &str) -> (String, i32, String) {
@@ -38,7 +43,10 @@ fn assert_parity3(file: &str, expected: i32) {
     let (ao, acode, aerr) = run_backend(file, "interp");
     let (bo, bcode, _) = run_backend(file, "vm");
     let (no, ncode, nerr) = run_backend(file, "native");
-    assert_eq!(acode, expected, "{file} interp 退出码 {acode}，stderr: {aerr}");
+    assert_eq!(
+        acode, expected,
+        "{file} interp 退出码 {acode}，stderr: {aerr}"
+    );
     assert_eq!(ao, bo, "{file} interp/vm stdout 不一致");
     assert_eq!(acode, bcode, "{file} interp/vm 退出码不一致");
     assert_eq!(ao, no, "{file} interp/native stdout 不一致");
@@ -74,7 +82,11 @@ fn native_uncaught_error_parity() {
     let dir = std::env::temp_dir().join("dyad_native_backend_test");
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("uncaught_native.dyad");
-    std::fs::write(&f, "fn main() -> Result[Int, String]:\n    return Err(\"boom\")\n").unwrap();
+    std::fs::write(
+        &f,
+        "fn main() -> Result[Int, String]:\n    return Err(\"boom\")\n",
+    )
+    .unwrap();
     let a = run_backend(f.to_str().unwrap(), "interp");
     let n = run_backend(f.to_str().unwrap(), "native");
     assert_eq!(a.1, 1);
@@ -101,7 +113,11 @@ fn native_panic_message_parity() {
     let dir = std::env::temp_dir().join("dyad_native_backend_test");
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("oob_native.dyad");
-    std::fs::write(&f, "fn main():\n    let xs = [1, 2]\n    log.info(\"{xs[5]}\")\n").unwrap();
+    std::fs::write(
+        &f,
+        "fn main():\n    let xs = [1, 2]\n    log.info(\"{xs[5]}\")\n",
+    )
+    .unwrap();
     let a = run_backend(f.to_str().unwrap(), "interp");
     let n = run_backend(f.to_str().unwrap(), "native");
     assert_ne!(a.1, 0, "interp 应失败");

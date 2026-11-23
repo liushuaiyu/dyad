@@ -1,9 +1,12 @@
 //! .dyi 接口文件解析（语法规格：docs/接口文件_dyi_v0.md）
 //!
 //! .dyi 为机器生成的严格格式（缩进 4 空格、一条 fn 一行），故采用行式解析：
-//! - `py module <名>:` 块：模块级函数（fn 名可点分，如 `cuda.is_available`）
-//! - `py class <全名>:` 块：实例方法（首参 `self`）与类级接口（无 self）
+//! - `py module <名>:` / `std module <名>:` 块：模块级函数（fn 名可点分，如 `cuda.is_available`）
+//! - `py class <全名>:` / `std class <全名>:` 块：实例方法（首参 `self`）与类级接口（无 self）
 //! - fn 行：`fn 名(参数...) -> 类型 [throws]`；`throws` → 调用返回 Result[T, PyError]（决策 #19）
+//!
+//! py 前缀声明外部 Python 符号（实现不可见）；std 前缀声明内建符号（实现可见，
+//! 仅承担类型契约，见 docs/标准库_v1.md §6），经 [stdlib] 随编译器分发。
 //!
 //! [DyiRegistry] 供 checker（FFI 符号表）与 interp/vm（`as[T]()` 下转的类解析）共用。
 
@@ -21,6 +24,18 @@ pub enum DyiType {
     Map(Box<DyiType>, Box<DyiType>),
     /// T?
     Option(Box<DyiType>),
+    /// 元组 (A, B)（std 签名用，如 zip 的返回元素）
+    Tuple(Vec<DyiType>),
+    /// 函数类型 fn(T) -> U（std 签名用，如 List.map 的回调）
+    Fn {
+        params: Vec<DyiType>,
+        ret: Box<DyiType>,
+    },
+    /// 泛型具名类型 Result[T, E] / JoinError[E] / Server[S]（std 签名用）
+    Generic {
+        name: String,
+        args: Vec<DyiType>,
+    },
     /// 类引用（Tensor / Module 等，经 registry 短名解析）
     Named(String),
     /// 不透明 Py 句柄
@@ -39,6 +54,30 @@ impl DyiType {
             Self::List(t) => format!("List[{}]", t.display()),
             Self::Map(k, v) => format!("Map[{}, {}]", k.display(), v.display()),
             Self::Option(t) => format!("{}?", t.display()),
+            Self::Tuple(ts) => format!(
+                "({})",
+                ts.iter()
+                    .map(|t| t.display())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Fn { params, ret } => format!(
+                "fn({}) -> {}",
+                params
+                    .iter()
+                    .map(|t| t.display())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                ret.display()
+            ),
+            Self::Generic { name, args } => format!(
+                "{}[{}]",
+                name,
+                args.iter()
+                    .map(|t| t.display())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Self::Named(n) => n.clone(),
             Self::Py => "Py".into(),
         }
@@ -68,7 +107,9 @@ pub struct DyiFn {
 impl DyiFn {
     /// 实例方法判定：首参为无类型的 self
     pub fn has_self(&self) -> bool {
-        self.params.first().is_some_and(|p| p.ty.is_none() && p.name == "self")
+        self.params
+            .first()
+            .is_some_and(|p| p.ty.is_none() && p.name == "self")
     }
 
     /// self 之外的参数个数
@@ -140,43 +181,69 @@ fn finish_block(header: &str, fns: Vec<DyiFn>) -> DyiBlock {
     let name = it.next().unwrap_or("").to_string();
     match kind {
         "module" => DyiBlock::Module { module: name, fns },
-        _ => DyiBlock::Class { full_name: name, fns },
+        _ => DyiBlock::Class {
+            full_name: name,
+            fns,
+        },
     }
 }
 
 fn parse_header(line: &str, lineno: usize) -> Result<(&'static str, String), DyiError> {
-    let err = |m: &str| DyiError { line: lineno, message: m.into() };
+    let err = |m: &str| DyiError {
+        line: lineno,
+        message: m.into(),
+    };
     let (kind, rest) = if let Some(r) = line.strip_prefix("py module ") {
         ("module", r)
     } else if let Some(r) = line.strip_prefix("py class ") {
         ("class", r)
+    } else if let Some(r) = line.strip_prefix("std module ") {
+        // std 前缀：内建符号契约（docs/标准库_v1.md §6），块语义与 py 一致
+        ("module", r)
+    } else if let Some(r) = line.strip_prefix("std class ") {
+        ("class", r)
     } else {
-        return Err(err("块头应为 `py module <名>:` 或 `py class <名>:`"));
+        return Err(err(
+            "块头应为 `py module <名>:`、`py class <名>:`、`std module <名>:` 或 `std class <名>:`",
+        ));
     };
     let name = rest
         .strip_suffix(':')
         .ok_or_else(|| err("块头应以 `:` 结尾"))?
         .trim()
         .to_string();
-    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_') {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '.' || c == '_')
+    {
         return Err(err("块名应为点分标识符"));
     }
     Ok((kind, name))
 }
 
 fn parse_fn_line(line: &str, lineno: usize, header: &str) -> Result<DyiFn, DyiError> {
-    let err = |m: &str| DyiError { line: lineno, message: m.into() };
-    let body = line.strip_prefix("fn ").ok_or_else(|| err("块内应为一行 fn 声明"))?;
+    let err = |m: &str| DyiError {
+        line: lineno,
+        message: m.into(),
+    };
+    let body = line
+        .strip_prefix("fn ")
+        .ok_or_else(|| err("块内应为一行 fn 声明"))?;
     let (name, rest) = body
         .split_once('(')
         .ok_or_else(|| err("fn 声明缺少参数列表"))?;
     let name = name.trim().to_string();
-    let (params_src, rest) = rest
-        .split_once(')')
-        .ok_or_else(|| err("参数列表未闭合"))?;
+    // 参数列表闭括号：深度感知（参数类型可含嵌套括号，如 fn(T) -> U / List[(A, B)]）
+    let (params_src, rest) = match find_close(rest) {
+        Some((end, after)) => (&rest[..end], &rest[after..]),
+        None => return Err(err("参数列表未闭合")),
+    };
     // -> 类型 [throws]
     let rest = rest.trim();
-    let rest = rest.strip_prefix("->").ok_or_else(|| err("缺少 `-> 返回类型`"))?;
+    let rest = rest
+        .strip_prefix("->")
+        .ok_or_else(|| err("缺少 `-> 返回类型`"))?;
     let mut throws = false;
     let mut ret_src = rest.trim();
     if ret_src == "throws" || ret_src.ends_with(" throws") {
@@ -189,13 +256,17 @@ fn parse_fn_line(line: &str, lineno: usize, header: &str) -> Result<DyiFn, DyiEr
     let mut params = Vec::new();
     let params_src = params_src.trim();
     if !params_src.is_empty() {
-        for p in params_src.split(',') {
+        for p in split_top(params_src) {
             let p = p.trim();
             if p.is_empty() {
                 continue;
             }
             if p == "self" {
-                params.push(DyiParam { name: "self".into(), ty: None, default: None });
+                params.push(DyiParam {
+                    name: "self".into(),
+                    ty: None,
+                    default: None,
+                });
                 continue;
             }
             let (n, ty_src) = p.split_once(':').ok_or_else(|| err("参数缺少 `: 类型`"))?;
@@ -204,7 +275,11 @@ fn parse_fn_line(line: &str, lineno: usize, header: &str) -> Result<DyiFn, DyiEr
                 Some((t, d)) => (t.trim(), Some(d.trim().to_string())),
                 None => (ty_src.trim(), None),
             };
-            params.push(DyiParam { name: n, ty: Some(parse_type(ty_src, lineno)?), default });
+            params.push(DyiParam {
+                name: n,
+                ty: Some(parse_type(ty_src, lineno)?),
+                default,
+            });
         }
     }
 
@@ -214,13 +289,23 @@ fn parse_fn_line(line: &str, lineno: usize, header: &str) -> Result<DyiFn, DyiEr
         Some(("module", m)) => format!("{m}.{name}"),
         _ => name.clone(),
     };
-    Ok(DyiFn { name, full, params, ret, throws })
+    Ok(DyiFn {
+        name,
+        full,
+        params,
+        ret,
+        throws,
+    })
 }
 
-/// 类型串：Int/Float/Bool/String/Unit/Py/List[T]/Map[K,V]/T?/类短名
+/// 类型串：Int/Float/Bool/String/Unit/Py/List[T]/Map[K,V]/T?/(A, B)/fn(T) -> U/
+/// Result[T, E] 等泛型具名类型/类短名
 pub fn parse_type(src: &str, lineno: usize) -> Result<DyiType, DyiError> {
     let s = src.trim();
-    let err = |m: &str| DyiError { line: lineno, message: m.into() };
+    let err = |m: &str| DyiError {
+        line: lineno,
+        message: m.into(),
+    };
     if s.is_empty() {
         return Err(err("类型为空"));
     }
@@ -228,21 +313,79 @@ pub fn parse_type(src: &str, lineno: usize) -> Result<DyiType, DyiError> {
     if let Some(inner) = s.strip_suffix('?') {
         return Ok(DyiType::Option(Box::new(parse_type(inner, lineno)?)));
     }
-    // 泛型 List[T] / Map[K, V]
+    // fn(T, ...) -> R
+    if let Some(after_fn) = s.strip_prefix("fn") {
+        let after_fn = after_fn.trim_start();
+        if let Some(inner) = after_fn.strip_prefix('(') {
+            let (params_src, rest) = match find_close(inner) {
+                Some((end, after)) => (&inner[..end], &inner[after..]),
+                None => return Err(err("fn 类型参数列表未闭合")),
+            };
+            let ret_src = rest
+                .trim()
+                .strip_prefix("->")
+                .ok_or_else(|| err("fn 类型缺少 `-> 返回类型`"))?;
+            let params = split_top(params_src)
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| parse_type(p, lineno))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(DyiType::Fn {
+                params,
+                ret: Box::new(parse_type(ret_src, lineno)?),
+            });
+        }
+    }
+    // 元组 (A, B)
+    if let Some(inner) = s.strip_prefix('(') {
+        let (ts_src, rest) = match find_close(inner) {
+            Some((end, after)) => (&inner[..end], &inner[after..]),
+            None => return Err(err("元组类型未闭合")),
+        };
+        if !rest.trim().is_empty() {
+            return Err(err(&format!("元组类型后有多余内容 {rest}")));
+        }
+        let ts = split_top(ts_src)
+            .iter()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| parse_type(t, lineno))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(DyiType::Tuple(ts));
+    }
+    // 泛型 List[T] / Map[K, V] / Result[T, E] / Server[S] 等
     if let Some(args_src) = s.strip_suffix(']') {
         let (head, inner) = args_src
             .split_once('[')
             .ok_or_else(|| err("类型缺 `]` 闭合"))?;
         let head = head.trim();
-        let args: Vec<&str> = inner.split(',').map(|x| x.trim()).collect();
+        let args: Vec<&str> = split_top(inner);
+        let parse_args = || {
+            args.iter()
+                .map(|a| parse_type(a, lineno))
+                .collect::<Result<Vec<_>, _>>()
+        };
         return match head {
-            "List" if args.len() == 1 => {
-                Ok(DyiType::List(Box::new(parse_type(args[0], lineno)?)))
-            }
+            "List" if args.len() == 1 => Ok(DyiType::List(Box::new(parse_type(args[0], lineno)?))),
             "Map" if args.len() == 2 => Ok(DyiType::Map(
                 Box::new(parse_type(args[0], lineno)?),
                 Box::new(parse_type(args[1], lineno)?),
             )),
+            "Option" if args.len() == 1 => {
+                Ok(DyiType::Option(Box::new(parse_type(args[0], lineno)?)))
+            }
+            "List" => Err(err("List 应为 1 个类型参数")),
+            "Map" => Err(err("Map 应为 2 个类型参数")),
+            "Option" => Err(err("Option 应为 1 个类型参数")),
+            _ if !head.is_empty()
+                && head
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.') =>
+            {
+                Ok(DyiType::Generic {
+                    name: head.to_string(),
+                    args: parse_args()?,
+                })
+            }
             _ => Err(err(&format!("未知泛型类型 {s}"))),
         };
     }
@@ -254,13 +397,55 @@ pub fn parse_type(src: &str, lineno: usize) -> Result<DyiType, DyiError> {
         "Unit" => Ok(DyiType::Unit),
         "Py" => Ok(DyiType::Py),
         other => {
-            if other.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+            if other
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            {
                 Ok(DyiType::Named(other.to_string()))
             } else {
                 Err(err(&format!("非法类型 {other}")))
             }
         }
     }
+}
+
+/// 顶层逗号切分（深度感知：[] 与 () 内的逗号不切分）
+fn split_top(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in src.char_indices() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(&src[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&src[start..]);
+    out
+}
+
+/// 找与开头配对的闭括号（调用方的开括号已计入，depth 从 1 起）；
+/// 返回内容结束字节位置与闭括号后的位置。`[]` 与 `()` 均计入深度。
+fn find_close(src: &str) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    for (i, ch) in src.char_indices() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, i + ch.len_utf8()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 // ── 注册表：checker / interp / vm 共用 ─────────────────────
@@ -272,6 +457,19 @@ pub struct DyiRegistry {
 }
 
 impl DyiRegistry {
+    /// std.dyi 内建契约（随编译器分发，见 crates/syntax/std.dyi 与 docs/标准库_v1.md §6）。
+    /// checker 携带（LSP 悬停/补全、文档生成、契约一致性测试用）；
+    /// **不并入** FFI 注册表——`py` 前缀的 zero-dyi 宽容语义不受影响。
+    pub fn stdlib() -> &'static DyiRegistry {
+        static STD: std::sync::OnceLock<DyiRegistry> = std::sync::OnceLock::new();
+        STD.get_or_init(|| {
+            let file = parse_dyi(include_str!("../std.dyi")).expect("std.dyi 内建契约解析失败");
+            DyiRegistry {
+                files: vec![("<std.dyi>".into(), file)],
+            }
+        })
+    }
+
     pub fn load_dir(dir: &Path) -> Result<Self, String> {
         let mut reg = Self::default();
         let mut paths: Vec<_> = match std::fs::read_dir(dir) {
@@ -286,8 +484,7 @@ impl DyiRegistry {
         for p in paths {
             let src = std::fs::read_to_string(&p)
                 .map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
-            let file = parse_dyi(&src)
-                .map_err(|e| format!("解析 {} 失败: {e}", p.display()))?;
+            let file = parse_dyi(&src).map_err(|e| format!("解析 {} 失败: {e}", p.display()))?;
             reg.files.push((p.display().to_string(), file));
         }
         Ok(reg)
@@ -299,24 +496,32 @@ impl DyiRegistry {
 
     /// 模块函数查找：`torch.load` → module torch, fn load
     pub fn module_fn(&self, module: &str, fn_path: &[String]) -> Option<&DyiFn> {
-        self.files.iter().flat_map(|(_, f)| &f.blocks).find_map(|b| match b {
-            DyiBlock::Module { module: m, fns } if m == module => {
-                let joined = fn_path.join(".");
-                fns.iter().find(|f| f.name == joined)
-            }
-            _ => None,
-        })
+        self.files
+            .iter()
+            .flat_map(|(_, f)| &f.blocks)
+            .find_map(|b| match b {
+                DyiBlock::Module { module: m, fns } if m == module => {
+                    let joined = fn_path.join(".");
+                    fns.iter().find(|f| f.name == joined)
+                }
+                _ => None,
+            })
     }
 
     /// 类方法查找：类全名（torch.Tensor）或短名（Tensor）+ 方法名
     pub fn class_method(&self, class_name: &str, method: &str) -> Option<&DyiFn> {
-        let full = self.resolve_class(class_name).unwrap_or_else(|| class_name.to_string());
-        self.files.iter().flat_map(|(_, f)| &f.blocks).find_map(|b| match b {
-            DyiBlock::Class { full_name, fns } if *full_name == full => {
-                fns.iter().find(|f| f.name == method)
-            }
-            _ => None,
-        })
+        let full = self
+            .resolve_class(class_name)
+            .unwrap_or_else(|| class_name.to_string());
+        self.files
+            .iter()
+            .flat_map(|(_, f)| &f.blocks)
+            .find_map(|b| match b {
+                DyiBlock::Class { full_name, fns } if *full_name == full => {
+                    fns.iter().find(|f| f.name == method)
+                }
+                _ => None,
+            })
     }
 
     /// 短名 → 类全名（Tensor → torch.Tensor）；已在全名形式时原样返回
@@ -360,7 +565,13 @@ impl DyiRegistry {
         for (_, f) in &self.files {
             for b in &f.blocks {
                 if let DyiBlock::Class { full_name, .. } = b {
-                    out.push(full_name.rsplit('.').next().unwrap_or(full_name).to_string());
+                    out.push(
+                        full_name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(full_name)
+                            .to_string(),
+                    );
                 }
             }
         }

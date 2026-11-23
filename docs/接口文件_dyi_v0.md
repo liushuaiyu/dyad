@@ -14,8 +14,12 @@
 ```ebnf
 dyi_file     = { module_block | class_block } ;
 
-module_block = "py" "module" IDENT ":" NEWLINE INDENT { fn_sig } DEDENT ;
-class_block  = "py" "class" dotted_name ":" NEWLINE INDENT { fn_sig } DEDENT ;
+module_block = ( "py" | "std" ) "module" IDENT ":" NEWLINE INDENT { fn_sig } DEDENT ;
+class_block  = ( "py" | "std" ) "class" dotted_name ":" NEWLINE INDENT { fn_sig } DEDENT ;
+; std 前缀（2026-11-21，[标准库 v1 §6](标准库_v1.md)）：声明**内建**符号，实现可见，
+; 仅承担类型契约（checker 校验 / LSP 悬停补全 / 文档生成）；落点 crates/syntax/std.dyi，
+; 随编译器分发（DyiRegistry::stdlib()），不并入 FFI 注册表——zero-dyi 宽容语义不受影响。
+; std 契约的类型语言扩展：元组 (A, B)、函数 fn(T) -> U、泛型具名 Result[T, E]（类型变量单大写字母）。
 
 fn_sig       = fn_path "(" [ params ] ")" ["->" dyi_type] throws_flag NEWLINE ;
 fn_path      = IDENT { "." IDENT } ;          (* 类块内为方法名；模块块内允许 a.b 点路径 *)

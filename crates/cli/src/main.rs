@@ -4,10 +4,12 @@
 //!   dyad check <file.dyad>          人读输出（码 + 位置 + 消息 + 怎么改）
 //!   dyad check <file.dyad> --json   JSON 输出（供 AI Agent 程序化消费）
 //!   dyad run <file.dyad>            类型检查通过后执行 main()
-//!   dyad run <file.dyad> --backend vm|interp|native  选择执行后端（默认 interp）
+//!   dyad run <file.dyad> --backend vm|interp|native|wasm  选择执行后端（默认 interp）
+//!   dyad build [dir] --target wasm   解析依赖 + 全量检查后产出 .wasm 模块文件
 //!   dyad repl                       交互式求值（:quit 退出 / :reset 重置 / :help 帮助）
 //!   dyad fmt <file.dyad>            规范化格式并写回（已是规范格式则不动）
 //!   dyad fmt <file.dyad> --check    只检查不写回：未按规范格式则退出 1（CI 用）
+//!   dyad publish [dir]              发布到本地 registry：校验+检查+拷入+哈希 sidecar
 //!
 //! 退出码：0 = 通过 / main 正常返回；1 = 诊断错误或运行失败或未按规范格式；
 //!         main 内 exit(n) → n；2 = 用法错误
@@ -31,9 +33,14 @@ fn main() -> ExitCode {
             eprintln!("  dyad repl");
             eprintln!("  dyad fmt <file.dyad> [--check]");
             eprintln!("  dyad lsp                            启动语言服务器（stdio，编辑器用）");
-            eprintln!("  dyad new <name>                     创建项目骨架（dyad.toml + main.dyad）");
-            eprintln!("  dyad add <pkg>[@req] [--path DIR | --git URL]    添加依赖");
-            eprintln!("  dyad build [dir]                    解析依赖 + 全量检查（写 dyad.lock）");
+            eprintln!(
+                "  dyad new <name>                     创建项目骨架（dyad.toml + main.dyad）"
+            );
+            eprintln!("  dyad add <pkg>[@req] [--path DIR | --git URL [--tag TAG]]    添加依赖");
+            eprintln!(
+                "  dyad publish [dir]                  发布当前包到本地 registry（校验+哈希）"
+            );
+            eprintln!("  dyad build [dir] [--target wasm]    解析依赖 + 全量检查（写 dyad.lock）；--target wasm 额外产出 .wasm");
             ExitCode::from(2)
         }
         Err(CliError::Diagnostics(out)) => {
@@ -58,7 +65,12 @@ enum CliError {
 /// JSON 顶层信封：Agent 消费的稳定 schema
 /// 通过: {"ok":true,"file":"…","items":N,"diagnostics":[]}
 /// 失败: {"ok":false,"file":"…","diagnostics":[{code,severity,line,col,message,hint,notes},…]}
-fn json_envelope(ok: bool, path: &str, items: Option<usize>, diags: &[dyad_diagnostics::Diagnostic]) -> String {
+fn json_envelope(
+    ok: bool,
+    path: &str,
+    items: Option<usize>,
+    diags: &[dyad_diagnostics::Diagnostic],
+) -> String {
     let items_part = match items {
         Some(n) => format!("\"items\":{},", n),
         None => String::new(),
@@ -79,19 +91,23 @@ fn json_envelope(ok: bool, path: &str, items: Option<usize>, diags: &[dyad_diagn
 
 fn run(args: &[String]) -> Result<u8, CliError> {
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    // --backend vm|interp（仅 run 生效，v0 默认 interp 保持行为不变）
+    // --backend vm|interp|native|wasm（仅 run 生效，v0 默认 interp 保持行为不变）
     let mut backend = "interp";
     let mut filtered: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < strs.len() {
         if strs[i] == "--backend" {
             match strs.get(i + 1) {
-                Some(&b @ ("vm" | "interp" | "native")) => {
+                Some(&b @ ("vm" | "interp" | "native" | "wasm")) => {
                     backend = b;
                     i += 2;
                     continue;
                 }
-                _ => return Err(CliError::Usage("--backend 只接受 vm、interp 或 native".into())),
+                _ => {
+                    return Err(CliError::Usage(
+                        "--backend 只接受 vm、interp、native 或 wasm".into(),
+                    ))
+                }
             }
         }
         filtered.push(strs[i]);
@@ -102,20 +118,66 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         if filtered.len() != 2 {
             return Err(CliError::Usage("dyad new <name>".into()));
         }
-        return project::cmd_new(&filtered[1]).map_err(CliError::Runtime).map(|_| 0);
+        return project::cmd_new(&filtered[1])
+            .map_err(CliError::Runtime)
+            .map(|_| 0);
     }
     if filtered.first().copied() == Some("add") {
         if filtered.len() < 2 {
-            return Err(CliError::Usage("dyad add <pkg>[@req] [--path DIR | --git URL]".into()));
+            return Err(CliError::Usage(
+                "dyad add <pkg>[@req] [--path DIR | --git URL]".into(),
+            ));
         }
         let dir = std::path::PathBuf::from(".");
-        let mdir = project::find_manifest_dir(&dir)
-            .ok_or_else(|| CliError::Runtime("当前目录不在 dyad 项目内（未找到 dyad.toml）".into()))?;
-        return project::cmd_add(&mdir, &filtered[1..]).map_err(CliError::Runtime).map(|_| 0);
+        let mdir = project::find_manifest_dir(&dir).ok_or_else(|| {
+            CliError::Runtime("当前目录不在 dyad 项目内（未找到 dyad.toml）".into())
+        })?;
+        return project::cmd_add(&mdir, &filtered[1..])
+            .map_err(CliError::Runtime)
+            .map(|_| 0);
+    }
+    if filtered.first().copied() == Some("publish") {
+        // dyad publish [dir]：校验 + 检查 + 拷入本地 registry + 哈希 sidecar（docs/包管理_v0.md §4）
+        if filtered.len() > 2 {
+            return Err(CliError::Usage("dyad publish [dir]".into()));
+        }
+        let dir = filtered.get(1).copied().unwrap_or(".");
+        return project::cmd_publish(dir)
+            .map_err(CliError::Runtime)
+            .map(|_| 0);
     }
     if filtered.first().copied() == Some("build") {
-        let dir = std::path::PathBuf::from(filtered.get(1).copied().unwrap_or("."));
-        return build_project(&dir);
+        // dyad build [dir] [--target wasm]：默认仅检查；--target wasm 额外产出 .wasm
+        let mut dir: &str = ".";
+        let mut target_wasm = false;
+        let mut i = 1;
+        while i < filtered.len() {
+            match filtered.get(i) {
+                Some(&"--target") => match filtered.get(i + 1) {
+                    Some(&"wasm") => {
+                        target_wasm = true;
+                        i += 2;
+                    }
+                    Some(&other) => {
+                        return Err(CliError::Usage(format!(
+                            "--target 只接受 wasm（收到 {other}）"
+                        )))
+                    }
+                    None => return Err(CliError::Usage("--target 缺少值（只接受 wasm）".into())),
+                },
+                Some(&d) => {
+                    dir = d;
+                    i += 1;
+                }
+                None => break,
+            }
+        }
+        let dir = std::path::PathBuf::from(dir);
+        return if target_wasm {
+            build_wasm(&dir)
+        } else {
+            build_project(&dir)
+        };
     }
 
     let (cmd, path, json, check_only) = match filtered.as_slice() {
@@ -190,7 +252,11 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         let out = if json {
             json_envelope(false, path, None, &tdiags)
         } else {
-            tdiags.iter().map(|d| d.render()).collect::<Vec<_>>().join("\n")
+            tdiags
+                .iter()
+                .map(|d| d.render())
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         return Err(CliError::Diagnostics(out));
     }
@@ -199,7 +265,10 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         if json {
             println!("{}", json_envelope(true, path, Some(prog.items.len()), &[]));
         } else {
-            println!("OK {path}: 解析与类型检查通过（{} 个顶层声明）", prog.items.len());
+            println!(
+                "OK {path}: 解析与类型检查通过（{} 个顶层声明）",
+                prog.items.len()
+            );
         }
         return Ok(0);
     }
@@ -207,7 +276,11 @@ fn run(args: &[String]) -> Result<u8, CliError> {
 }
 
 /// 执行 main()，映射运行结果到进程退出码
-fn exec(prog: &Program, backend: &str, dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>) -> Result<u8, CliError> {
+fn exec(
+    prog: &Program,
+    backend: &str,
+    dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>,
+) -> Result<u8, CliError> {
     fn map_outcome(r: dyad_interp::RunOutcome) -> Result<u8, CliError> {
         match r {
             dyad_interp::RunOutcome::Done(_) => Ok(0),
@@ -231,6 +304,13 @@ fn exec(prog: &Program, backend: &str, dyi: std::rc::Rc<dyad_syntax::dyi::DyiReg
                 .map_err(CliError::Runtime)?;
             map_outcome(nb.run().map_err(CliError::Runtime)?)
         }
+        "wasm" => {
+            // RFC-0005：进程内 wasmtime 宿主——emit 模块 + JIT 编译后执行
+            let compiled = dyad_compiler::compile(prog).map_err(CliError::Runtime)?;
+            let mut wb = dyad_wasm::WasmBackend::new(std::rc::Rc::new(compiled), dyi)
+                .map_err(CliError::Runtime)?;
+            map_outcome(wb.run().map_err(CliError::Runtime)?)
+        }
         _ => {
             let mut it = dyad_interp::Interp::with_dyi(prog, dyi);
             map_outcome(it.run().map_err(CliError::Runtime)?)
@@ -247,15 +327,70 @@ fn build_project(dir: &std::path::Path) -> Result<u8, CliError> {
     let dyi = dyad_syntax::dyi::registry_for_source(&entry);
     let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
     if !tdiags.is_empty() {
-        let out = tdiags.iter().map(|d| d.render()).collect::<Vec<_>>().join("\n");
+        let out = tdiags
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+            .join("\n");
         return Err(CliError::Diagnostics(out));
     }
-    let deps: Vec<String> = p.pkgs.iter().map(|k| format!("{}@{}", k.name, k.version)).collect();
+    let deps: Vec<String> = p
+        .pkgs
+        .iter()
+        .map(|k| format!("{}@{}", k.name, k.version))
+        .collect();
     println!(
         "构建成功：{} 个依赖（{}）、{} 个顶层声明；dyad.lock 已就绪",
         p.pkgs.len(),
         deps.join(", "),
         p.program.items.len()
+    );
+    Ok(0)
+}
+
+/// `dyad build [dir] --target wasm`：检查通过后编译字节码并 emit wasm 模块，
+/// 产出 `<入口文件名>.wasm`（RFC-0005 第 2 步 MVP 产物形态）
+fn build_wasm(dir: &std::path::Path) -> Result<u8, CliError> {
+    let mdir = project::find_manifest_dir(dir)
+        .ok_or_else(|| CliError::Runtime("未找到 dyad.toml（dyad build [dir]）".into()))?;
+    let p = project::load_project(&mdir).map_err(CliError::Diagnostics)?;
+    let entry = mdir.join(&p.manifest.entry);
+    let dyi = dyad_syntax::dyi::registry_for_source(&entry);
+    let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
+    if !tdiags.is_empty() {
+        let out = tdiags
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(CliError::Diagnostics(out));
+    }
+    let compiled = std::rc::Rc::new(dyad_compiler::compile(&p.program).map_err(CliError::Runtime)?);
+    let n_fns = compiled.code_objects.len();
+    let emitted = dyad_wasm::emit_module(&compiled).map_err(CliError::Runtime)?;
+    let stem = entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .to_string();
+    let out_path = mdir.join(format!("{stem}.wasm"));
+    std::fs::write(&out_path, &emitted.wasm)
+        .map_err(|e| CliError::Runtime(format!("写入 {} 失败: {e}", out_path.display())))?;
+    println!(
+        "wasm 模块已产出：{}（{} 字节，{} 个函数导出）",
+        out_path.display(),
+        emitted.wasm.len(),
+        n_fns
+    );
+    println!(
+        "注意：模块依赖 dyad 宿主契约——{n_h} 个 \"dyad\" 前缀 host import + memory 导出；\n\
+         常量池镜像需宿主写入线性内存 0 号区（{f} 字节/条，共 {n} 条），主帧偏移 {off}。\n\
+         可经 WasmBackend（wasmtime 宿主）装载运行：dyad run {entry} --backend wasm",
+        n_h = emitted.used_helpers.len(),
+        f = 80,
+        n = emitted.consts.len(),
+        off = emitted.fb_off,
+        entry = entry.display(),
     );
     Ok(0)
 }
@@ -276,13 +411,20 @@ fn run_project(
         let out = if json {
             json_envelope(false, path, None, &tdiags)
         } else {
-            tdiags.iter().map(|d| d.render()).collect::<Vec<_>>().join("\n")
+            tdiags
+                .iter()
+                .map(|d| d.render())
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         return Err(CliError::Diagnostics(out));
     }
     if cmd == "check" {
         if json {
-            println!("{}", json_envelope(true, path, Some(p.program.items.len()), &[]));
+            println!(
+                "{}",
+                json_envelope(true, path, Some(p.program.items.len()), &[])
+            );
         } else {
             println!(
                 "OK {path}: 解析与类型检查通过（{} 个依赖、{} 个顶层声明）",

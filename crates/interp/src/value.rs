@@ -52,6 +52,30 @@ pub enum Value {
     /// Python FFI 不透明句柄（决策 #18）：use py.<模块> 导入的模块 / 类 / 对象
     /// （Rc 包装：pyo3 0.27 的 Py<T> 无条件 Clone 已移除，克隆走引用计数）
     PyHandle(std::rc::Rc<pyo3::Py<pyo3::PyAny>>) = 18,
+    /// http server（v1 仅 interp 后端，docs/标准库_v1.md §4；vm/wasm/native 遇到 → 明确错误）
+    HttpServer(Rc<RefCell<HttpServerState>>) = 19,
+    /// http client 响应（§4.4，interp/vm 双后端共享 helper；构造后不可变）
+    HttpResponse(Rc<HttpResponseState>) = 20,
+}
+
+/// http server 运行时状态：监听地址 + 注入 state + 已注册路由
+/// （路由 = (method, 路径模式, handler 值)；装配语义见标准库_v1.md §4.1）
+#[derive(Debug)]
+pub struct HttpServerState {
+    /// 构造时传入的 addr（形如 ":8000"；":0" → OS 分配端口，实际端口由 interp 记录）
+    pub addr: String,
+    /// Server(addr, state) 注入的 state 值（handler 的 state 形参）
+    pub state: Value,
+    /// 已注册路由：method（GET/POST/PUT/DELETE）、路径模式（":name" 为路径参数）、handler
+    pub routes: Vec<(String, String, Value)>,
+}
+
+/// http client 响应状态（§4.4）：状态码 + 原始响应体；
+/// status()/body()/json() 为只读访问器
+#[derive(Debug)]
+pub struct HttpResponseState {
+    pub status: u16,
+    pub body: String,
 }
 
 /// native 后端内联快路径使用的 tag 常量（与 Value 显式判别值一一对应）
@@ -75,6 +99,8 @@ pub mod tags {
     pub const SEMAPHORE: u64 = 16;
     pub const PERMIT: u64 = 17;
     pub const PY_HANDLE: u64 = 18;
+    pub const HTTP_SERVER: u64 = 19;
+    pub const HTTP_RESPONSE: u64 = 20;
 }
 
 /// 闭包：参数 + 单表达式体 + 定义时的作用域快照（仅可捕获不可变绑定，快照共享 Rc）
@@ -95,19 +121,35 @@ pub struct VmClosureVal {
 impl Value {
     /// 内建枚举变体便捷构造
     pub fn result_ok(v: Value) -> Value {
-        Value::EnumVariant { enum_name: "Result".into(), variant: "Ok".into(), payload: vec![v] }
+        Value::EnumVariant {
+            enum_name: "Result".into(),
+            variant: "Ok".into(),
+            payload: vec![v],
+        }
     }
 
     pub fn result_err(v: Value) -> Value {
-        Value::EnumVariant { enum_name: "Result".into(), variant: "Err".into(), payload: vec![v] }
+        Value::EnumVariant {
+            enum_name: "Result".into(),
+            variant: "Err".into(),
+            payload: vec![v],
+        }
     }
 
     pub fn option_some(v: Value) -> Value {
-        Value::EnumVariant { enum_name: "Option".into(), variant: "Some".into(), payload: vec![v] }
+        Value::EnumVariant {
+            enum_name: "Option".into(),
+            variant: "Some".into(),
+            payload: vec![v],
+        }
     }
 
     pub fn option_none() -> Value {
-        Value::EnumVariant { enum_name: "Option".into(), variant: "None".into(), payload: vec![] }
+        Value::EnumVariant {
+            enum_name: "Option".into(),
+            variant: "None".into(),
+            payload: vec![],
+        }
     }
 
     pub fn join_ok(v: Value) -> Value {
@@ -141,7 +183,9 @@ impl Value {
     /// 是否为 Result/Option 的"失败"侧（`?` 传播的判据）
     pub fn is_err_side(&self) -> bool {
         match self {
-            Value::EnumVariant { enum_name, variant, .. } => match enum_name.as_str() {
+            Value::EnumVariant {
+                enum_name, variant, ..
+            } => match enum_name.as_str() {
                 "Result" => variant == "Err",
                 "Option" => variant == "None",
                 "JoinError" => true,
@@ -154,7 +198,11 @@ impl Value {
     /// Result/Option 的载荷（Ok(v)/Some(v)）
     pub fn ok_payload(&self) -> Option<&Value> {
         match self {
-            Value::EnumVariant { enum_name, variant, payload } => match enum_name.as_str() {
+            Value::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+            } => match enum_name.as_str() {
                 "Result" if variant == "Ok" && payload.len() == 1 => payload.first(),
                 "Option" if variant == "Some" && payload.len() == 1 => payload.first(),
                 _ => None,
@@ -214,7 +262,9 @@ pub fn display(v: &Value) -> String {
                 .collect();
             format!("{name}({})", inner.join(", "))
         }
-        Value::EnumVariant { variant, payload, .. } => {
+        Value::EnumVariant {
+            variant, payload, ..
+        } => {
             if payload.is_empty() {
                 variant.clone()
             } else {
@@ -227,5 +277,7 @@ pub fn display(v: &Value) -> String {
         Value::Semaphore(n) => format!("Semaphore({n})"),
         Value::Permit => "<permit>".into(),
         Value::PyHandle(_) => crate::py::repr_display(v),
+        Value::HttpServer(_) => "<http server>".into(),
+        Value::HttpResponse(_) => "<http response>".into(),
     }
 }

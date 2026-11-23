@@ -4,8 +4,9 @@
 //! 依赖语义 = 拼接：依赖包顶层声明拼进主程序（拓扑序，依赖在前），checker/interp/VM 零改动。
 //!
 //! E 码：E_MANIFEST / E_LOCK / E_SEMVER / E_CONFLICT / E_CYCLE / E_MISSING /
-//!       E_USE_ITEM / E_DUP（§7，字符串消息呈现）
+//!       E_USE_ITEM / E_DUP / E_HASH / E_PUBLISH（§7，字符串消息呈现）
 
+pub mod hash;
 pub mod lock;
 pub mod manifest;
 pub mod registry;

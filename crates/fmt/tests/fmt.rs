@@ -19,7 +19,13 @@ fn assert_idempotent(src: &str) -> String {
 
 #[test]
 fn five_examples_idempotent() {
-    for name in ["main.dyad", "infer.dyad", "batch.dyad", "demo_api.dyad", "demo_batch.dyad"] {
+    for name in [
+        "main.dyad",
+        "infer.dyad",
+        "batch.dyad",
+        "demo_api.dyad",
+        "demo_batch.dyad",
+    ] {
         let src = std::fs::read_to_string(example(name))
             .unwrap_or_else(|e| panic!("读取 {name} 失败: {e}"));
         let out = assert_idempotent(&src);
@@ -30,7 +36,13 @@ fn five_examples_idempotent() {
 #[test]
 fn five_examples_ast_shape_stable() {
     // fmt 输出重解析后的 item 数与原文件一致（结构等价的粗粒度快照）
-    for name in ["main.dyad", "infer.dyad", "batch.dyad", "demo_api.dyad", "demo_batch.dyad"] {
+    for name in [
+        "main.dyad",
+        "infer.dyad",
+        "batch.dyad",
+        "demo_api.dyad",
+        "demo_batch.dyad",
+    ] {
         let src = std::fs::read_to_string(example(name)).unwrap();
         let out = format_source(&src).unwrap();
         let a = dyad_syntax::parse(&src).unwrap();
@@ -80,9 +92,7 @@ fn parens_grouped_recv_field() {
 
 #[test]
 fn spacing_canonicalization() {
-    let out = assert_idempotent(
-        "fn   f( x : Int , y:String ) -> Int :\n    return  x+y  *  2\n",
-    );
+    let out = assert_idempotent("fn   f( x : Int , y:String ) -> Int :\n    return  x+y  *  2\n");
     assert!(out.contains("fn f(x: Int, y: String) -> Int:"), "{out}");
     assert!(out.contains("return x + y * 2"), "{out}");
 }
@@ -123,7 +133,10 @@ fn f(x: Int) -> Int:
     return r
 ";
     let out = assert_idempotent(src);
-    assert!(out.contains("    let r = match x:\n        case Ok(n) => n"), "{out}");
+    assert!(
+        out.contains("    let r = match x:\n        case Ok(n) => n"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -173,7 +186,10 @@ enum E[T, E2]:
     let out = assert_idempotent(src);
     assert!(out.contains("## 请求体。"), "文档注释丢失: {out}");
     assert!(out.contains("## 名称。"), "字段文档丢失: {out}");
-    assert!(out.contains("name: String must len(1..=50) must fs.exists"), "{out}");
+    assert!(
+        out.contains("name: String must len(1..=50) must fs.exists"),
+        "{out}"
+    );
     assert!(out.contains("enum E[T, E2]:"), "{out}");
     assert!(out.contains("    A(Int)"), "{out}");
     // AST 中空 payload Vec 无法区分 `B()` 与 `B`，规范形式渲染为裸变体（语义等价）
@@ -218,9 +234,7 @@ fn blank_lines_between_items_canonical() {
 
 #[test]
 fn named_args_and_defaults() {
-    let out = assert_idempotent(
-        "fn f(a: Int = 1):\n    g(x: a, y: 2)\n",
-    );
+    let out = assert_idempotent("fn f(a: Int = 1):\n    g(x: a, y: 2)\n");
     assert!(out.contains("fn f(a: Int = 1):"), "{out}");
     assert!(out.contains("g(x: a, y: 2)"), "{out}");
 }
@@ -237,9 +251,7 @@ fn assign_ops_and_defer() {
 
 #[test]
 fn tuple_pattern_for_and_zip() {
-    let out = assert_idempotent(
-        "fn f():\n    for (a, b) in zip(xs, ys):\n        ok(a, b)\n",
-    );
+    let out = assert_idempotent("fn f():\n    for (a, b) in zip(xs, ys):\n        ok(a, b)\n");
     assert!(out.contains("for (a, b) in zip(xs, ys):"), "{out}");
 }
 
@@ -255,7 +267,10 @@ impl ApiError[Foo]:
         return \"x\"
 ";
     let out = assert_idempotent(src);
-    assert!(out.contains("impl From[PyError] for PipelineError:"), "{out}");
+    assert!(
+        out.contains("impl From[PyError] for PipelineError:"),
+        "{out}"
+    );
     assert!(out.contains("impl ApiError[Foo]:"), "{out}");
     assert!(out.contains("    fn message(self) -> String:"), "{out}");
 }
@@ -266,10 +281,16 @@ fn fn_param_and_ret_musts() {
     let out = assert_idempotent(
         "fn norm(n: Int must range(1..)) -> Int must range(0..=100):\n    return n * 2\n",
     );
-    assert!(out.contains("fn norm(n: Int must range(1..)) -> Int must range(0..=100):"), "{out}");
+    assert!(
+        out.contains("fn norm(n: Int must range(1..)) -> Int must range(0..=100):"),
+        "{out}"
+    );
     // 多约束参数与下一参数的逗号分隔
     let out = assert_idempotent(
         "fn tag(s: String must len(1..=10), n: Int must range(0..)) -> String:\n    return \"{s}-{n}\"\n",
     );
-    assert!(out.contains("fn tag(s: String must len(1..=10), n: Int must range(0..)) -> String:"), "{out}");
+    assert!(
+        out.contains("fn tag(s: String must len(1..=10), n: Int must range(0..)) -> String:"),
+        "{out}"
+    );
 }

@@ -44,7 +44,10 @@ fn selection_latency_report() {
         samples.push(t.elapsed().as_secs_f64() * 1e6);
     }
     let speed_us = samples.iter().cloned().fold(f64::INFINITY, f64::min);
-    println!("wasmtime JIT (opt speed)    {:>10.0} µs（5 轮取最小）", speed_us);
+    println!(
+        "wasmtime JIT (opt speed)    {:>10.0} µs（5 轮取最小）",
+        speed_us
+    );
     assert!(
         speed_us < 100_000.0,
         "wasmtime 编译延迟 {:.0}µs 超 100ms 红线（验收③）",

@@ -26,8 +26,15 @@
 //! （exec_frame_now）。被调帧由 VM 自管（defer/spawn/参数 must 语义零
 //! 分叉），线性内存无需调用栈区。
 //!
-//! 尚未覆盖（第 3 步）：defer 注册（RegisterDefer）、spawn（SpawnSeq/
-//! SpawnCall）、py FFI（PushPy/CallPy/AsPy）——emit 时明确报错。
+//! 第 3 步桥接（defer/spawn/py FFI）：RegisterDefer → h_register_defer
+//! （rt.defer_stack，fb 地址标识帧归属）；正常返回路径 defer 展开已内联在
+//! h_ret/h_ret_err（RET_FN/RET_ERR_FN），异常路径（-1/-2/-3 → status）补
+//! h_ret_err（err 侧边界）/h_abort_frame（Exit/Panic）收尾——逐点对齐 native
+//! blk_err/blk_exit/blk_panic；SpawnSeq/SpawnCall → h_spawn_seq/h_spawn_call
+//! （VM 调度器复用，join/join_timeout 经 CALL_METHOD → vm.call_method）；
+//! PushPy/CallPy/AsPy → h_push_py/h_call_py/h_as_py（py 交互由宿主侧 VM
+//! 统一承接）。defer 体执行经 rt.fptrs → wasm_fn_shim defer 分支（共享槽位
+//! 快照 + 写回，见 lib.rs）。
 
 use std::rc::Rc;
 
@@ -49,8 +56,8 @@ const PC_LOCAL: u32 = 4;
 
 // ── helper wasm 侧元数据 ──
 
-/// 第 2 步用到的 helper（下标即 h::* 常量；顺序 = import 注册序 = 模块函数下标序）
-const USED: [usize; 36] = [
+/// 第 2/3 步用到的 helper（下标即 h::* 常量；顺序 = import 注册序 = 模块函数下标序）
+const USED: [usize; 43] = [
     // 第 1 步 8 个
     h::BINOP,
     h::NEG,
@@ -92,6 +99,14 @@ const USED: [usize; 36] = [
     h::PUSH_FN,
     h::PUSH_BARE,
     h::MAKE_CLOSURE,
+    // 第 3 步：py FFI / spawn / defer / 异常收尾
+    h::PUSH_PY,
+    h::CALL_PY,
+    h::AS_PY,
+    h::SPAWN_SEQ,
+    h::SPAWN_CALL,
+    h::REGISTER_DEFER,
+    h::ABORT_FRAME,
 ];
 
 /// helper 真实参数个数（含 rt）——与 helpers.rs 各 `extern "C" fn` 定义逐一核对；
@@ -99,15 +114,50 @@ const USED: [usize; 36] = [
 /// OR_JUMP/AND_JUMP 是 3 参（native 侧传 4 参属 ABI 冗余寄存器，无害）
 fn real_args(idx: usize) -> usize {
     match idx {
-        h::BINOP | h::PUSH_CONST | h::PANIC_C | h::JIF | h::QUESTION | h::GUARD
-        | h::CHECK_INT | h::MAKE_RANGE | h::PANIC_SHOW | h::PUSH_FN | h::PUSH_BARE
-        | h::GET_FIELD | h::SET_FIELD | h::MAKE_LIST | h::MAKE_TUPLE => 4,
-        h::NEG | h::RET_FN | h::RET_ERR_FN | h::ITER_MAKE | h::OR_JUMP | h::AND_JUMP
-        | h::INDEX_GET | h::INDEX_SET => 3,
-        h::CALL_BUILTIN | h::MATCH_BARE | h::CALL | h::CALL_VALUE | h::CALL_METHOD
-        | h::MAKE_STRUCT | h::MAKE_VARIANT | h::STR_BUILD | h::MATCH_VARIANT
-        | h::MATCH_LITERAL | h::MATCH_TUPLE | h::ITER_NEXT | h::MAKE_CLOSURE => 5,
-        _ => unreachable!("第 2 步未用到的 helper：{}", idx),
+        h::BINOP
+        | h::PUSH_CONST
+        | h::PANIC_C
+        | h::JIF
+        | h::QUESTION
+        | h::GUARD
+        | h::CHECK_INT
+        | h::MAKE_RANGE
+        | h::PANIC_SHOW
+        | h::PUSH_FN
+        | h::PUSH_BARE
+        | h::GET_FIELD
+        | h::SET_FIELD
+        | h::MAKE_LIST
+        | h::MAKE_TUPLE
+        | h::PUSH_PY
+        | h::AS_PY
+        | h::SPAWN_CALL
+        | h::REGISTER_DEFER
+        | h::ABORT_FRAME => 4,
+        h::NEG
+        | h::RET_FN
+        | h::RET_ERR_FN
+        | h::ITER_MAKE
+        | h::OR_JUMP
+        | h::AND_JUMP
+        | h::INDEX_GET
+        | h::INDEX_SET
+        | h::SPAWN_SEQ => 3,
+        h::CALL_BUILTIN
+        | h::MATCH_BARE
+        | h::CALL
+        | h::CALL_VALUE
+        | h::CALL_METHOD
+        | h::MAKE_STRUCT
+        | h::MAKE_VARIANT
+        | h::STR_BUILD
+        | h::MATCH_VARIANT
+        | h::MATCH_LITERAL
+        | h::MATCH_TUPLE
+        | h::ITER_NEXT
+        | h::MAKE_CLOSURE
+        | h::CALL_PY => 5,
+        _ => unreachable!("未用到的 helper：{}", idx),
     }
 }
 
@@ -124,8 +174,8 @@ pub struct Emitted {
     pub used_helpers: Vec<usize>,
     /// 常量池 Value 表（Rt 装配用，映射对齐 lower.rs compile_all）
     pub consts: Vec<Value>,
-    /// 共享池（Rt 装配用；CallIndirect/CallMethod/MakeStruct/StrBuild/
-    /// MakeClosure 的 fields/闭包 captures 表）
+    /// 共享池（Rt 装配用；CallIndirect/CallMethod/CallPy/MakeStruct/StrBuild/
+    /// MakeClosure 的 fields/闭包 captures/named 表）
     pub tables: Vec<Vec<u32>>,
 }
 
@@ -199,6 +249,7 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
                     t.extend_from_slice(names);
                     Some(t)
                 }
+                Instr::CallPy { names, .. } => Some(names.clone()),
                 Instr::MakeStruct { fields, .. } => Some(fields.clone()),
                 Instr::StrBuild { lits, .. } => Some(lits.clone()),
                 Instr::MakeClosure { captures, .. } => {
@@ -372,7 +423,8 @@ fn tag_is(f: &mut Function, sp: u32, a: &SlotAddr, expect: u64) {
 // ── helper 调用与返回协议 ──
 
 /// helper 调用：fb 扩展 i64（零扩展，偏移 < 4GB）+ [sp] + 操作数 → Call → i64 落栈。
-/// sp 为 None 时不压（h_match_bare 只收静态槽下标 src，无栈指针参数）
+/// sp 为 None 时不压（h_match_bare/h_iter_next/h_panic_show 只收静态槽下标，
+/// 无栈指针参数）
 fn call_helper(f: &mut Function, sp: Option<u32>, fidx: u32, ops: &[i64]) {
     f.instruction(&I::LocalGet(0));
     f.instruction(&I::I64ExtendI32U);
@@ -385,8 +437,28 @@ fn call_helper(f: &mut Function, sp: Option<u32>, fidx: u32, ops: &[i64]) {
     f.instruction(&I::Call(fidx));
 }
 
-/// helper 返回协议（>=0 = 新 sp；-1 = err / -2 = Exit / -3 = Panic，见 helpers.rs）：
-/// 结果 i64 落栈 → res 暂存 → 逐码 br_if 出块 return，否则 sp = res
+/// helper 模块函数下标（import 注册序 = USED 位置）
+fn hidx(h_c: usize) -> u32 {
+    USED.iter()
+        .position(|&x| x == h_c)
+        .expect("helper 必须在 USED 表内") as u32
+}
+
+/// 异常收尾后返回（对齐 native blk_exit/blk_panic）：h_abort_frame 跑本帧
+/// defers + join_leftover（错误吞没）→ status 返回（2=Exit / 3=Panic）
+fn abort_return(f: &mut Function, sp: u32, status: i32) {
+    call_helper(f, Some(sp), hidx(h::ABORT_FRAME), &[0]); // mark 占位（helper 不读）
+    f.instruction(&I::Drop); // 恒返 0
+    f.instruction(&I::I32Const(status));
+    f.instruction(&I::Return);
+}
+
+/// helper 返回协议（>=0 = 新 sp；-1 = err 侧返回（*rt.ret 已写）/ -2 = Exit /
+/// -3 = Panic，见 helpers.rs）：结果 i64 落栈 → res 暂存 → 逐码 br_if 出块
+/// return，否则 sp = res
+/// - -1 → h_ret_err 边界收尾（defers/join/musts，对齐 native blk_err）→ status 1；
+///   ret_tail 失败（-2/-3）→ abort 收尾 status 3
+/// - -2/-3 → h_abort_frame 收尾 → status 2/3
 fn protocol(f: &mut Function, sp: u32, res: u32) {
     f.instruction(&I::LocalSet(res));
     for (neg, status) in [(-1i64, 1i32), (-2, 2), (-3, 3)] {
@@ -395,8 +467,20 @@ fn protocol(f: &mut Function, sp: u32, res: u32) {
         f.instruction(&I::I64Const(neg));
         f.instruction(&I::I64Ne);
         f.instruction(&I::BrIf(0)); // res != neg → 出块跳过 return
-        f.instruction(&I::I32Const(status));
-        f.instruction(&I::Return);
+        if neg == -1 {
+            call_helper(f, Some(sp), hidx(h::RET_ERR_FN), &[]);
+            f.instruction(&I::LocalSet(res));
+            f.instruction(&I::LocalGet(res));
+            f.instruction(&I::I64Eqz);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::Return);
+            f.instruction(&I::Else);
+            abort_return(f, sp, 3); // ret_tail 失败（-2/-3）→ 异常收尾
+            f.instruction(&I::End);
+        } else {
+            abort_return(f, sp, status);
+        }
         f.instruction(&I::End);
     }
     f.instruction(&I::LocalGet(res));
@@ -420,7 +504,7 @@ fn int_binop(f: &mut Function, sp: u32, res: u32, a: &SlotAddr, b: &SlotAddr, op
     f.instruction(&I::I32And);
     f.instruction(&I::I32Eqz);
     f.instruction(&I::BrIf(0)); // 非 Int → 跳出内层块落到 slow
-    // fast：payload 运算写回槽 a，sp -= VSZ（wrap 语义对齐 interp release）
+                                // fast：payload 运算写回槽 a，sp -= VSZ（wrap 语义对齐 interp release）
     load64(f, sp, a, 8);
     load64(f, sp, b, 8);
     match op {
@@ -433,7 +517,7 @@ fn int_binop(f: &mut Function, sp: u32, res: u32, a: &SlotAddr, b: &SlotAddr, op
     bump_sp(f, sp, -VSZ);
     f.instruction(&I::Br(1)); // fast 完成 → 跳出外层块
     f.instruction(&I::End); // 内层块结束 → slow 落点
-    // slow：h_binop（op 编码与 lower.rs 一致：0/1/2/3 = Add/Sub/Mul/Div）
+                            // slow：h_binop（op 编码与 lower.rs 一致：0/1/2/3 = Add/Sub/Mul/Div）
     call_helper(f, Some(sp), fidx, &[op]);
     protocol(f, sp, res);
     f.instruction(&I::End); // 外层块结束
@@ -451,7 +535,7 @@ fn emit_match_bare(f: &mut Function, sp: u32, slot: u16, name: u32, dst: u16, fi
     tag_is(f, sp, &src, tags::INT);
     f.instruction(&I::I32Eqz);
     f.instruction(&I::BrIf(0)); // 非 Int → 跳出内层块落到 slow
-    // fast：tag@0 + payload@8 直拷（栈序 [dst, src, load, store] ×2）
+                                // fast：tag@0 + payload@8 直拷（栈序 [dst, src, load, store] ×2）
     for off in [0u64, 8] {
         emit_addr(f, sp, &dst_a);
         emit_addr(f, sp, &src);
@@ -543,7 +627,7 @@ fn gen_branch(
     f.instruction(&I::I64Const(48));
     f.instruction(&I::I64ShrS);
     f.instruction(&I::LocalSet(res)); // 码
-    // 码 == 0 → sp = 新 sp，继续（Br(0) 退出本 If → 直线落到下条）
+                                      // 码 == 0 → sp = 新 sp，继续（Br(0) 退出本 If → 直线落到下条）
     f.instruction(&I::LocalGet(res));
     f.instruction(&I::I64Eqz);
     f.instruction(&I::If(BlockType::Empty));
@@ -565,16 +649,14 @@ fn gen_branch(
     f.instruction(&I::If(BlockType::Empty));
     emit_fail(f, nest + 3, pc, targets, fail2);
     f.instruction(&I::Else);
-    // 码 == 3 → Panic(status 3)；码 == 4 → Exit(status 2)
+    // 码 == 3 → abort 收尾 status 3（Panic）；码 == 4 → abort 收尾 status 2（Exit）
     f.instruction(&I::LocalGet(res));
     f.instruction(&I::I64Const(3));
     f.instruction(&I::I64Eq);
     f.instruction(&I::If(BlockType::Empty));
-    f.instruction(&I::I32Const(3));
-    f.instruction(&I::Return);
+    abort_return(f, sp, 3);
     f.instruction(&I::Else);
-    f.instruction(&I::I32Const(2));
-    f.instruction(&I::Return);
+    abort_return(f, sp, 2);
     f.instruction(&I::End);
     f.instruction(&I::End);
     f.instruction(&I::End);
@@ -589,16 +671,15 @@ fn emit_fn(obj: &CodeObj, consts: &[Const], tids: &[Option<u32>]) -> Result<Func
     if !matches!(obj.code.last(), Some(Instr::Ret | Instr::RetErr)) {
         return Err("wasm：code object 末尾缺少 Ret".into());
     }
-    let mut f = Function::new(vec![(1, ValType::I64), (2, ValType::I64), (1, ValType::I32)]);
+    let mut f = Function::new(vec![
+        (1, ValType::I64),
+        (2, ValType::I64),
+        (1, ValType::I32),
+    ]);
     let sp: u32 = 1; // local 0 = fb（参数）；1 = sp；2 = res；3 = res2；4 = pc
     let res: u32 = 2;
     let res2: u32 = 3;
-    let hidx_of = |h_c: usize| {
-        USED.iter()
-            .position(|&x| x == h_c)
-            .expect("helper 必须在 USED 表内") as u32
-    };
-    let binop_idx = hidx_of(h::BINOP);
+    let binop_idx = hidx(h::BINOP);
 
     // 跳转目标表（升序去重；强制含 0 作入口分发落点）
     let mut targets: Vec<u32> = vec![0];
@@ -634,10 +715,17 @@ fn emit_fn(obj: &CodeObj, consts: &[Const], tids: &[Option<u32>]) -> Result<Func
         f.instruction(&I::Block(BlockType::Empty));
         nest += 1;
     }
-    // 分发点：pc ∈ targets → br_table 路由（label j = targets[j]，default 0）
-    f.instruction(&I::LocalGet(PC_LOCAL));
-    let labels: Vec<u32> = (0..targets.len() as u32).collect();
-    f.instruction(&I::BrTable(std::borrow::Cow::Borrowed(&labels), 0));
+    // 分发点：pc ∈ targets → 比较阶梯路由（不能用 br_table：其操作数是
+    // 标签索引而非匹配值，pc=12 会索引越界走 default 错落 code_0 —— 唯一
+    // 能碰巧工作的是 pc<targets.len() 的值）。br_if j 从 $G 内层退出 j+1
+    // 个块 → 落点 code_{targets[j]}；兜底 br 0 → code_{t_0}
+    for (j, &t) in targets.iter().enumerate() {
+        f.instruction(&I::LocalGet(PC_LOCAL));
+        f.instruction(&I::I32Const(t as i32));
+        f.instruction(&I::I32Eq);
+        f.instruction(&I::BrIf(j as u32));
+    }
+    f.instruction(&I::Br(0));
     f.instruction(&I::End); // $G_{t_0} 收口 → 落点 code_{t_0}
     nest -= 1;
 
@@ -646,7 +734,9 @@ fn emit_fn(obj: &CodeObj, consts: &[Const], tids: &[Option<u32>]) -> Result<Func
         let t_start = targets[w] as usize;
         let t_end = targets.get(w + 1).map_or(len, |&x| x as usize);
         for p in t_start..t_end {
-            emit_instr(&mut f, obj, consts, tids, p, sp, res, res2, nest, &targets, &hidx_of, binop_idx)?;
+            emit_instr(
+                &mut f, obj, consts, tids, p, sp, res, res2, nest, &targets, binop_idx,
+            )?;
         }
         if w + 1 < targets.len() {
             f.instruction(&I::End); // $G_{t_{w+1}} 收口 → 落点 code_{t_{w+1}}
@@ -677,7 +767,6 @@ fn emit_instr(
     res2: u32,
     nest: u32,
     targets: &[u32],
-    hidx_of: &dyn Fn(usize) -> u32,
     binop_idx: u32,
 ) -> Result<(), String> {
     let instr = &obj.code[p];
@@ -689,7 +778,7 @@ fn emit_instr(
             let idx = *c;
             match &consts[idx as usize] {
                 Const::Str(_) | Const::Name(_) => {
-                    call_helper(f, Some(sp), hidx_of(h::PUSH_CONST), &[idx as i64]);
+                    call_helper(f, Some(sp), hidx(h::PUSH_CONST), &[idx as i64]);
                     protocol(f, sp, res);
                 }
                 // Bool 载荷仅 1 字节有定义（repr(u64) 枚举的填充字节未定），
@@ -713,7 +802,7 @@ fn emit_instr(
             bump_sp(f, sp, VSZ);
         }
         Instr::MatchBare { slot, name, dst } => {
-            emit_match_bare(f, sp, *slot, *name, *dst, hidx_of(h::MATCH_BARE));
+            emit_match_bare(f, sp, *slot, *name, *dst, hidx(h::MATCH_BARE));
         }
         Instr::PushLocal(s) => {
             copy_val(f, sp, &SlotAddr::Static(*s), &SlotAddr::Dyn(0));
@@ -752,14 +841,14 @@ fn emit_instr(
             tag_is(f, sp, &SlotAddr::Dyn(-VSZ), tags::INT);
             f.instruction(&I::I32Eqz);
             f.instruction(&I::BrIf(0)); // 非 Int → slow
-            // fast：0 - payload = 取负，写回槽位
+                                        // fast：0 - payload = 取负，写回槽位
             f.instruction(&I::I64Const(0));
             load64(f, sp, &SlotAddr::Dyn(-VSZ), 8);
             f.instruction(&I::I64Sub);
             store_tag_payload(f, sp, res, &SlotAddr::Dyn(-VSZ));
             f.instruction(&I::Br(1));
             f.instruction(&I::End);
-            call_helper(f, Some(sp), hidx_of(h::NEG), &[]);
+            call_helper(f, Some(sp), hidx(h::NEG), &[]);
             protocol(f, sp, res);
             f.instruction(&I::End);
         }
@@ -775,7 +864,7 @@ fn emit_instr(
             tag_is(f, sp, &SlotAddr::Dyn(-VSZ), tags::BOOL);
             f.instruction(&I::I32Eqz);
             f.instruction(&I::BrIf(0)); // 非 Bool → slow
-            // fast：先取载荷（addr 依赖未动的 sp）→ 弹 → 按 false/true 分流
+                                        // fast：先取载荷（addr 依赖未动的 sp）→ 弹 → 按 false/true 分流
             load64(f, sp, &SlotAddr::Dyn(-VSZ), 8);
             bump_sp(f, sp, -VSZ);
             f.instruction(&I::I64Eqz); // 1 = false
@@ -785,43 +874,82 @@ fn emit_instr(
             f.instruction(&I::Br(2)); // true → 退出 $done（If=0, $slow=1, $done=2）
             f.instruction(&I::End);
             f.instruction(&I::End); // $slow 收口 → slow 落点
-            call_helper(f, Some(sp), hidx_of(h::JIF), &[*guard as i64]);
+            call_helper(f, Some(sp), hidx(h::JIF), &[*guard as i64]);
             protocol(f, sp, res);
             f.instruction(&I::End); // $done
         }
         Instr::OrJump(t) | Instr::AndJump(t) => {
-            let hc = if matches!(instr, Instr::OrJump(_)) { h::OR_JUMP } else { h::AND_JUMP };
-            call_helper(f, Some(sp), hidx_of(hc), &[]);
-            gen_branch(f, sp, res, res2, nest, p, targets, Fail::Go(*t), Fail::Go(*t));
+            let hc = if matches!(instr, Instr::OrJump(_)) {
+                h::OR_JUMP
+            } else {
+                h::AND_JUMP
+            };
+            call_helper(f, Some(sp), hidx(hc), &[]);
+            gen_branch(
+                f,
+                sp,
+                res,
+                res2,
+                nest,
+                p,
+                targets,
+                Fail::Go(*t),
+                Fail::Go(*t),
+            );
         }
         Instr::Question { err_slot, epilogue } => {
-            call_helper(f, Some(sp), hidx_of(h::QUESTION), &[*err_slot as i64]);
-            gen_branch(f, sp, res, res2, nest, p, targets, Fail::Go(*epilogue), Fail::Go(*epilogue));
+            call_helper(f, Some(sp), hidx(h::QUESTION), &[*err_slot as i64]);
+            gen_branch(
+                f,
+                sp,
+                res,
+                res2,
+                nest,
+                p,
+                targets,
+                Fail::Go(*epilogue),
+                Fail::Go(*epilogue),
+            );
         }
         Instr::GuardPayload { slot, fail } => {
-            call_helper(f, Some(sp), hidx_of(h::GUARD), &[*slot as i64]);
-            gen_branch(f, sp, res, res2, nest, p, targets, Fail::Go(*fail), Fail::Go(*fail));
+            call_helper(f, Some(sp), hidx(h::GUARD), &[*slot as i64]);
+            gen_branch(
+                f,
+                sp,
+                res,
+                res2,
+                nest,
+                p,
+                targets,
+                Fail::Go(*fail),
+                Fail::Go(*fail),
+            );
         }
         Instr::CheckInt(c) => {
             // 码 1/2 按构造不可达（helper 只返 0 或 3）→ Ret0 兜底
-            call_helper(f, Some(sp), hidx_of(h::CHECK_INT), &[*c as i64]);
+            call_helper(f, Some(sp), hidx(h::CHECK_INT), &[*c as i64]);
             gen_branch(f, sp, res, res2, nest, p, targets, Fail::Ret0, Fail::Ret0);
         }
         Instr::MakeRange { inclusive } => {
-            call_helper(f, Some(sp), hidx_of(h::MAKE_RANGE), &[*inclusive as i64]);
+            call_helper(f, Some(sp), hidx(h::MAKE_RANGE), &[*inclusive as i64]);
             protocol(f, sp, res);
         }
         Instr::IterMake => {
-            call_helper(f, Some(sp), hidx_of(h::ITER_MAKE), &[]);
+            call_helper(f, Some(sp), hidx(h::ITER_MAKE), &[]);
             protocol(f, sp, res);
         }
-        Instr::IterNext { iter_slot, idx_slot, item_slot, done } => {
+        Instr::IterNext {
+            iter_slot,
+            idx_slot,
+            item_slot,
+            done,
+        } => {
             // h_iter_next(rt, fb, iter_slot, idx_slot, item_slot) 无 sp 参数
             // （槽位直读）；-3 = Panic；0 = 耗尽跳 done；1 = 继续（sp 不变）
             call_helper(
                 f,
                 None,
-                hidx_of(h::ITER_NEXT),
+                hidx(h::ITER_NEXT),
                 &[*iter_slot as i64, *idx_slot as i64, *item_slot as i64],
             );
             f.instruction(&I::LocalSet(res));
@@ -830,8 +958,7 @@ fn emit_instr(
             f.instruction(&I::I64Const(-3));
             f.instruction(&I::I64Ne);
             f.instruction(&I::BrIf(0));
-            f.instruction(&I::I32Const(3));
-            f.instruction(&I::Return);
+            abort_return(f, sp, 3); // -3 = Panic → abort 收尾后 status 3
             f.instruction(&I::End);
             f.instruction(&I::LocalGet(res));
             f.instruction(&I::I64Eqz); // res == 0（耗尽）→ 1
@@ -842,94 +969,172 @@ fn emit_instr(
         Instr::Call { code, argc } => {
             // 直接调用：h_call 做 arity 校验（文案对齐 VM）→ call_buf →
             // fptrs shim → 被调函数 VM 解释执行（混合模式）
-            call_helper(f, Some(sp), hidx_of(h::CALL), &[*code as i64, *argc as i64]);
+            call_helper(f, Some(sp), hidx(h::CALL), &[*code as i64, *argc as i64]);
             protocol(f, sp, res);
         }
         Instr::CallIndirect { argc, .. } => {
             let tid = tid_of(p)?;
-            call_helper(f, Some(sp), hidx_of(h::CALL_VALUE), &[*argc as i64, tid as i64]);
+            call_helper(
+                f,
+                Some(sp),
+                hidx(h::CALL_VALUE),
+                &[*argc as i64, tid as i64],
+            );
             protocol(f, sp, res);
         }
         Instr::CallMethod { argc, .. } => {
             let tid = tid_of(p)?;
-            call_helper(f, Some(sp), hidx_of(h::CALL_METHOD), &[*argc as i64, tid as i64]);
+            call_helper(
+                f,
+                Some(sp),
+                hidx(h::CALL_METHOD),
+                &[*argc as i64, tid as i64],
+            );
             protocol(f, sp, res);
         }
         Instr::MakeList(argc) => {
-            call_helper(f, Some(sp), hidx_of(h::MAKE_LIST), &[*argc as i64]);
+            call_helper(f, Some(sp), hidx(h::MAKE_LIST), &[*argc as i64]);
             protocol(f, sp, res);
         }
         Instr::MakeTuple(argc) => {
-            call_helper(f, Some(sp), hidx_of(h::MAKE_TUPLE), &[*argc as i64]);
+            call_helper(f, Some(sp), hidx(h::MAKE_TUPLE), &[*argc as i64]);
             protocol(f, sp, res);
         }
         Instr::MakeStruct { name, has_pos, .. } => {
             let tid = tid_of(p)?;
             let packed = pack32(tid, *has_pos as u32);
-            call_helper(f, Some(sp), hidx_of(h::MAKE_STRUCT), &[*name as i64, packed]);
+            call_helper(f, Some(sp), hidx(h::MAKE_STRUCT), &[*name as i64, packed]);
             protocol(f, sp, res);
         }
-        Instr::MakeVariant { enum_, variant, argc } => {
+        Instr::MakeVariant {
+            enum_,
+            variant,
+            argc,
+        } => {
             let packed = pack32(*enum_, *variant);
-            call_helper(f, Some(sp), hidx_of(h::MAKE_VARIANT), &[packed, *argc as i64]);
+            call_helper(f, Some(sp), hidx(h::MAKE_VARIANT), &[packed, *argc as i64]);
             protocol(f, sp, res);
         }
         Instr::StrBuild { n_interp, .. } => {
             let tid = tid_of(p)?;
-            call_helper(f, Some(sp), hidx_of(h::STR_BUILD), &[tid as i64, *n_interp as i64]);
+            call_helper(
+                f,
+                Some(sp),
+                hidx(h::STR_BUILD),
+                &[tid as i64, *n_interp as i64],
+            );
             protocol(f, sp, res);
         }
         Instr::GetField(n) => {
-            call_helper(f, Some(sp), hidx_of(h::GET_FIELD), &[*n as i64]);
+            call_helper(f, Some(sp), hidx(h::GET_FIELD), &[*n as i64]);
             protocol(f, sp, res);
         }
         Instr::SetField(n) => {
-            call_helper(f, Some(sp), hidx_of(h::SET_FIELD), &[*n as i64]);
+            call_helper(f, Some(sp), hidx(h::SET_FIELD), &[*n as i64]);
             protocol(f, sp, res);
         }
         Instr::IndexGet => {
-            call_helper(f, Some(sp), hidx_of(h::INDEX_GET), &[]);
+            call_helper(f, Some(sp), hidx(h::INDEX_GET), &[]);
             protocol(f, sp, res);
         }
         Instr::IndexSet => {
-            call_helper(f, Some(sp), hidx_of(h::INDEX_SET), &[]);
+            call_helper(f, Some(sp), hidx(h::INDEX_SET), &[]);
             protocol(f, sp, res);
         }
-        Instr::MatchVariant { slot, name, n, fail } => {
+        Instr::MatchVariant {
+            slot,
+            name,
+            n,
+            fail,
+        } => {
             let packed = pack32(*n as u32, *name); // 高位 n，低位 name（对齐 native）
-            call_helper(f, Some(sp), hidx_of(h::MATCH_VARIANT), &[*slot as i64, packed]);
-            gen_branch(f, sp, res, res2, nest, p, targets, Fail::Go(*fail), Fail::Go(*fail));
+            call_helper(f, Some(sp), hidx(h::MATCH_VARIANT), &[*slot as i64, packed]);
+            gen_branch(
+                f,
+                sp,
+                res,
+                res2,
+                nest,
+                p,
+                targets,
+                Fail::Go(*fail),
+                Fail::Go(*fail),
+            );
         }
         Instr::MatchLiteral { slot, lit, fail } => {
-            call_helper(f, Some(sp), hidx_of(h::MATCH_LITERAL), &[*slot as i64, *lit as i64]);
-            gen_branch(f, sp, res, res2, nest, p, targets, Fail::Go(*fail), Fail::Go(*fail));
+            call_helper(
+                f,
+                Some(sp),
+                hidx(h::MATCH_LITERAL),
+                &[*slot as i64, *lit as i64],
+            );
+            gen_branch(
+                f,
+                sp,
+                res,
+                res2,
+                nest,
+                p,
+                targets,
+                Fail::Go(*fail),
+                Fail::Go(*fail),
+            );
         }
         Instr::MatchTuple { slot, arity, fail } => {
-            call_helper(f, Some(sp), hidx_of(h::MATCH_TUPLE), &[*slot as i64, *arity as i64]);
-            gen_branch(f, sp, res, res2, nest, p, targets, Fail::Go(*fail), Fail::Go(*fail));
+            call_helper(
+                f,
+                Some(sp),
+                hidx(h::MATCH_TUPLE),
+                &[*slot as i64, *arity as i64],
+            );
+            gen_branch(
+                f,
+                sp,
+                res,
+                res2,
+                nest,
+                p,
+                targets,
+                Fail::Go(*fail),
+                Fail::Go(*fail),
+            );
         }
         Instr::PanicShow { slot, prefix } => {
             // h_panic_show(rt, fb, slot, prefix_c) 无 sp 参数（直读槽位）
-            call_helper(f, None, hidx_of(h::PANIC_SHOW), &[*slot as i64, *prefix as i64]);
+            call_helper(
+                f,
+                None,
+                hidx(h::PANIC_SHOW),
+                &[*slot as i64, *prefix as i64],
+            );
             protocol(f, sp, res);
         }
         Instr::PushFn(c) => {
-            call_helper(f, Some(sp), hidx_of(h::PUSH_FN), &[*c as i64]);
+            call_helper(f, Some(sp), hidx(h::PUSH_FN), &[*c as i64]);
             protocol(f, sp, res);
         }
         Instr::PushBare(k) => {
-            call_helper(f, Some(sp), hidx_of(h::PUSH_BARE), &[*k as i64]);
+            call_helper(f, Some(sp), hidx(h::PUSH_BARE), &[*k as i64]);
             protocol(f, sp, res);
         }
         Instr::MakeClosure { code, .. } => {
             let tid = tid_of(p)?;
-            call_helper(f, Some(sp), hidx_of(h::MAKE_CLOSURE), &[*code as i64, tid as i64]);
+            call_helper(
+                f,
+                Some(sp),
+                hidx(h::MAKE_CLOSURE),
+                &[*code as i64, tid as i64],
+            );
             protocol(f, sp, res);
         }
         Instr::Ret | Instr::RetErr => {
-            let hc = if matches!(instr, Instr::Ret) { h::RET_FN } else { h::RET_ERR_FN };
-            call_helper(f, Some(sp), hidx_of(hc), &[]);
-            // res == 0 → status；否则（-2/-3，对齐 native blk_panic）→ 3
+            let hc = if matches!(instr, Instr::Ret) {
+                h::RET_FN
+            } else {
+                h::RET_ERR_FN
+            };
+            call_helper(f, Some(sp), hidx(hc), &[]);
+            // res == 0 → status 0；否则（-2/-3，对齐 native blk_panic）→ abort 收尾 status 3
             f.instruction(&I::LocalSet(res));
             f.instruction(&I::LocalGet(res));
             f.instruction(&I::I64Eqz);
@@ -937,8 +1142,7 @@ fn emit_instr(
             f.instruction(&I::I32Const(0));
             f.instruction(&I::Return);
             f.instruction(&I::Else);
-            f.instruction(&I::I32Const(3));
-            f.instruction(&I::Return);
+            abort_return(f, sp, 3);
             f.instruction(&I::End);
             // 关键：spec 验证算法中 unreachable 不跨块边界传播——
             // `if{return}else{return} end` 之后的代码按"可达空栈"验证，
@@ -947,18 +1151,51 @@ fn emit_instr(
             f.instruction(&I::Unreachable);
         }
         Instr::CallBuiltin { path, argc } => {
-            call_helper(f, Some(sp), hidx_of(h::CALL_BUILTIN), &[*path as i64, *argc as i64]);
+            call_helper(
+                f,
+                Some(sp),
+                hidx(h::CALL_BUILTIN),
+                &[*path as i64, *argc as i64],
+            );
             protocol(f, sp, res);
         }
         Instr::Panic(c) => {
-            call_helper(f, Some(sp), hidx_of(h::PANIC_C), &[*c as i64]);
+            call_helper(f, Some(sp), hidx(h::PANIC_C), &[*c as i64]);
             protocol(f, sp, res);
         }
-        Instr::PushPy(_) | Instr::CallPy { .. } | Instr::AsPy { .. }
-        | Instr::SpawnSeq | Instr::SpawnCall { .. } | Instr::RegisterDefer(_) => {
-            return Err(format!(
-                "wasm 第 2 步尚未支持 {instr:?}（defer/spawn/py FFI 第 3 步接入，指令下标 {p}）"
-            ));
+        Instr::PushPy(c) => {
+            // use py.<模块>：模块句柄入栈（宿主侧 VM py_module 承接导入）
+            call_helper(f, Some(sp), hidx(h::PUSH_PY), &[*c as i64]);
+            protocol(f, sp, res);
+        }
+        Instr::CallPy { path, argc, .. } => {
+            // py 前缀调用：栈序 [pos(argc)…, named(names)…]；异常 → Err(PyError)
+            // err 侧返回（protocol -1 → h_ret_err 边界收尾）
+            let tid = tid_of(p)?;
+            let packed = pack32(*argc as u32, *path);
+            call_helper(f, Some(sp), hidx(h::CALL_PY), &[packed, tid as i64]);
+            protocol(f, sp, res);
+        }
+        Instr::AsPy { class } => {
+            // x.as[T]()：Py 句柄 isinstance 下转 / 非句柄回落方法分派
+            call_helper(f, Some(sp), hidx(h::AS_PY), &[*class as i64]);
+            protocol(f, sp, res);
+        }
+        Instr::SpawnSeq => {
+            // 栈顶闭包 → 绿色线程任务（VM 调度器复用）；其他值 → Task(值)
+            call_helper(f, Some(sp), hidx(h::SPAWN_SEQ), &[]);
+            protocol(f, sp, res);
+        }
+        Instr::SpawnCall { argc } => {
+            // 栈 callee + argc 实参 → 绿色线程任务（参数 spawn 点求值 + 校验）
+            call_helper(f, Some(sp), hidx(h::SPAWN_CALL), &[*argc as i64]);
+            protocol(f, sp, res);
+        }
+        Instr::RegisterDefer(d) => {
+            // 无栈效应（helper 恒返 0）：defer code object 归属本帧（fb 地址），
+            // LIFO 于函数边界/异常收尾执行（h_ret/h_ret_err/h_abort_frame）
+            call_helper(f, Some(sp), hidx(h::REGISTER_DEFER), &[*d as i64]);
+            f.instruction(&I::Drop);
         }
     }
     Ok(())
@@ -975,7 +1212,7 @@ fn cmp_inner(f: &mut Function, sp: u32, res: u32, k: u8, binop_idx: u32) {
     f.instruction(&I::I32And);
     f.instruction(&I::I32Eqz);
     f.instruction(&I::BrIf(0)); // 非 Int → slow
-    // fast：payload 比较 → i32 → 载荷 i64 写回槽 a（先取再弹：addr 依赖 sp）
+                                // fast：payload 比较 → i32 → 载荷 i64 写回槽 a（先取再弹：addr 依赖 sp）
     load64(f, sp, &a, 8);
     load64(f, sp, &b, 8);
     match k {
@@ -986,18 +1223,20 @@ fn cmp_inner(f: &mut Function, sp: u32, res: u32, k: u8, binop_idx: u32) {
             f.instruction(&I::I64Ne);
         }
         _ => {
-            // 序比较经 f64（对齐 native/interp 数值比较语义）
-            f.instruction(&I::F64ConvertI64S);
-            f.instruction(&I::F64ConvertI64S);
+            // 序比较 = i64 有符号比较（对齐 native apply_binop 的 Int 语义）
             match k {
-                2 => f.instruction(&I::F64Lt),
-                3 => f.instruction(&I::F64Le),
-                4 => f.instruction(&I::F64Gt),
-                _ => f.instruction(&I::F64Ge),
+                2 => f.instruction(&I::I64LtS),
+                3 => f.instruction(&I::I64LeS),
+                4 => f.instruction(&I::I64GtS),
+                _ => f.instruction(&I::I64GeS),
             };
         }
     };
-    store_addr(f, sp, &a, 8, &I::I64ExtendI32U);
+    // 比较结果 i32（栈顶）→ i64 借 res 中转，再按 [addr, value] 栈序写回
+    // （store_tag_payload 同款模式；store_addr 的 val 参数语义 = addr 之后压入新值）
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalSet(res));
+    store_addr(f, sp, &a, 8, &I::LocalGet(res));
     store_addr(f, sp, &a, 0, &I::I64Const(tags::BOOL as i64));
     bump_sp(f, sp, -VSZ);
     f.instruction(&I::Br(1));

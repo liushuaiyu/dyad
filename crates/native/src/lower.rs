@@ -84,12 +84,8 @@ pub fn buf_sizes(prog: &CompiledProgram) -> Vec<usize> {
                     Instr::CallIndirect { argc, names } | Instr::CallMethod { argc, names, .. } => {
                         1 - (1 + *argc as i64 + names.len() as i64)
                     }
-                    Instr::CallPy { argc, names, .. } => {
-                        1 - (*argc as i64 + names.len() as i64)
-                    }
-                    Instr::CallBuiltin { argc, .. } | Instr::SpawnCall { argc } => {
-                        1 - *argc as i64
-                    }
+                    Instr::CallPy { argc, names, .. } => 1 - (*argc as i64 + names.len() as i64),
+                    Instr::CallBuiltin { argc, .. } | Instr::SpawnCall { argc } => 1 - *argc as i64,
                     Instr::MakeStruct { fields, .. } => 1 - fields.len() as i64,
                     Instr::MakeVariant { argc, .. } => 1 - *argc as i64,
                     Instr::StrBuild { n_interp, .. } => 1 - *n_interp as i64,
@@ -144,8 +140,9 @@ pub fn compile_all(prog: &Rc<CompiledProgram>) -> Result<Compiled, String> {
         .collect();
 
     // 中端优化：默认 None 无 GVN/LICM，循环每次迭代重载局部槽——热循环差距明显
-    let mut jb = JITBuilder::with_flags(&[("opt_level", "speed")], Box::new(default_libcall_names()))
-        .map_err(|e| e.to_string())?;
+    let mut jb =
+        JITBuilder::with_flags(&[("opt_level", "speed")], Box::new(default_libcall_names()))
+            .map_err(|e| e.to_string())?;
     let addrs = helper_addrs();
     for (i, name) in h::NAMES.iter().enumerate() {
         jb.symbol(*name, addrs[i] as *const u8);
@@ -205,15 +202,13 @@ pub fn compile_all(prog: &Rc<CompiledProgram>) -> Result<Compiled, String> {
         for (ip, instr) in code.code.iter().enumerate() {
             let t: Vec<u32> = match instr {
                 Instr::CallIndirect { names, .. } => names.clone(),
-                Instr::CallMethod { name, names, .. } => {
-                    std::iter::once(*name).chain(names.iter().copied()).collect()
-                }
+                Instr::CallMethod { name, names, .. } => std::iter::once(*name)
+                    .chain(names.iter().copied())
+                    .collect(),
                 Instr::CallPy { names, .. } => names.clone(),
                 Instr::MakeStruct { fields, .. } => fields.clone(),
                 Instr::StrBuild { lits, .. } => lits.clone(),
-                Instr::MakeClosure { captures, .. } => {
-                    captures.iter().map(|&s| s as u32).collect()
-                }
+                Instr::MakeClosure { captures, .. } => captures.iter().map(|&s| s as u32).collect(),
                 _ => continue,
             };
             let tid = match tables.iter().position(|x| *x == t) {
@@ -232,7 +227,15 @@ pub fn compile_all(prog: &Rc<CompiledProgram>) -> Result<Compiled, String> {
         ctx.func.name = UserFuncName::user(0, idx as u32);
         ctx.func.signature = fn_sig.clone();
         let mut fbc = FunctionBuilderContext::new();
-        lower_fn(&mut module, &mut ctx, &mut fbc, code, &prog.consts, &hids, &tids[idx])?;
+        lower_fn(
+            &mut module,
+            &mut ctx,
+            &mut fbc,
+            code,
+            &prog.consts,
+            &hids,
+            &tids[idx],
+        )?;
         module
             .define_function(fids[idx], &mut ctx)
             .map_err(|e| e.to_string())?;
@@ -244,7 +247,12 @@ pub fn compile_all(prog: &Rc<CompiledProgram>) -> Result<Compiled, String> {
         .map(|&fid| module.get_finalized_function(fid) as usize)
         .collect();
 
-    Ok(Compiled { fptrs, consts, tables, jit: module })
+    Ok(Compiled {
+        fptrs,
+        consts,
+        tables,
+        jit: module,
+    })
 }
 
 /// MVP 限制校验（第 3 步已全量放开指令）：仅参数级 must 仍在编译期拦截
@@ -394,9 +402,7 @@ fn lower_fn(
     // 三个收尾块：err 侧先跑 defers/join/ret-musts（h_ret_err），exit/panic 帧
     // 展开 defers/join（h_abort_frame，对齐 VM unwind_to）
     b.switch_to_block(blk_err);
-    let call = b
-        .ins()
-        .call(helpers[h::RET_ERR_FN], &[rt_v, fbp, sp0, sp0]);
+    let call = b.ins().call(helpers[h::RET_ERR_FN], &[rt_v, fbp, sp0, sp0]);
     let res = b.inst_results(call)[0];
     let ok = b.ins().icmp_imm(IntCC::Equal, res, 0);
     let err_fail = b.create_block();
@@ -435,23 +441,21 @@ fn lower_fn(
                 // 非堆（Int/Float/Bool/Duration）内联位拷贝快路径
                 if matches!(consts[*c as usize], Const::Str(_) | Const::Name(_)) {
                     let cv = b.ins().iconst(types::I64, *c as i64);
-                    let call = b
-                        .ins()
-                        .call(helpers[h::PUSH_CONST], &[rt_v, fbp, spv, cv]);
+                    let call = b.ins().call(helpers[h::PUSH_CONST], &[rt_v, fbp, spv, cv]);
                     let res = b.inst_results(call)[0];
                     protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
                 } else {
                     let cp = b.ins().load(types::I64, memf(), rt_v, RT_CONSTS_PTR_OFF);
                     let src = b.ins().iadd_imm(cp, *c as i64 * VSZ);
-                    let dst = slot_addr(&mut b,fbp, spv, 0);
-                    copy_val(&mut b,src, dst);
+                    let dst = slot_addr(&mut b, fbp, spv, 0);
+                    copy_val(&mut b, src, dst);
                     let nsp = b.ins().iadd_imm(spv, VSZ);
                     b.def_var(sp, nsp);
                     b.ins().jump(next!(i), &[]);
                 }
             }
             Instr::PushUnit => {
-                let a = slot_addr(&mut b,fbp, spv, 0);
+                let a = slot_addr(&mut b, fbp, spv, 0);
                 let tag = b.ins().iconst(types::I64, tags::UNIT as i64);
                 let zero = b.ins().iconst(types::I64, 0);
                 b.ins().store(memf(), tag, a, 0);
@@ -461,17 +465,17 @@ fn lower_fn(
                 b.ins().jump(next!(i), &[]);
             }
             Instr::PushLocal(s) => {
-                let src = local_addr(&mut b,fbp, *s as i64 * VSZ);
-                let dst = slot_addr(&mut b,fbp, spv, 0);
-                copy_val(&mut b,src, dst);
+                let src = local_addr(&mut b, fbp, *s as i64 * VSZ);
+                let dst = slot_addr(&mut b, fbp, spv, 0);
+                copy_val(&mut b, src, dst);
                 let nsp = b.ins().iadd_imm(spv, VSZ);
                 b.def_var(sp, nsp);
                 b.ins().jump(next!(i), &[]);
             }
             Instr::StoreLocal(s) => {
-                let src = slot_addr(&mut b,fbp, spv, -VSZ);
-                let dst = local_addr(&mut b,fbp, *s as i64 * VSZ);
-                copy_val(&mut b,src, dst);
+                let src = slot_addr(&mut b, fbp, spv, -VSZ);
+                let dst = local_addr(&mut b, fbp, *s as i64 * VSZ);
+                copy_val(&mut b, src, dst);
                 let nsp = b.ins().iadd_imm(spv, -VSZ);
                 b.def_var(sp, nsp);
                 b.ins().jump(next!(i), &[]);
@@ -482,9 +486,9 @@ fn lower_fn(
                 b.ins().jump(next!(i), &[]);
             }
             Instr::Dup => {
-                let src = slot_addr(&mut b,fbp, spv, -VSZ);
-                let dst = slot_addr(&mut b,fbp, spv, 0);
-                copy_val(&mut b,src, dst);
+                let src = slot_addr(&mut b, fbp, spv, -VSZ);
+                let dst = slot_addr(&mut b, fbp, spv, 0);
+                copy_val(&mut b, src, dst);
                 let nsp = b.ins().iadd_imm(spv, VSZ);
                 b.def_var(sp, nsp);
                 b.ins().jump(next!(i), &[]);
@@ -496,9 +500,9 @@ fn lower_fn(
                     Instr::Mul => 2,
                     _ => 3,
                 };
-                let a = slot_addr(&mut b,fbp, spv, -2 * VSZ);
-                let bb = slot_addr(&mut b,fbp, spv, -VSZ);
-                let ok = both_int(&mut b,a, bb);
+                let a = slot_addr(&mut b, fbp, spv, -2 * VSZ);
+                let bb = slot_addr(&mut b, fbp, spv, -VSZ);
+                let ok = both_int(&mut b, a, bb);
                 let fast = b.create_block();
                 let slow = b.create_block();
                 b.ins().brif(ok, fast, &[], slow, &[]);
@@ -523,10 +527,10 @@ fn lower_fn(
                 let opv = b.ins().iconst(types::I64, op);
                 let call = b.ins().call(helpers[h::BINOP], &[rt_v, fbp, spv, opv]);
                 let res = b.inst_results(call)[0];
-                protocol(&mut b,sp, res, next!(i), blk_err, blk_exit, blk_panic);
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::Neg => {
-                let a = slot_addr(&mut b,fbp, spv, -VSZ);
+                let a = slot_addr(&mut b, fbp, spv, -VSZ);
                 let ta = b.ins().load(types::I64, memf(), a, 0);
                 let ok = b.ins().icmp_imm(IntCC::Equal, ta, tags::INT as i64);
                 let fast = b.create_block();
@@ -542,12 +546,12 @@ fn lower_fn(
                 b.switch_to_block(slow);
                 let call = b.ins().call(helpers[h::NEG], &[rt_v, fbp, spv]);
                 let res = b.inst_results(call)[0];
-                protocol(&mut b,sp, res, next!(i), blk_err, blk_exit, blk_panic);
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::Cmp(k) => {
-                let a = slot_addr(&mut b,fbp, spv, -2 * VSZ);
-                let bb = slot_addr(&mut b,fbp, spv, -VSZ);
-                let ok = both_int(&mut b,a, bb);
+                let a = slot_addr(&mut b, fbp, spv, -2 * VSZ);
+                let bb = slot_addr(&mut b, fbp, spv, -VSZ);
+                let ok = both_int(&mut b, a, bb);
                 let fast = b.create_block();
                 let slow = b.create_block();
                 b.ins().brif(ok, fast, &[], slow, &[]);
@@ -558,7 +562,11 @@ fn lower_fn(
                 // Lt..Ge：对齐 interp 的 f64 数值比较（numeric 转换）
                 let cond = if *k <= 1 {
                     b.ins().icmp(
-                        if *k == 0 { IntCC::Equal } else { IntCC::NotEqual },
+                        if *k == 0 {
+                            IntCC::Equal
+                        } else {
+                            IntCC::NotEqual
+                        },
                         pa,
                         pb,
                     )
@@ -586,13 +594,13 @@ fn lower_fn(
                 let opv = b.ins().iconst(types::I64, 4 + *k as i64);
                 let call = b.ins().call(helpers[h::BINOP], &[rt_v, fbp, spv, opv]);
                 let res = b.inst_results(call)[0];
-                protocol(&mut b,sp, res, next!(i), blk_err, blk_exit, blk_panic);
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::Jump(t) => {
                 b.ins().jump(blocks[*t as usize], &[]);
             }
             Instr::JumpIfFalse { target, guard } => {
-                let a = slot_addr(&mut b,fbp, spv, -VSZ);
+                let a = slot_addr(&mut b, fbp, spv, -VSZ);
                 let ta = b.ins().load(types::I64, memf(), a, 0);
                 let isb = b.ins().icmp_imm(IntCC::Equal, ta, tags::BOOL as i64);
                 let blk_bool = b.create_block();
@@ -604,26 +612,32 @@ fn lower_fn(
                 let zero = b.ins().icmp_imm(IntCC::Equal, pay, 0);
                 let nsp = b.ins().iadd_imm(spv, -VSZ);
                 b.def_var(sp, nsp);
-                b.ins().brif(zero, blocks[*target as usize], &[], next!(i), &[]);
+                b.ins()
+                    .brif(zero, blocks[*target as usize], &[], next!(i), &[]);
                 // 非 Bool → helper panic（VM 同文案）；按统一协议生成
                 b.switch_to_block(blk_slow);
                 let g = b.ins().iconst(types::I64, *guard as i64);
                 let call = b.ins().call(helpers[h::JIF], &[rt_v, fbp, spv, g]);
                 let res = b.inst_results(call)[0];
-                protocol(&mut b,sp, res, next!(i), blk_err, blk_exit, blk_panic);
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::MakeRange { inclusive } => {
                 let inc = b.ins().iconst(types::I64, *inclusive as i64);
                 let call = b.ins().call(helpers[h::MAKE_RANGE], &[rt_v, fbp, spv, inc]);
                 let res = b.inst_results(call)[0];
-                protocol(&mut b,sp, res, next!(i), blk_err, blk_exit, blk_panic);
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::IterMake => {
                 let call = b.ins().call(helpers[h::ITER_MAKE], &[rt_v, fbp, spv]);
                 let res = b.inst_results(call)[0];
-                protocol(&mut b,sp, res, next!(i), blk_err, blk_exit, blk_panic);
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
-            Instr::IterNext { iter_slot, idx_slot, item_slot, done } => {
+            Instr::IterNext {
+                iter_slot,
+                idx_slot,
+                item_slot,
+                done,
+            } => {
                 let is = b.ins().iconst(types::I64, *iter_slot as i64);
                 let xs = b.ins().iconst(types::I64, *idx_slot as i64);
                 let ms = b.ins().iconst(types::I64, *item_slot as i64);
@@ -638,7 +652,8 @@ fn lower_fn(
                 b.ins().brif(e3, blk_panic, &[], b1, &[]);
                 b.switch_to_block(b1);
                 let exhausted = b.ins().icmp_imm(IntCC::Equal, res, 0);
-                b.ins().brif(exhausted, blocks[*done as usize], &[], nx, &[]);
+                b.ins()
+                    .brif(exhausted, blocks[*done as usize], &[], nx, &[]);
             }
             Instr::MatchBare { slot, name, dst } => {
                 // let 绑定：读 src 局部槽 → 绑定 dst（无栈效应）
@@ -661,9 +676,7 @@ fn lower_fn(
                 let s = b.ins().iconst(types::I64, *slot as i64);
                 let nc = b.ins().iconst(types::I64, *name as i64);
                 let d = b.ins().iconst(types::I64, *dst as i64);
-                let call =
-                    b.ins()
-                        .call(helpers[h::MATCH_BARE], &[rt_v, fbp, s, nc, d]);
+                let call = b.ins().call(helpers[h::MATCH_BARE], &[rt_v, fbp, s, nc, d]);
                 let _ = b.inst_results(call);
                 b.ins().jump(next!(i), &[]);
             }
@@ -679,9 +692,7 @@ fn lower_fn(
                 // 直接调用：实参在栈顶，h_call 做 arity 校验 + call_buf + 结果回填
                 let cc = b.ins().iconst(types::I64, *code as i64);
                 let ac = b.ins().iconst(types::I64, *argc as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::CALL], &[rt_v, fbp, spv, cc, ac]);
+                let call = b.ins().call(helpers[h::CALL], &[rt_v, fbp, spv, cc, ac]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
@@ -696,7 +707,11 @@ fn lower_fn(
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
-            Instr::CallMethod { name, argc, names: _ } => {
+            Instr::CallMethod {
+                name,
+                argc,
+                names: _,
+            } => {
                 // 方法调用：栈序 [recv, pos…, named…]；表 = [name, names…]
                 let ac = b.ins().iconst(types::I64, *argc as i64);
                 let tid = tids[i].expect("tables 构建遗漏 CallMethod");
@@ -709,9 +724,7 @@ fn lower_fn(
             }
             Instr::MakeList(argc) => {
                 let ac = b.ins().iconst(types::I64, *argc as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::MAKE_LIST], &[rt_v, fbp, spv, ac]);
+                let call = b.ins().call(helpers[h::MAKE_LIST], &[rt_v, fbp, spv, ac]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
@@ -728,82 +741,107 @@ fn lower_fn(
             }
             Instr::PushFn(c) => {
                 let cv = b.ins().iconst(types::I64, *c as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::PUSH_FN], &[rt_v, fbp, spv, cv]);
+                let call = b.ins().call(helpers[h::PUSH_FN], &[rt_v, fbp, spv, cv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::PushBare(k) => {
                 let kv = b.ins().iconst(types::I64, *k as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::PUSH_BARE], &[rt_v, fbp, spv, kv]);
+                let call = b.ins().call(helpers[h::PUSH_BARE], &[rt_v, fbp, spv, kv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::PushPy(c) => {
                 let cv = b.ins().iconst(types::I64, *c as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::PUSH_PY], &[rt_v, fbp, spv, cv]);
+                let call = b.ins().call(helpers[h::PUSH_PY], &[rt_v, fbp, spv, cv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::OrJump(target) => {
                 // 分支协议：0=弹出继续 / 1=跳 target（不弹）/ 3=Panic
-                let call = b
-                    .ins()
-                    .call(helpers[h::OR_JUMP], &[rt_v, fbp, spv]);
+                let call = b.ins().call(helpers[h::OR_JUMP], &[rt_v, fbp, spv]);
                 let res = b.inst_results(call)[0];
-                gen_branch(&mut b, sp, res, next!(i), blocks[*target as usize], blocks[*target as usize], blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*target as usize],
+                    blocks[*target as usize],
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::AndJump(target) => {
-                let call = b
-                    .ins()
-                    .call(helpers[h::AND_JUMP], &[rt_v, fbp, spv]);
+                let call = b.ins().call(helpers[h::AND_JUMP], &[rt_v, fbp, spv]);
                 let res = b.inst_results(call)[0];
-                gen_branch(&mut b, sp, res, next!(i), blocks[*target as usize], blocks[*target as usize], blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*target as usize],
+                    blocks[*target as usize],
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::Question { err_slot, epilogue } => {
                 // 0=弹壳压载荷继续 / 2=err 已写槽跳 epilogue / 3=Panic
                 let es = b.ins().iconst(types::I64, *err_slot as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::QUESTION], &[rt_v, fbp, spv, es]);
+                let call = b.ins().call(helpers[h::QUESTION], &[rt_v, fbp, spv, es]);
                 let res = b.inst_results(call)[0];
-                gen_branch(&mut b, sp, res, next!(i), blocks[*epilogue as usize], blocks[*epilogue as usize], blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*epilogue as usize],
+                    blocks[*epilogue as usize],
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::GuardPayload { slot, fail } => {
                 let sv = b.ins().iconst(types::I64, *slot as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::GUARD], &[rt_v, fbp, spv, sv]);
+                let call = b.ins().call(helpers[h::GUARD], &[rt_v, fbp, spv, sv]);
                 let res = b.inst_results(call)[0];
-                gen_branch(&mut b, sp, res, next!(i), blocks[*fail as usize], blocks[*fail as usize], blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*fail as usize],
+                    blocks[*fail as usize],
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::Panic(c) => {
                 let cv = b.ins().iconst(types::I64, *c as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::PANIC_C], &[rt_v, fbp, spv, cv]);
+                let call = b.ins().call(helpers[h::PANIC_C], &[rt_v, fbp, spv, cv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::CheckInt(c) => {
                 let cv = b.ins().iconst(types::I64, *c as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::CHECK_INT], &[rt_v, fbp, spv, cv]);
+                let call = b.ins().call(helpers[h::CHECK_INT], &[rt_v, fbp, spv, cv]);
                 let res = b.inst_results(call)[0];
                 // 仅码 0（继续，sp 不变）与 3（Panic）可达
-                gen_branch(&mut b, sp, res, next!(i), next!(i), next!(i), blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    next!(i),
+                    next!(i),
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::MakeTuple(argc) => {
                 let ac = b.ins().iconst(types::I64, *argc as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::MAKE_TUPLE], &[rt_v, fbp, spv, ac]);
+                let call = b.ins().call(helpers[h::MAKE_TUPLE], &[rt_v, fbp, spv, ac]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
@@ -817,10 +855,12 @@ fn lower_fn(
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
-            Instr::MakeVariant { enum_, variant, argc } => {
-                let packed = b
-                    .ins()
-                    .iconst(types::I64, pack32(*enum_, *variant));
+            Instr::MakeVariant {
+                enum_,
+                variant,
+                argc,
+            } => {
+                let packed = b.ins().iconst(types::I64, pack32(*enum_, *variant));
                 let ac = b.ins().iconst(types::I64, *argc as i64);
                 let call = b
                     .ins()
@@ -840,31 +880,23 @@ fn lower_fn(
             }
             Instr::GetField(n) => {
                 let nv = b.ins().iconst(types::I64, *n as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::GET_FIELD], &[rt_v, fbp, spv, nv]);
+                let call = b.ins().call(helpers[h::GET_FIELD], &[rt_v, fbp, spv, nv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::SetField(n) => {
                 let nv = b.ins().iconst(types::I64, *n as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::SET_FIELD], &[rt_v, fbp, spv, nv]);
+                let call = b.ins().call(helpers[h::SET_FIELD], &[rt_v, fbp, spv, nv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::IndexGet => {
-                let call = b
-                    .ins()
-                    .call(helpers[h::INDEX_GET], &[rt_v, fbp, spv, spv]);
+                let call = b.ins().call(helpers[h::INDEX_GET], &[rt_v, fbp, spv, spv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::IndexSet => {
-                let call = b
-                    .ins()
-                    .call(helpers[h::INDEX_SET], &[rt_v, fbp, spv, spv]);
+                let call = b.ins().call(helpers[h::INDEX_SET], &[rt_v, fbp, spv, spv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
@@ -888,30 +920,38 @@ fn lower_fn(
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::SpawnSeq => {
-                let call = b
-                    .ins()
-                    .call(helpers[h::SPAWN_SEQ], &[rt_v, fbp, spv, spv]);
+                let call = b.ins().call(helpers[h::SPAWN_SEQ], &[rt_v, fbp, spv, spv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
             Instr::SpawnCall { argc } => {
                 let ac = b.ins().iconst(types::I64, *argc as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::SPAWN_CALL], &[rt_v, fbp, spv, ac]);
+                let call = b.ins().call(helpers[h::SPAWN_CALL], &[rt_v, fbp, spv, ac]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
-            Instr::MatchVariant { slot, name, n, fail } => {
+            Instr::MatchVariant {
+                slot,
+                name,
+                n,
+                fail,
+            } => {
                 let sv = b.ins().iconst(types::I64, *slot as i64);
-                let packed = b
-                    .ins()
-                    .iconst(types::I64, pack32(*n as u32, *name));
+                let packed = b.ins().iconst(types::I64, pack32(*n as u32, *name));
                 let call = b
                     .ins()
                     .call(helpers[h::MATCH_VARIANT], &[rt_v, fbp, spv, sv, packed]);
                 let res = b.inst_results(call)[0];
-                gen_branch(&mut b, sp, res, next!(i), blocks[*fail as usize], blocks[*fail as usize], blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*fail as usize],
+                    blocks[*fail as usize],
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::MatchLiteral { slot, lit, fail } => {
                 let sv = b.ins().iconst(types::I64, *slot as i64);
@@ -920,7 +960,16 @@ fn lower_fn(
                     .ins()
                     .call(helpers[h::MATCH_LITERAL], &[rt_v, fbp, spv, sv, lv]);
                 let res = b.inst_results(call)[0];
-                gen_branch(&mut b, sp, res, next!(i), blocks[*fail as usize], blocks[*fail as usize], blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*fail as usize],
+                    blocks[*fail as usize],
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::MatchTuple { slot, arity, fail } => {
                 let sv = b.ins().iconst(types::I64, *slot as i64);
@@ -929,13 +978,20 @@ fn lower_fn(
                     .ins()
                     .call(helpers[h::MATCH_TUPLE], &[rt_v, fbp, spv, sv, av]);
                 let res = b.inst_results(call)[0];
-                gen_branch(&mut b, sp, res, next!(i), blocks[*fail as usize], blocks[*fail as usize], blk_exit, blk_panic);
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*fail as usize],
+                    blocks[*fail as usize],
+                    blk_exit,
+                    blk_panic,
+                );
             }
             Instr::AsPy { class } => {
                 let cv = b.ins().iconst(types::I64, *class as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::AS_PY], &[rt_v, fbp, spv, cv]);
+                let call = b.ins().call(helpers[h::AS_PY], &[rt_v, fbp, spv, cv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
@@ -948,15 +1004,15 @@ fn lower_fn(
             }
             Instr::Ret | Instr::RetErr => {
                 // 函数边界：defers → join → ret musts → 写返回值（h_ret 统一收尾）
-                let call = b
-                    .ins()
-                    .call(helpers[h::RET_FN], &[rt_v, fbp, spv, spv]);
+                let call = b.ins().call(helpers[h::RET_FN], &[rt_v, fbp, spv, spv]);
                 let res = b.inst_results(call)[0];
                 let ok = b.ins().icmp_imm(IntCC::Equal, res, 0);
                 let ok_blk = b.create_block();
                 b.ins().brif(ok, ok_blk, &[], blk_panic, &[]);
                 b.switch_to_block(ok_blk);
-                let status = b.ins().iconst(types::I32, if matches!(instr, Instr::Ret) { 0 } else { 1 });
+                let status = b
+                    .ins()
+                    .iconst(types::I32, if matches!(instr, Instr::Ret) { 0 } else { 1 });
                 b.ins().return_(&[status]);
             }
             other => {

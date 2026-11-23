@@ -17,5 +17,6 @@ dyad-interp = { path = "../interp" }
 dyad-compiler = { path = "../compiler" }
 dyad-vm = { path = "../vm" }
 dyad-native = { path = "../native" }
+dyad-wasm = { path = "../wasm" }
 dyad-fmt = { path = "../fmt" }
 dyad-lsp = { path = "../lsp" }

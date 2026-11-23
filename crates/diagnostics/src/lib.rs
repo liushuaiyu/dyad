@@ -220,21 +220,31 @@ mod tests {
         assert!(j.contains("\\\"}\\\""));
         assert!(j.contains("\\n"));
         // 冒烟：能被 JSON 结构粗校验（首尾花括号、字段齐备）
-        for key in ["\"code\"", "\"severity\"", "\"line\"", "\"col\"", "\"message\"", "\"hint\"", "\"notes\""] {
+        for key in [
+            "\"code\"",
+            "\"severity\"",
+            "\"line\"",
+            "\"col\"",
+            "\"message\"",
+            "\"hint\"",
+            "\"notes\"",
+        ] {
             assert!(j.contains(key), "缺字段 {key}");
         }
     }
 
     #[test]
     fn notes_round_trip_in_render_and_json() {
-        let d = diagnostic("D0105", 8, 13, "match 不穷尽：缺少变体 Err")
-            .with_notes(vec![Note {
-                line: 1,
-                col: 5,
-                message: "enum Status 定义于此".into(),
-            }]);
+        let d = diagnostic("D0105", 8, 13, "match 不穷尽：缺少变体 Err").with_notes(vec![Note {
+            line: 1,
+            col: 5,
+            message: "enum Status 定义于此".into(),
+        }]);
         let s = d.render();
-        assert!(s.contains("· 1:5: enum Status 定义于此"), "render 应含 notes: {s}");
+        assert!(
+            s.contains("· 1:5: enum Status 定义于此"),
+            "render 应含 notes: {s}"
+        );
         let j = d.to_json();
         assert!(
             j.contains("\"notes\":[{\"line\":1,\"col\":5,\"message\":\"enum Status 定义于此\"}]"),
@@ -242,7 +252,10 @@ mod tests {
         );
         // 无 notes 的诊断输出稳定为空数组（schema 稳定，方便 Agent 消费）
         let plain = diagnostic("D0006", 1, 1, "x").to_json();
-        assert!(plain.contains("\"notes\":[]"), "无 notes 应输出空数组: {plain}");
+        assert!(
+            plain.contains("\"notes\":[]"),
+            "无 notes 应输出空数组: {plain}"
+        );
     }
 
     #[test]

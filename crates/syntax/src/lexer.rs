@@ -26,7 +26,11 @@ impl LexError {
 
 impl std::fmt::Display for LexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] 词法错误 {}:{}: {}", self.code, self.line, self.col, self.msg)
+        write!(
+            f,
+            "[{}] 词法错误 {}:{}: {}",
+            self.code, self.line, self.col, self.msg
+        )
     }
 }
 
@@ -111,11 +115,21 @@ impl<'a> Lexer<'a> {
     }
 
     fn emit(&mut self, kind: Tk, text: impl Into<String>, line: usize, col: usize) {
-        self.out.push(Token { kind, text: text.into(), line, col });
+        self.out.push(Token {
+            kind,
+            text: text.into(),
+            line,
+            col,
+        });
     }
 
     fn err(&self, code: &'static str, msg: impl Into<String>) -> LexError {
-        LexError { code, line: self.line, col: self.col, msg: msg.into() }
+        LexError {
+            code,
+            line: self.line,
+            col: self.col,
+            msg: msg.into(),
+        }
     }
 
     // ── 主循环 ──────────────────────────────────────────────
@@ -209,9 +223,10 @@ impl<'a> Lexer<'a> {
                 self.emit(Tk::Dedent, "", self.line, 1);
             }
             if *self.indents.last().unwrap() != w {
-                return Err(self.err("D0004", format!(
-                    "不一致的缩进：当前 {w} 空格，不匹配任何上级缩进层级"
-                )));
+                return Err(self.err(
+                    "D0004",
+                    format!("不一致的缩进：当前 {w} 空格，不匹配任何上级缩进层级"),
+                ));
             }
         }
         Ok(())
@@ -312,9 +327,7 @@ impl<'a> Lexer<'a> {
         let s = self.i;
         loop {
             match self.peek() {
-                None | Some(b'\n') | Some(b'\r') => {
-                    return Err(self.err("D0002", "字符串未闭合"))
-                }
+                None | Some(b'\n') | Some(b'\r') => return Err(self.err("D0002", "字符串未闭合")),
                 Some(b'"') => {
                     let text = self.text_from(s);
                     self.bump(); // 闭引号
@@ -483,7 +496,11 @@ mod tests {
     use crate::token::Tk;
 
     fn kinds(src: &str) -> Vec<Tk> {
-        lex(src).expect("lex failed").into_iter().map(|t| t.kind).collect()
+        lex(src)
+            .expect("lex failed")
+            .into_iter()
+            .map(|t| t.kind)
+            .collect()
     }
 
     #[test]
@@ -492,9 +509,20 @@ mod tests {
         assert_eq!(
             ks,
             vec![
-                Tk::Fn, Tk::Ident, Tk::LParen, Tk::RParen, Tk::Colon, Tk::Newline,
-                Tk::Indent, Tk::Let, Tk::Ident, Tk::Eq, Tk::Int, Tk::Newline,
-                Tk::Dedent, Tk::Eof,
+                Tk::Fn,
+                Tk::Ident,
+                Tk::LParen,
+                Tk::RParen,
+                Tk::Colon,
+                Tk::Newline,
+                Tk::Indent,
+                Tk::Let,
+                Tk::Ident,
+                Tk::Eq,
+                Tk::Int,
+                Tk::Newline,
+                Tk::Dedent,
+                Tk::Eof,
             ]
         );
     }
@@ -505,11 +533,25 @@ mod tests {
         assert_eq!(
             ks,
             vec![
-                Tk::If, Tk::Ident, Tk::Colon, Tk::Newline,
-                Tk::Indent, Tk::If, Tk::Ident, Tk::Colon, Tk::Newline,
-                Tk::Indent, Tk::Return, Tk::Int, Tk::Newline,
-                Tk::Dedent, Tk::Return, Tk::Int, Tk::Newline,
-                Tk::Dedent, Tk::Eof,
+                Tk::If,
+                Tk::Ident,
+                Tk::Colon,
+                Tk::Newline,
+                Tk::Indent,
+                Tk::If,
+                Tk::Ident,
+                Tk::Colon,
+                Tk::Newline,
+                Tk::Indent,
+                Tk::Return,
+                Tk::Int,
+                Tk::Newline,
+                Tk::Dedent,
+                Tk::Return,
+                Tk::Int,
+                Tk::Newline,
+                Tk::Dedent,
+                Tk::Eof,
             ]
         );
     }
@@ -521,9 +563,17 @@ mod tests {
         assert_eq!(
             ks,
             vec![
-                Tk::Let, Tk::Ident, Tk::Eq, Tk::Ident, Tk::LParen,
-                Tk::Int, Tk::Comma, Tk::Int, Tk::RParen,
-                Tk::Newline, Tk::Eof,
+                Tk::Let,
+                Tk::Ident,
+                Tk::Eq,
+                Tk::Ident,
+                Tk::LParen,
+                Tk::Int,
+                Tk::Comma,
+                Tk::Int,
+                Tk::RParen,
+                Tk::Newline,
+                Tk::Eof,
             ]
         );
     }
@@ -534,9 +584,19 @@ mod tests {
         assert_eq!(
             ks,
             vec![
-                Tk::DocComment, Tk::Fn, Tk::Ident, Tk::LParen, Tk::RParen, Tk::Colon,
-                Tk::Newline, Tk::Indent, Tk::Return, Tk::Int, Tk::Newline,
-                Tk::Dedent, Tk::Eof,
+                Tk::DocComment,
+                Tk::Fn,
+                Tk::Ident,
+                Tk::LParen,
+                Tk::RParen,
+                Tk::Colon,
+                Tk::Newline,
+                Tk::Indent,
+                Tk::Return,
+                Tk::Int,
+                Tk::Newline,
+                Tk::Dedent,
+                Tk::Eof,
             ]
         );
     }
@@ -548,9 +608,23 @@ mod tests {
         assert_eq!(
             ks,
             vec![
-                Tk::Let, Tk::Ident, Tk::Eq, Tk::Duration, Tk::Newline,
-                Tk::Let, Tk::Ident, Tk::Eq, Tk::Int, Tk::DotDotEq, Tk::Int, Tk::Newline,
-                Tk::Let, Tk::Ident, Tk::Eq, Tk::Duration, Tk::Newline,
+                Tk::Let,
+                Tk::Ident,
+                Tk::Eq,
+                Tk::Duration,
+                Tk::Newline,
+                Tk::Let,
+                Tk::Ident,
+                Tk::Eq,
+                Tk::Int,
+                Tk::DotDotEq,
+                Tk::Int,
+                Tk::Newline,
+                Tk::Let,
+                Tk::Ident,
+                Tk::Eq,
+                Tk::Duration,
+                Tk::Newline,
                 Tk::Eof,
             ]
         );

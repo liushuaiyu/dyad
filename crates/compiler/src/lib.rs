@@ -10,8 +10,8 @@
 //! - 内建单段 → CallBuiltin；两段按 segs.len()==2 分派
 //! - 方法调用 xs.len() → Call{callee: Path{[xs,len]}} 翻译为 CallMethod
 
-mod instr;
 mod compile;
+mod instr;
 
-pub use instr::{Const, Instr, CodeObj, CompiledProgram};
 pub use compile::compile;
+pub use instr::{CodeObj, CompiledProgram, Const, Instr};

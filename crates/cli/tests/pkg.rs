@@ -32,7 +32,10 @@ fn put_reg_pkg(reg: &Path, name: &str, ver: &str, body: &str) {
 /// 建项目：dyad.toml + main.dyad
 fn put_project(dir: &Path, deps_toml: &str, main_src: &str) {
     std::fs::create_dir_all(dir).unwrap();
-    let mut m = format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n", dir.file_name().unwrap().to_string_lossy());
+    let mut m = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\n",
+        dir.file_name().unwrap().to_string_lossy()
+    );
     if !deps_toml.is_empty() {
         m.push_str(&format!("\n[dependencies]\n{deps_toml}"));
     }
@@ -262,7 +265,11 @@ fn e_use_item_pkg_not_declared() {
 fn e_missing_unknown_registry_pkg() {
     let tmp = tmpdir("missing");
     let app = tmp.join("app");
-    put_project(&app, "ghost = { registry = \"0.1\" }\n", "fn main():\n    return\n");
+    put_project(
+        &app,
+        "ghost = { registry = \"0.1\" }\n",
+        "fn main():\n    return\n",
+    );
     let out = dyad()
         .env("DYAD_REGISTRY", tmp.join("empty-registry"))
         .arg("build")
@@ -306,4 +313,170 @@ fn no_manifest_keeps_single_file_behavior() {
         .unwrap();
     assert!(out.status.success(), "{}", out2s(&out));
     assert!(out2s(&out).contains("solo"), "{}", out2s(&out));
+}
+
+// ── §8 收口：publish / 哈希校验 / git 版本枚举 ──────────────────
+
+#[test]
+fn publish_flow_and_hash_sidecar() {
+    let tmp = tmpdir("publish");
+    let reg = tmp.join("registry");
+    let lib = tmp.join("mylib");
+    put_project(&lib, "", UTIL_BODY);
+
+    // publish：拷入 registry + 写 sidecar
+    let out = dyad()
+        .env("DYAD_REGISTRY", &reg)
+        .arg("publish")
+        .arg(lib.to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "publish 失败：{}", out2s(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("mylib@0.1.0"), "{stdout}");
+    assert!(stdout.contains("sha256:"), "{stdout}");
+    assert!(reg.join("mylib").join("0.1.0").join("dyad.toml").is_file());
+    assert!(reg.join("mylib").join("0.1.0").join("main.dyad").is_file());
+    assert!(reg.join("mylib").join("0.1.0.sha256").is_file());
+
+    // 重复 publish 同版本 → 拒绝覆盖
+    let out = dyad()
+        .env("DYAD_REGISTRY", &reg)
+        .arg("publish")
+        .arg(lib.to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out2s(&out).contains("E_PUBLISH"), "{}", out2s(&out));
+    assert!(out2s(&out).contains("不允许覆盖"), "{}", out2s(&out));
+
+    // 消费：从 registry 依赖已发布的包（哈希校验通过）
+    let app = tmp.join("app");
+    put_project(&app, "mylib = { registry = \"0.1\" }\n", APP_MAIN.replace("util", "mylib").as_str());
+    let out = dyad()
+        .env("DYAD_REGISTRY", &reg)
+        .arg("run")
+        .arg(app.join("main.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "run 失败：{}", out2s(&out));
+    assert!(out2s(&out).contains("hello from util"), "{}", out2s(&out));
+
+    // 锁文件记录哈希
+    let lock = std::fs::read_to_string(app.join("dyad.lock")).unwrap();
+    assert!(lock.contains("hash = \""), "{lock}");
+
+    // 篡改 registry 内容 → E_HASH
+    std::fs::write(
+        reg.join("mylib").join("0.1.0").join("main.dyad"),
+        "fn hello() -> String:\n    return \"tampered\"\n",
+    )
+    .unwrap();
+    let out = dyad()
+        .env("DYAD_REGISTRY", &reg)
+        .arg("run")
+        .arg(app.join("main.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out2s(&out).contains("E_HASH"), "{}", out2s(&out));
+}
+
+#[test]
+fn git_dep_req_enumeration_e2e() {
+    let tmp = tmpdir("git-enum");
+    let repo = tmp.join("util-repo");
+    // base 提交（版本 0.0.0，避免首 tag 无改动）
+    put_project(&repo, "", UTIL_BODY);
+    std::fs::write(
+        repo.join("dyad.toml"),
+        "[package]\nname = \"util-repo\"\nversion = \"0.0.0\"\n",
+    )
+    .unwrap();
+    let repo_s = repo.to_string_lossy().to_string();
+    let git = |args: &[&str]| {
+        let st = Command::new("git").args(args).output().unwrap();
+        assert!(st.status.success(), "git {args:?} 失败：{}", out2s(&st));
+    };
+    git(&["init", &repo_s]);
+    git(&["-C", &repo_s, "config", "user.email", "t@t"]);
+    git(&["-C", &repo_s, "config", "user.name", "t"]);
+    git(&["-C", &repo_s, "add", "."]);
+    git(&["-C", &repo_s, "commit", "-m", "base"]);
+    // 两个版本 tag（0.1.0 / 0.2.0），dyad.toml version 随 tag 变
+    for ver in ["0.1.0", "0.2.0"] {
+        std::fs::write(
+            repo.join("dyad.toml"),
+            format!("[package]\nname = \"util_repo\"\nversion = \"{ver}\"\n"),
+        )
+        .unwrap();
+        git(&["-C", &repo_s, "add", "."]);
+        git(&["-C", &repo_s, "commit", "-m", ver]);
+        git(&["-C", &repo_s, "tag", &format!("v{ver}")]);
+    }
+    let url = repo_s.replace('\\', "/");
+    let app_main = APP_MAIN.replace("util", "util_repo");
+
+    // req = "0.1" → 枚举 tags 取 v0.1.0
+    let app1 = tmp.join("app1");
+    put_project(
+        &app1,
+        &format!("util_repo = {{ git = \"{url}\", req = \"0.1\" }}\n"),
+        &app_main,
+    );
+    let out = dyad()
+        .env("DYAD_CACHE", tmp.join("cache"))
+        .arg("run")
+        .arg(app1.join("main.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", out2s(&out));
+    let lock = std::fs::read_to_string(app1.join("dyad.lock")).unwrap();
+    assert!(lock.contains("version = \"0.1.0\""), "{lock}");
+
+    // req = "0.2" → 取 v0.2.0
+    let app2 = tmp.join("app2");
+    put_project(
+        &app2,
+        &format!("util_repo = {{ git = \"{url}\", req = \"0.2\" }}\n"),
+        &app_main,
+    );
+    let out = dyad()
+        .env("DYAD_CACHE", tmp.join("cache"))
+        .arg("run")
+        .arg(app2.join("main.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", out2s(&out));
+    let lock = std::fs::read_to_string(app2.join("dyad.lock")).unwrap();
+    assert!(lock.contains("version = \"0.2.0\""), "{lock}");
+
+    // tag = 精确钉住旧版本
+    let app3 = tmp.join("app3");
+    put_project(
+        &app3,
+        &format!("util_repo = {{ git = \"{url}\", tag = \"v0.1.0\" }}\n"),
+        &app_main,
+    );
+    let out = dyad()
+        .env("DYAD_CACHE", tmp.join("cache"))
+        .arg("run")
+        .arg(app3.join("main.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", out2s(&out));
+    let lock = std::fs::read_to_string(app3.join("dyad.lock")).unwrap();
+    assert!(lock.contains("version = \"0.1.0\""), "{lock}");
+
+    // add --git --tag 写出 tag 键
+    let app4 = tmp.join("app4");
+    put_project(&app4, "", "fn main():\n    return\n");
+    let out = dyad()
+        .current_dir(&app4)
+        .args(["add", "util_repo", "--git", &url, "--tag", "v0.1.0"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", out2s(&out));
+    let m = std::fs::read_to_string(app4.join("dyad.toml")).unwrap();
+    assert!(m.contains("tag = \"v0.1.0\""), "{m}");
 }

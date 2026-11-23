@@ -93,7 +93,10 @@ fn py_module_call_no_throws() {
     let (out, _) = parity_ffi(
         "use py.torch as torch\nfn main() -> Result[Bool, PyError]:\n    let ok = torch.cuda.is_available()?\n    return Ok(ok)\n",
     );
-    assert!(matches!(out, Out::Done(ref s) if s == "Ok(false)"), "实际 {out:?}");
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(false)"),
+        "实际 {out:?}"
+    );
 }
 
 #[test]
@@ -102,7 +105,10 @@ fn py_module_call_default_param() {
     let (out, _) = parity_ffi(
         "use py.torch as torch\nfn main() -> Result[Bool, PyError]:\n    let m = torch.load(\"Cargo.toml\")?\n    m.eval()\n    return Ok(true)\n",
     );
-    assert!(matches!(out, Out::Done(ref s) if s == "Ok(true)"), "实际 {out:?}");
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(true)"),
+        "实际 {out:?}"
+    );
 }
 
 // ── 方法链 + kwargs + 跨界数据 ──────────────────────────────
@@ -114,7 +120,10 @@ fn py_method_chain_kwargs() {
     let (out, _) = parity_ffi(
         "use py.torch as torch\nfn main() -> Result[List[Int], PyError]:\n    let m = torch.load(\"Cargo.toml\", map_location: \"cpu\")?\n    m.eval()\n    let logits = m(input_ids: 1, attention_mask: 2)?\n    let probs = logits.softmax(dim: -1)?\n    let top = probs.argmax(dim: -1)?.cpu().to_int_list()?\n    return Ok(top)\n",
     );
-    assert!(matches!(out, Out::Done(ref s) if s == "Ok([1])"), "实际 {out:?}");
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok([1])"),
+        "实际 {out:?}"
+    );
 }
 
 // ── Index + as[] 下转（示例 2 的 enc["input_ids"].as[Tensor]()）──
@@ -124,7 +133,10 @@ fn py_index_and_downcast() {
     let (out, _) = parity_ffi(
         "use py.torch as torch\nuse py.transformers as transformers\nfn main() -> Result[Int, PyError]:\n    let tok = transformers.AutoTokenizer.from_pretrained(\"mock-model\")?\n    let enc = tok([\"hello world\"], padding: true, truncation: true, return_tensors: \"pt\")?\n    guard let ids = enc[\"input_ids\"].as[Tensor]() else:\n        return Ok(0)\n    let top = ids.argmax(dim: -1)?.cpu().to_int_list()?\n    return Ok(top.len())\n",
     );
-    assert!(matches!(out, Out::Done(ref s) if s == "Ok(1)"), "实际 {out:?}");
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(1)"),
+        "实际 {out:?}"
+    );
 }
 
 // ── 异常 → PyError（决策 #19：异常绝不静默）─────────────────

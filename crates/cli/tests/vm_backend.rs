@@ -18,7 +18,12 @@ fn ws_root() -> PathBuf {
 }
 
 fn example(p: &str) -> String {
-    ws_root().join("examples").join(p).to_str().unwrap().to_string()
+    ws_root()
+        .join("examples")
+        .join(p)
+        .to_str()
+        .unwrap()
+        .to_string()
 }
 
 fn run_backend(file: &str, backend: &str) -> (String, i32, String) {
@@ -39,7 +44,10 @@ fn assert_parity(file: &str, expected: i32) {
     let b = run_backend(file, "vm");
     let (ao, acode, aerr) = (&a.0, a.1, &a.2);
     let (bo, bcode, berr) = (&b.0, b.1, &b.2);
-    assert_eq!(acode, expected, "{file} interp 退出码 {acode}，stderr: {aerr}");
+    assert_eq!(
+        acode, expected,
+        "{file} interp 退出码 {acode}，stderr: {aerr}"
+    );
     assert_eq!(ao, bo, "{file} stdout 不一致");
     assert_eq!(acode, bcode, "{file} 退出码不一致");
     assert_eq!(aerr, berr, "{file} stderr 不一致");
@@ -62,7 +70,10 @@ fn vm_backend_produces_expected_output() {
     // 注意 log.error 走 stderr（对齐 interp）
     let (stdout, code, stderr) = run_backend(&example("demo_api.dyad"), "vm");
     assert_eq!(code, 0);
-    assert!(stdout.contains("[info] ok: hello, Ada"), "stdout = {stdout}");
+    assert!(
+        stdout.contains("[info] ok: hello, Ada"),
+        "stdout = {stdout}"
+    );
     assert!(
         stderr.contains("[error] fail: user 3 not found"),
         "stderr = {stderr}"
@@ -75,11 +86,7 @@ fn vm_backend_exit_code_passthrough() {
     let dir = std::env::temp_dir().join("dyad_vm_backend_test");
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("exit_vm.dyad");
-    std::fs::write(
-        &f,
-        "fn main():\n    log.info(\"bye\")\n    exit(7)\n",
-    )
-    .unwrap();
+    std::fs::write(&f, "fn main():\n    log.info(\"bye\")\n    exit(7)\n").unwrap();
     let a = run_backend(f.to_str().unwrap(), "interp");
     let b = run_backend(f.to_str().unwrap(), "vm");
     assert_eq!(a.1, 7);

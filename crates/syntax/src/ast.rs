@@ -194,7 +194,10 @@ pub enum Pattern {
     Binding(String),
     Tuple(Vec<Pattern>),
     /// NotFound(_) / Elapsed() / Cancelled(经 checker 判定)
-    Variant { path: Vec<String>, payloads: Option<Vec<Pattern>> },
+    Variant {
+        path: Vec<String>,
+        payloads: Option<Vec<Pattern>>,
+    },
     Literal(Lit),
 }
 
@@ -210,35 +213,109 @@ pub enum Lit {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Int { text: String, span: Span },
-    Float { text: String, span: Span },
-    Duration { text: String, span: Span },
-    Bool { value: bool, span: Span },
-    NoneLit { span: Span },
+    Int {
+        text: String,
+        span: Span,
+    },
+    Float {
+        text: String,
+        span: Span,
+    },
+    Duration {
+        text: String,
+        span: Span,
+    },
+    Bool {
+        value: bool,
+        span: Span,
+    },
+    NoneLit {
+        span: Span,
+    },
     /// 字符串（插值已切分）
-    Str { parts: Vec<StrPart>, span: Span },
-    List { items: Vec<Expr>, span: Span },
-    Tuple { items: Vec<Expr>, span: Span },
+    Str {
+        parts: Vec<StrPart>,
+        span: Span,
+    },
+    List {
+        items: Vec<Expr>,
+        span: Span,
+    },
+    Tuple {
+        items: Vec<Expr>,
+        span: Span,
+    },
     /// 路径：a.b.c（无调用的点链；span 起点为首段 Ident）
-    Path { segs: Vec<String>, span: Span },
-    Field { recv: Box<Expr>, name: String, span: Span },
+    Path {
+        segs: Vec<String>,
+        span: Span,
+    },
+    Field {
+        recv: Box<Expr>,
+        name: String,
+        span: Span,
+    },
     /// recv.name / recv.name[T](args)
-    Method { recv: Box<Expr>, name: String, type_args: Vec<Type>, args: Vec<Arg>, span: Span },
-    Call { callee: Box<Expr>, args: Vec<Arg>, span: Span },
-    Index { recv: Box<Expr>, idx: Box<Expr>, span: Span },
+    Method {
+        recv: Box<Expr>,
+        name: String,
+        type_args: Vec<Type>,
+        args: Vec<Arg>,
+        span: Span,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Arg>,
+        span: Span,
+    },
+    Index {
+        recv: Box<Expr>,
+        idx: Box<Expr>,
+        span: Span,
+    },
     /// 后缀 ?（Result/Option 传播）
-    Question { inner: Box<Expr>, span: Span },
+    Question {
+        inner: Box<Expr>,
+        span: Span,
+    },
     /// 前缀 -
-    UnaryNeg { inner: Box<Expr>, span: Span },
-    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr>, span: Span },
-    Range { from: Box<Expr>, to: Option<Box<Expr>>, inclusive: bool, span: Span },
-    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm>, span: Span },
+    UnaryNeg {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        span: Span,
+    },
+    Range {
+        from: Box<Expr>,
+        to: Option<Box<Expr>>,
+        inclusive: bool,
+        span: Span,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     /// fn(p) { expr }（v0.1：空体或单表达式体）
-    Closure { params: Vec<String>, body: Block, span: Span },
+    Closure {
+        params: Vec<String>,
+        body: Block,
+        span: Span,
+    },
     /// spawn 调用 / spawn 闭包
-    Spawn { inner: Box<Expr>, span: Span },
+    Spawn {
+        inner: Box<Expr>,
+        span: Span,
+    },
     /// match 表达式臂内的 return（规格修订 #4）
-    Return { value: Option<Box<Expr>>, span: Span },
+    Return {
+        value: Option<Box<Expr>>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -314,13 +391,19 @@ pub enum MatchBody {
 
 #[derive(Debug, Clone)]
 pub enum Type {
-    Path { path: Vec<String>, args: Vec<Type> },
+    Path {
+        path: Vec<String>,
+        args: Vec<Type>,
+    },
     /// T?
     Option(Box<Type>),
     /// (A, B, ...)；2 元及以上（1 元括号为透明分组）
     Tuple(Vec<Type>),
     /// fn(T) -> R
-    Fn { params: Vec<Type>, ret: Option<Box<Type>> },
+    Fn {
+        params: Vec<Type>,
+        ret: Option<Box<Type>>,
+    },
 }
 
 /// 表达式是否以 match 缩进块收尾（决定语句终止符是否可省略）

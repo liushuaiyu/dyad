@@ -1,0 +1,16 @@
+## WASM 部署示例（RFC-0005 第 4 步）：部署面 = 纯计算 + 内建 log + defer 收尾，
+## 不含 py FFI / spawn（保持最小部署面；两特性在浏览器形态需宿主另行承接，见 RFC-0005 §7bis）。
+## 装载运行方式见 crates/wasm/examples/deploy_embedder.rs。
+
+fn fib(n: Int) -> Int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn main() -> Int:
+    defer log.info("deploy demo 收尾（defer LIFO）")
+    let mut total = 0
+    for i in 0..100000:
+        total = total + i / 7
+    log.info("loop_sum={total} fib(15)={fib(15)}")
+    return 0

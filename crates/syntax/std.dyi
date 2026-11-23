@@ -1,0 +1,120 @@
+# Dyad 标准库 v1 —— 机器可读签名（docs/标准库_v1.md §6）
+# 载体：.dyi 接口机制（语法规格 docs/接口文件_dyi_v0.md）。
+# `std module` / `std class` 声明**内建**符号，实现可见（interp/vm 直接识别前缀），
+# dyi 仅承担类型契约：checker 校验、LSP 悬停/补全、文档生成。
+# 与 checker 内建表（crates/check/src/checker.rs add_builtins）双向一致，
+# 由 crates/check/tests/std_dyi_contract.rs 保障。
+# 泛型以类型变量书写（单大写字母 T/S/E/V/A/B/U，随调用点实例化）。
+# http server 仅 interp 后端（v1 决策，docs/标准库_v1.md §4 前言）；
+# http client 为有界阻塞调用，interp/vm 双后端共享实现（§4.4）；
+# concurrent 扩展（Channel/Mutex/select）挂决策 #12/#13/#15，不入本文件。
+
+std module core:
+    ## Result 构造器：另一参数由推断上下文确定
+    fn Ok(v: T) -> Result[T, E]
+    fn Err(e: E) -> Result[T, E]
+    fn Some(v: T) -> Option[T]
+    ## 裸空载荷变体
+    fn None() -> Option[T]
+    fn Failed(e: E) -> JoinError[E]
+    fn Elapsed() -> JoinError[E]
+    fn Cancelled() -> JoinError[E]
+    fn Semaphore(n: Int) -> Semaphore
+    ## for-in 是主要用法；interp 单段内建恒等
+    fn range(r: Range) -> Range
+    ## 截断到短者
+    fn zip(a: List[A], b: List[B]) -> List[(A, B)]
+    ## 立即退出进程
+    fn exit(code: Int) -> Never
+    ## spawn 为表达式形态（spawn fn(...) -> ...），类型由推断确定，
+    ## 不入 dyi v0 类型语言（docs/标准库_v1.md §1.3）
+
+std module log:
+    ## stdout；warn / error → stderr
+    fn info(msg: String) -> Unit
+    fn warn(msg: String) -> Unit
+    fn error(msg: String) -> Unit
+
+std module env:
+    ## 未设置 → Panic
+    fn required(key: String) -> String
+    fn get(key: String) -> Option[String]
+
+std module fs:
+    ## 相对路径基于当前目录
+    fn glob(pattern: String) -> List[String]
+    ## 谓词语义，不失败
+    fn exists(path: String) -> Bool
+    fn read(path: String) -> Result[String, String]
+    ## 覆盖写；目录不存在 → Err
+    fn write(path: String, content: String) -> Result[Unit, String]
+    fn append(path: String, content: String) -> Result[Unit, String]
+    ## 幂等：已存在 → Ok
+    fn mkdir(path: String) -> Result[Unit, String]
+    fn mkdir_all(path: String) -> Result[Unit, String]
+    ## 仅文件/空目录
+    fn remove(path: String) -> Result[Unit, String]
+    ## 递归删除
+    fn remove_all(path: String) -> Result[Unit, String]
+    ## 条目名，不含 . ..
+    fn list(path: String) -> Result[List[String], String]
+
+std module csv:
+    fn read(path: String) -> Result[List[Map[String, String]], String]
+
+std module json:
+    ## 值类型 V 为 JsonValue 约束集（String | Int | Float | Bool | None |
+    ## List[JsonValue] | Map[String, JsonValue]）；递归别名挂 #9，v0 以泛型过渡，
+    ## 仅收顶层对象（docs/标准库_v1.md §2）
+    fn parse(text: String) -> Result[Map[String, V], String]
+    ## 非 JsonValue（struct/enum/元组/Task/NaN）→ Panic（程序员 bug）
+    fn stringify(v: V) -> String
+
+std module http:
+    ## handler 不表达具体签名（编译期按形参类型装配，docs/标准库_v1.md §4.1），
+    ## 以 dyi 不透明类型 Py 占位
+    fn Server(addr: String, state: S) -> Server
+    ## Status 枚举本体 v1 由用户程序声明（dyi 无枚举语法，docs/标准库_v1.md §4.3）
+    ## client 最小面（§4.4）：连接失败/DNS → Err(String)；非 2xx 不是错误（status() 是数据）
+    fn get(url: String) -> Result[Response, String]
+    ## 以下三者请求体 Content-Type: application/json
+    fn post(url: String, body: String) -> Result[Response, String]
+    fn put(url: String, body: String) -> Result[Response, String]
+    fn delete(url: String) -> Result[Response, String]
+
+std class Server:
+    fn get(self, path: String, handler: Py) -> Unit
+    fn post(self, path: String, handler: Py) -> Unit
+    fn put(self, path: String, handler: Py) -> Unit
+    fn delete(self, path: String, handler: Py) -> Unit
+    ## 阻塞主线程；v1 单线程顺序处理，「每请求一个绿色线程」挂账
+    fn run(self) -> Never
+
+std class Response:
+    ## 反向映射 §4.3 状态码表；表外码 → Other(Int)（与「变体带 Int 载荷时
+    ## 以载荷为准」双向兼容）
+    fn status(self) -> Status
+    ## 原始文本
+    fn body(self) -> String
+    ## json.parse 的便捷入口（§2 顶层限定同）
+    fn json(self) -> Result[Map[String, V], String]
+
+std class String:
+    fn len(self) -> Int
+
+std class List:
+    fn len(self) -> Int
+    fn push(self, v: T) -> Unit
+    fn map(self, f: fn(T) -> U) -> List[U]
+    fn chunks(self, n: Int) -> List[List[T]]
+
+std class Task:
+    fn join(self) -> Result[T, JoinError[E]]
+    fn join_timeout(self, d: Duration) -> Result[T, JoinError[E]]
+
+std class Semaphore:
+    ## Permit 落地即占用；defer permit.release() 释放
+    fn acquire(self) -> Permit
+
+std class Permit:
+    fn release(self) -> Unit

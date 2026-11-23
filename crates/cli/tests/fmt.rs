@@ -31,7 +31,10 @@ fn cleanup(path: &str) {
 }
 
 fn dyad(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dyad")).args(args).output().expect("启动 dyad 失败")
+    Command::new(env!("CARGO_BIN_EXE_dyad"))
+        .args(args)
+        .output()
+        .expect("启动 dyad 失败")
 }
 
 fn code(o: &Output) -> i32 {
@@ -77,7 +80,10 @@ fn fmt_writes_back_and_is_idempotent() {
     let o = dyad(&["fmt", &path]);
     assert_eq!(code(&o), 0);
     let formatted = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(formatted, "fn main():\n    let x = 1\n    log.info(\"{x}\")\n");
+    assert_eq!(
+        formatted,
+        "fn main():\n    let x = 1\n    log.info(\"{x}\")\n"
+    );
 
     // 第二遍 fmt：已是规范格式，内容不变
     let o = dyad(&["fmt", &path]);
@@ -123,11 +129,22 @@ fn run_equiv(src_name: &str, tmp_name: &str) {
     // fmt 后行为
     let path = temp_copy(src_name, tmp_name);
     let o = dyad(&["fmt", &path]);
-    assert_eq!(code(&o), 0, "fmt 失败: {}", String::from_utf8_lossy(&o.stdout));
+    assert_eq!(
+        code(&o),
+        0,
+        "fmt 失败: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
     let after = dyad(&["run", &path]);
     cleanup(&path);
 
-    assert_eq!(code(&before), code(&after), "退出码不一致（{} vs {}）", code(&before), code(&after));
+    assert_eq!(
+        code(&before),
+        code(&after),
+        "退出码不一致（{} vs {}）",
+        code(&before),
+        code(&after)
+    );
     assert_eq!(
         String::from_utf8_lossy(&before.stdout),
         String::from_utf8_lossy(&after.stdout),
@@ -143,7 +160,13 @@ fn run_equiv(src_name: &str, tmp_name: &str) {
 /// 五个示例：fmt 后 `dyad check` 仍通过（覆盖三个不可运行的 FFI 示例）
 #[test]
 fn check_passes_on_all_five_examples_after_fmt() {
-    for name in ["main.dyad", "infer.dyad", "batch.dyad", "demo_api.dyad", "demo_batch.dyad"] {
+    for name in [
+        "main.dyad",
+        "infer.dyad",
+        "batch.dyad",
+        "demo_api.dyad",
+        "demo_batch.dyad",
+    ] {
         let path = temp_copy(name, "dyad_fmt_chk_equiv.dyad");
         let o = dyad(&["fmt", &path]);
         assert_eq!(code(&o), 0, "{name} fmt 失败");
@@ -158,7 +181,13 @@ fn check_passes_on_all_five_examples_after_fmt() {
 /// fmt 写回后的文件再次 `dyad fmt --check` 必须通过（两遍零 diff 的端到端形态）
 #[test]
 fn fmt_check_roundtrip_all_examples() {
-    for name in ["main.dyad", "infer.dyad", "batch.dyad", "demo_api.dyad", "demo_batch.dyad"] {
+    for name in [
+        "main.dyad",
+        "infer.dyad",
+        "batch.dyad",
+        "demo_api.dyad",
+        "demo_batch.dyad",
+    ] {
         let path = temp_copy(name, "dyad_fmt_roundtrip.dyad");
         dyad(&["fmt", &path]);
         let o = dyad(&["fmt", &path, "--check"]);

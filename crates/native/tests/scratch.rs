@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use dyad_interp::{RunOutcome, Value};
-use dyad_syntax::dyi::DyiRegistry;
 use dyad_native::NativeBackend;
+use dyad_syntax::dyi::DyiRegistry;
 
 fn native_run(src: &str) -> Result<Value, String> {
     let prog = dyad_syntax::parse(src).expect("解析失败");
@@ -89,9 +89,7 @@ fn scratch_dump_bytecode() {
 
 #[test]
 fn scratch_str_item_no_match() {
-    let r = native_run(
-        "fn main():\n    for x in [1, \"a\", true]:\n        log.info(\"{x}\")\n",
-    );
+    let r = native_run("fn main():\n    for x in [1, \"a\", true]:\n        log.info(\"{x}\")\n");
     eprintln!("F str item no match: {r:?}");
 }
 

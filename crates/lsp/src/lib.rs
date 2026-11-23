@@ -40,7 +40,11 @@ pub struct DocAnalysis {
 pub fn analyze_src(src: &str) -> DocAnalysis {
     match parse(src) {
         Ok(prog) => {
-            let Analysis { diags, types, symbols } = dyad_check::analyze(&prog);
+            let Analysis {
+                diags,
+                types,
+                symbols,
+            } = dyad_check::analyze(&prog);
             DocAnalysis {
                 text: src.to_string(),
                 parse_ok: true,
@@ -195,7 +199,10 @@ pub fn to_lsp_diags(diags: &[Diagnostic], src: &str) -> Vec<lsp::Diagnostic> {
             }
             lsp::Diagnostic {
                 range: lsp::Range {
-                    start: lsp::Position { line: line0 as u32, character: char0 as u32 },
+                    start: lsp::Position {
+                        line: line0 as u32,
+                        character: char0 as u32,
+                    },
                     end: lsp::Position {
                         line: line0 as u32,
                         character: (char0 + width) as u32,
@@ -226,7 +233,10 @@ struct Backend {
 
 impl Backend {
     fn new(client: tower_lsp::Client) -> Self {
-        Backend { client, docs: RwLock::new(HashMap::new()) }
+        Backend {
+            client,
+            docs: RwLock::new(HashMap::new()),
+        }
     }
 
     /// 更新文档并全量推送诊断
@@ -240,7 +250,10 @@ impl Backend {
 
 #[tower_lsp::async_trait]
 impl tower_lsp::LanguageServer for Backend {
-    async fn initialize(&self, _: lsp::InitializeParams) -> tower_lsp::jsonrpc::Result<lsp::InitializeResult> {
+    async fn initialize(
+        &self,
+        _: lsp::InitializeParams,
+    ) -> tower_lsp::jsonrpc::Result<lsp::InitializeResult> {
         Ok(lsp::InitializeResult {
             capabilities: lsp::ServerCapabilities {
                 text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
@@ -265,13 +278,16 @@ impl tower_lsp::LanguageServer for Backend {
     async fn did_change(&self, p: lsp::DidChangeTextDocumentParams) {
         // 全量同步：取最后一个无 range 的变更内容
         if let Some(last) = p.content_changes.last() {
-            self.update_and_publish(p.text_document.uri, &last.text).await;
+            self.update_and_publish(p.text_document.uri, &last.text)
+                .await;
         }
     }
 
     async fn did_close(&self, p: lsp::DidCloseTextDocumentParams) {
         // 关闭时清空诊断
-        self.client.publish_diagnostics(p.text_document.uri.clone(), vec![], None).await;
+        self.client
+            .publish_diagnostics(p.text_document.uri.clone(), vec![], None)
+            .await;
         self.docs.write().await.remove(&p.text_document.uri);
     }
 
@@ -285,7 +301,9 @@ impl tower_lsp::LanguageServer for Backend {
         let Some(a) = a else { return Ok(None) };
         let line0 = pos.position.line as usize;
         let char0 = pos.position.character as usize;
-        let Some(text) = hover_text(&a, line0, char0) else { return Ok(None) };
+        let Some(text) = hover_text(&a, line0, char0) else {
+            return Ok(None);
+        };
         Ok(Some(lsp::Hover {
             contents: lsp::HoverContents::Markup(lsp::MarkupContent {
                 kind: lsp::MarkupKind::Markdown,
@@ -308,8 +326,14 @@ impl tower_lsp::LanguageServer for Backend {
             return Ok(None);
         };
         let range = lsp::Range {
-            start: lsp::Position { line: (line1 - 1) as u32, character: (col1 - 1) as u32 },
-            end: lsp::Position { line: (line1 - 1) as u32, character: (col1 - 1 + width) as u32 },
+            start: lsp::Position {
+                line: (line1 - 1) as u32,
+                character: (col1 - 1) as u32,
+            },
+            end: lsp::Position {
+                line: (line1 - 1) as u32,
+                character: (col1 - 1 + width) as u32,
+            },
         };
         Ok(Some(lsp::GotoDefinitionResponse::Scalar(lsp::Location {
             uri: pos.text_document.uri,
@@ -373,7 +397,10 @@ fn main():
         // 符号表：fn / enum / variant（SAMPLE 中 helper 在第 5 行）
         let find = |name: &str| a.symbols.iter().find(|s| s.name == name).unwrap();
         let helper = find("helper");
-        assert_eq!((helper.kind, helper.line, helper.col), (SymbolKind::Fn, 5, 4));
+        assert_eq!(
+            (helper.kind, helper.line, helper.col),
+            (SymbolKind::Fn, 5, 4)
+        );
         let variant = find("A");
         assert_eq!(variant.kind, SymbolKind::Variant);
         assert_eq!(variant.container.as_deref(), Some("E"));
@@ -430,7 +457,10 @@ fn main():
         let d = &out[0];
         // 1 起始 → 0 起始
         assert_eq!(d.range.start.line, 1);
-        assert!(d.range.end.character > d.range.start.character, "range 必须非空（否则 VS Code 无波浪线）");
+        assert!(
+            d.range.end.character > d.range.start.character,
+            "range 必须非空（否则 VS Code 无波浪线）"
+        );
         assert_eq!(d.source.as_deref(), Some("dyad"));
         assert!(d.message.contains('→'), "hint 应并入 message");
     }

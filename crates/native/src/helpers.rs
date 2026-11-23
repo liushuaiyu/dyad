@@ -421,12 +421,7 @@ pub unsafe extern "C" fn h_jif(rt: *mut Rt, fb: *mut Value, sp: i64, guard: i64)
 }
 
 /// MakeRange：弹 to、from → Range（VM step L924 同校验序与文案）
-pub unsafe extern "C" fn h_make_range(
-    rt: *mut Rt,
-    fb: *mut Value,
-    sp: i64,
-    inclusive: i64,
-) -> i64 {
+pub unsafe extern "C" fn h_make_range(rt: *mut Rt, fb: *mut Value, sp: i64, inclusive: i64) -> i64 {
     let rt = &mut *rt;
     let t = read_v(fb, sp - VSZ);
     let f = read_v(fb, sp - 2 * VSZ);
@@ -494,16 +489,18 @@ pub unsafe extern "C" fn h_iter_next(
         let l = &*((fb as *const u8).byte_add((iter_off + 8) as usize)
             as *const Rc<std::cell::RefCell<Vec<Value>>>);
         let items = l.borrow();
-        if (idx as usize) < items.len() {
+        let ret = if (idx as usize) < items.len() {
             // 位拷贝槽位（对齐生成代码 copy_val 语义：槽位名义所有者、永不 drop）
             std::ptr::copy_nonoverlapping(&items[idx as usize], slot(fb, item_off), 1);
             // idx+1 裸写 tag+payload（16 字节，免 80B 整槽拷贝）
             let ip = slot(fb, idx_off) as *mut u64;
             std::ptr::write(ip, tags::INT);
             std::ptr::write(ip.byte_add(8), (idx + 1) as u64);
-            return 1;
-        }
-        return 0;
+            1
+        } else {
+            0
+        };
+        return ret;
     }
     // 回退（防御：IterMake 已物化为 List，此分支理论不可达）
     let idx = match read_v(fb, idx_off) {
@@ -780,9 +777,7 @@ pub unsafe extern "C" fn h_call_method(
         // Str.len / List.len：裸 tag 直查（插值热路径）
         let tag = unsafe { (fb as *const u64).byte_add(base as usize).read() };
         if tag == tags::STR {
-            let s = unsafe {
-                &*((fb as *const u8).byte_add((base + 8) as usize) as *const String)
-            };
+            let s = unsafe { &*((fb as *const u8).byte_add((base + 8) as usize) as *const String) };
             write_slot(fb, base, Value::Int(s.chars().count() as i64));
             return base + VSZ;
         }
@@ -854,7 +849,8 @@ pub unsafe extern "C" fn h_call_method(
     let out = {
         let vm = &mut *rt.vm;
         if matches!(recv, Value::PyHandle(_)) {
-            vm.py_call_method(recv, &name, pos, named).map(MethodOut::Value)
+            vm.py_call_method(recv, &name, pos, named)
+                .map(MethodOut::Value)
         } else {
             vm.call_method(recv, &name, pos, named)
         }
@@ -864,17 +860,15 @@ pub unsafe extern "C" fn h_call_method(
             write_slot(fb, base, v);
             base + VSZ
         }
-        Ok(MethodOut::Frame(code, args)) => {
-            match vm_exec_frame_now(rt, code, args) {
-                Ok(v) => {
-                    write_slot(fb, base, v);
-                    base + VSZ
-                }
-                Err(Flow::Panic(m)) => flow_panic(rt, m),
-                Err(Flow::Exit(c)) => flow_exit(rt, c),
-                Err(_) => flow_panic(rt, "方法调用产生意外控制流".into()),
+        Ok(MethodOut::Frame(code, args)) => match vm_exec_frame_now(rt, code, args) {
+            Ok(v) => {
+                write_slot(fb, base, v);
+                base + VSZ
             }
-        }
+            Err(Flow::Panic(m)) => flow_panic(rt, m),
+            Err(Flow::Exit(c)) => flow_exit(rt, c),
+            Err(_) => flow_panic(rt, "方法调用产生意外控制流".into()),
+        },
         // `?` 未捕获到当前函数边界：err 侧返回（值已写 *rt.ret）
         Err(Flow::Err(v)) => {
             *rt.ret = v;
@@ -897,12 +891,7 @@ fn vm_exec_frame_now(
 }
 
 /// MakeList：弹 argc 个 → 快照 List（VM step 同语义）
-pub unsafe extern "C" fn h_make_list(
-    rt: *mut Rt,
-    fb: *mut Value,
-    sp: i64,
-    argc: i64,
-) -> i64 {
+pub unsafe extern "C" fn h_make_list(rt: *mut Rt, fb: *mut Value, sp: i64, argc: i64) -> i64 {
     let rt = &mut *rt;
     let _ = rt;
     let items = pop_n(fb, sp, argc as usize);
@@ -994,7 +983,11 @@ pub unsafe extern "C" fn h_or_jump(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 
     match v {
         Value::Bool(true) => br_pack(1, sp),
         Value::Bool(false) => br_pack(0, sp - VSZ),
-        Value::EnumVariant { enum_name, variant, payload } if enum_name == "Option" => {
+        Value::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+        } if enum_name == "Option" => {
             if variant == "Some" && payload.len() == 1 {
                 write_slot(fb, sp - VSZ, payload.into_iter().next().unwrap());
                 br_pack(1, sp)
@@ -1002,7 +995,10 @@ pub unsafe extern "C" fn h_or_jump(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 
                 br_pack(0, sp - VSZ)
             }
         }
-        other => flow_panic_br(rt, format!("or 左侧应为 Bool 或 Option，得到 {}", display(&other))),
+        other => flow_panic_br(
+            rt,
+            format!("or 左侧应为 Bool 或 Option，得到 {}", display(&other)),
+        ),
     }
 }
 
@@ -1020,12 +1016,7 @@ pub unsafe extern "C" fn h_and_jump(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64
 
 /// Question `?`（分支协议）：Ok/Some 弹壳压载荷 →0 继续；err 侧经 From 收敛
 /// （决策 #19）写 err_slot →2 跳 epilogue；其他 →3 Panic（VM step 同文案）
-pub unsafe extern "C" fn h_question(
-    rt: *mut Rt,
-    fb: *mut Value,
-    sp: i64,
-    err_slot: i64,
-) -> i64 {
+pub unsafe extern "C" fn h_question(rt: *mut Rt, fb: *mut Value, sp: i64, err_slot: i64) -> i64 {
     let rt = &mut *rt;
     let v = read_v(fb, sp - VSZ);
     if let Some(p) = v.ok_payload() {
@@ -1044,7 +1035,10 @@ pub unsafe extern "C" fn h_question(
             Err(_) => flow_panic_br(rt, format!("? 产生意外控制流")),
         }
     } else {
-        flow_panic_br(rt, format!("? 仅作用于 Result/Option，得到 {}", display(&v)))
+        flow_panic_br(
+            rt,
+            format!("? 仅作用于 Result/Option，得到 {}", display(&v)),
+        )
     }
 }
 
@@ -1060,7 +1054,10 @@ pub unsafe extern "C" fn h_guard(rt: *mut Rt, fb: *mut Value, sp: i64, slot_idx:
         write_slot(fb, sp, p.clone());
         return br_pack(0, sp + VSZ);
     }
-    flow_panic_br(rt, format!("guard let 目标应为 Result/Option，得到 {}", display(&v)))
+    flow_panic_br(
+        rt,
+        format!("guard let 目标应为 Result/Option，得到 {}", display(&v)),
+    )
 }
 
 /// Panic(常量)：消息取常量池（VM step 同语义）
@@ -1195,12 +1192,9 @@ pub unsafe extern "C" fn h_str_build(
             let off = base + i as i64 * VSZ;
             // 裸读 tag：Int 段直写十进制；其余走 display
             if (fb as *const u64).byte_add(off as usize).read() == tags::INT {
-                push_i64(
-                    &mut out,
-                    unsafe {
-                        ((fb as *const u8).byte_add((off + 8) as usize) as *const i64).read()
-                    },
-                );
+                push_i64(&mut out, unsafe {
+                    ((fb as *const u8).byte_add((off + 8) as usize) as *const i64).read()
+                });
             } else {
                 out.push_str(&display(&read_v(fb, off)));
             }
@@ -1270,15 +1264,13 @@ pub unsafe extern "C" fn h_set_field(rt: *mut Rt, fb: *mut Value, sp: i64, name_
     let value = read_v(fb, sp - 2 * VSZ);
     let n = const_str_i(rt, name_c);
     let out = match recv {
-        Value::Struct(sname, fields) => {
-            match (*rt.vm).check_field_musts(&sname, &n, &value) {
-                Ok(()) => {
-                    fields.borrow_mut().insert(n, value);
-                    Ok(())
-                }
-                Err(e) => Err(e),
+        Value::Struct(sname, fields) => match (*rt.vm).check_field_musts(&sname, &n, &value) {
+            Ok(()) => {
+                fields.borrow_mut().insert(n, value);
+                Ok(())
             }
-        }
+            Err(e) => Err(e),
+        },
         other => Err(Flow::Panic(format!(
             "不能对非 struct 值赋字段：{}",
             display(&other)
@@ -1305,7 +1297,10 @@ pub unsafe extern "C" fn h_index_get(rt: *mut Rt, fb: *mut Value, sp: i64) -> i6
             let items = l.borrow();
             let n = *n;
             if n < 0 || n as usize >= items.len() {
-                Err(Flow::Panic(format!("下标越界：{n}（长度 {}）", items.len())))
+                Err(Flow::Panic(format!(
+                    "下标越界：{n}（长度 {}）",
+                    items.len()
+                )))
             } else {
                 Ok(items[n as usize].clone())
             }
@@ -1314,9 +1309,7 @@ pub unsafe extern "C" fn h_index_get(rt: *mut Rt, fb: *mut Value, sp: i64) -> i6
             Some(v) => Ok(v),
             None => Err(Flow::Panic(format!("Map 无键 {k}"))),
         },
-        (Value::PyHandle(_), _) => {
-            dyad_interp::py::get_item(&r, &i).map_err(Flow::Panic)
-        }
+        (Value::PyHandle(_), _) => dyad_interp::py::get_item(&r, &i).map_err(Flow::Panic),
         _ => Err(Flow::Panic(format!(
             "不支持下标访问：{}[{}]",
             display(&r),
@@ -1345,7 +1338,10 @@ pub unsafe extern "C" fn h_index_set(rt: *mut Rt, fb: *mut Value, sp: i64) -> i6
             let mut items = l.borrow_mut();
             let n = *n;
             if n < 0 || n as usize >= items.len() {
-                Err(Flow::Panic(format!("下标越界：{n}（长度 {}）", items.len())))
+                Err(Flow::Panic(format!(
+                    "下标越界：{n}（长度 {}）",
+                    items.len()
+                )))
             } else {
                 items[n as usize] = value;
                 Ok(())
@@ -1450,12 +1446,7 @@ pub unsafe extern "C" fn h_spawn_seq(rt: *mut Rt, fb: *mut Value, sp: i64) -> i6
 }
 
 /// SpawnCall：栈 callee + argc 实参 → 绿色线程任务（延迟执行；spawn 时校验）
-pub unsafe extern "C" fn h_spawn_call(
-    rt: *mut Rt,
-    fb: *mut Value,
-    sp: i64,
-    argc: i64,
-) -> i64 {
+pub unsafe extern "C" fn h_spawn_call(rt: *mut Rt, fb: *mut Value, sp: i64, argc: i64) -> i64 {
     let rt = &mut *rt;
     let args = pop_n(fb, sp, argc as usize);
     let callee = read_v(fb, sp - (argc + 1) * VSZ);
@@ -1483,7 +1474,10 @@ pub unsafe extern "C" fn h_match_variant(
     let name_c = (packed & 0xFFFF_FFFF) as i64;
     let v = read_v(fb, slot_idx * VSZ);
     let nme = const_str_i(rt, name_c);
-    if let Value::EnumVariant { variant, payload, .. } = v {
+    if let Value::EnumVariant {
+        variant, payload, ..
+    } = v
+    {
         if variant == nme && payload.len() == n {
             for (i, p) in payload.into_iter().enumerate() {
                 write_slot(fb, sp + i as i64 * VSZ, p);
@@ -1727,4 +1721,3 @@ pub unsafe extern "C" fn h_register_defer(rt: *mut Rt, fb: *mut Value, sp: i64, 
     rt.defer_stack.push((d as u32, fb as usize));
     0
 }
-

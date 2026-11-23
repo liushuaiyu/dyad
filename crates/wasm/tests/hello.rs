@@ -92,9 +92,8 @@ fn bool_const_inline() {
 
 #[test]
 fn locals_push_store() {
-    let (out, _) = parity(
-        "fn main() -> Int:\n    let x = 5\n    let y = x * 2\n    return y - 1\n",
-    );
+    let (out, _) =
+        parity("fn main() -> Int:\n    let x = 5\n    let y = x * 2\n    return y - 1\n");
     assert_eq!(out, Out::Done("9".into()));
 }
 
@@ -159,10 +158,7 @@ fn compile_latency_under_100ms() {
         let t = std::time::Instant::now();
         let wb = wasm_assemble(src).expect("装配失败");
         let dt = t.elapsed();
-        assert!(
-            dt.as_millis() < 100,
-            "编译延迟 {dt:?} 超出 100ms 硬门槛"
-        );
+        assert!(dt.as_millis() < 100, "编译延迟 {dt:?} 超出 100ms 硬门槛");
         let _ = wb;
     }
 }

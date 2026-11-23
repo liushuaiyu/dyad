@@ -21,10 +21,19 @@ fn main() {
             for it in &p.items {
                 match it {
                     dyad_syntax::ast::Item::Use(u) => {
-                        println!("  use {} alias={:?} sel={:?}", u.path.join("."), u.alias, u.selective)
+                        println!(
+                            "  use {} alias={:?} sel={:?}",
+                            u.path.join("."),
+                            u.alias,
+                            u.selective
+                        )
                     }
-                    dyad_syntax::ast::Item::Struct(s) => println!("  struct {} ({} 字段)", s.name, s.fields.len()),
-                    dyad_syntax::ast::Item::Enum(e) => println!("  enum {} ({} 变体)", e.name, e.variants.len()),
+                    dyad_syntax::ast::Item::Struct(s) => {
+                        println!("  struct {} ({} 字段)", s.name, s.fields.len())
+                    }
+                    dyad_syntax::ast::Item::Enum(e) => {
+                        println!("  enum {} ({} 变体)", e.name, e.variants.len())
+                    }
                     dyad_syntax::ast::Item::Impl(i) => match &i.target {
                         dyad_syntax::ast::ImplTarget::Inherent { name, .. } => {
                             println!("  impl {name} ({} fn)", i.fns.len())
@@ -33,7 +42,9 @@ fn main() {
                             println!("  impl From for {for_name} ({} fn)", i.fns.len())
                         }
                     },
-                    dyad_syntax::ast::Item::Fn(f) => println!("  fn {} ({} 参数)", f.name, f.params.len()),
+                    dyad_syntax::ast::Item::Fn(f) => {
+                        println!("  fn {} ({} 参数)", f.name, f.params.len())
+                    }
                 }
             }
         }

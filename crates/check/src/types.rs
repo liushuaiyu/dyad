@@ -22,9 +22,15 @@ pub enum Ty {
     Py,
     Var(u32),
     /// 具名类型：List / Map / Result / Option / Task / JoinError / struct / enum / 外部类型
-    Named { name: String, args: Vec<TyRef> },
+    Named {
+        name: String,
+        args: Vec<TyRef>,
+    },
     Tuple(Vec<TyRef>),
-    Fn { params: Vec<TyRef>, ret: TyRef },
+    Fn {
+        params: Vec<TyRef>,
+        ret: TyRef,
+    },
 }
 
 pub type TyRef = Rc<Ty>;
@@ -32,18 +38,41 @@ pub type TyRef = Rc<Ty>;
 // ── 便捷构造 ────────────────────────────────────────────────
 
 pub fn named(name: &str, args: Vec<TyRef>) -> TyRef {
-    Rc::new(Ty::Named { name: name.into(), args })
+    Rc::new(Ty::Named {
+        name: name.into(),
+        args,
+    })
 }
-pub fn tint() -> TyRef { Rc::new(Ty::Int) }
-pub fn tfloat() -> TyRef { Rc::new(Ty::Float) }
-pub fn tbool() -> TyRef { Rc::new(Ty::Bool) }
-pub fn tstring() -> TyRef { Rc::new(Ty::String) }
-pub fn tduration() -> TyRef { Rc::new(Ty::Duration) }
-pub fn tunit() -> TyRef { Rc::new(Ty::Unit) }
-pub fn tnever() -> TyRef { Rc::new(Ty::Never) }
-pub fn tpy() -> TyRef { Rc::new(Ty::Py) }
-pub fn tuple_ty(ts: Vec<TyRef>) -> TyRef { Rc::new(Ty::Tuple(ts)) }
-pub fn fn_ty(params: Vec<TyRef>, ret: TyRef) -> TyRef { Rc::new(Ty::Fn { params, ret }) }
+pub fn tint() -> TyRef {
+    Rc::new(Ty::Int)
+}
+pub fn tfloat() -> TyRef {
+    Rc::new(Ty::Float)
+}
+pub fn tbool() -> TyRef {
+    Rc::new(Ty::Bool)
+}
+pub fn tstring() -> TyRef {
+    Rc::new(Ty::String)
+}
+pub fn tduration() -> TyRef {
+    Rc::new(Ty::Duration)
+}
+pub fn tunit() -> TyRef {
+    Rc::new(Ty::Unit)
+}
+pub fn tnever() -> TyRef {
+    Rc::new(Ty::Never)
+}
+pub fn tpy() -> TyRef {
+    Rc::new(Ty::Py)
+}
+pub fn tuple_ty(ts: Vec<TyRef>) -> TyRef {
+    Rc::new(Ty::Tuple(ts))
+}
+pub fn fn_ty(params: Vec<TyRef>, ret: TyRef) -> TyRef {
+    Rc::new(Ty::Fn { params, ret })
+}
 
 /// 多态方案：`gens` 是 `ty` 中每次使用需替换为新变量的变量 id
 #[derive(Debug, Clone)]
@@ -73,11 +102,11 @@ impl Subst {
     /// 深度解析：把变量追到底，并解析复合类型的成分
     pub fn resolve(&self, t: &TyRef) -> TyRef {
         match &**t {
-            Ty::Var(id) => self.map.get(id).map_or_else(|| t.clone(), |t2| self.resolve(t2)),
-            Ty::Named { name, args } => named(
-                name,
-                args.iter().map(|a| self.resolve(a)).collect(),
-            ),
+            Ty::Var(id) => self
+                .map
+                .get(id)
+                .map_or_else(|| t.clone(), |t2| self.resolve(t2)),
+            Ty::Named { name, args } => named(name, args.iter().map(|a| self.resolve(a)).collect()),
             Ty::Tuple(ts) => tuple_ty(ts.iter().map(|a| self.resolve(a)).collect()),
             Ty::Fn { params, ret } => fn_ty(
                 params.iter().map(|a| self.resolve(a)).collect(),
@@ -138,9 +167,16 @@ impl Subst {
                 }
                 Ok(())
             }
-            (Ty::Fn { params: p1, ret: r1 }, Ty::Fn { params: p2, ret: r2 })
-                if p1.len() == p2.len() =>
-            {
+            (
+                Ty::Fn {
+                    params: p1,
+                    ret: r1,
+                },
+                Ty::Fn {
+                    params: p2,
+                    ret: r2,
+                },
+            ) if p1.len() == p2.len() => {
                 for (x, y) in p1.iter().zip(p2) {
                     self.unify(x, y).map_err(|_| (a.clone(), b.clone()))?;
                 }

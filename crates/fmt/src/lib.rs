@@ -115,7 +115,10 @@ impl Fmt {
             let payload = if v.payload.is_empty() {
                 String::new()
             } else {
-                format!("({})", v.payload.iter().map(ty).collect::<Vec<_>>().join(", "))
+                format!(
+                    "({})",
+                    v.payload.iter().map(ty).collect::<Vec<_>>().join(", ")
+                )
             };
             self.line(1, &format!("{}{}", v.name, payload));
         }
@@ -128,7 +131,10 @@ impl Fmt {
                 let args = if type_args.is_empty() {
                     String::new()
                 } else {
-                    format!("[{}]", type_args.iter().map(ty).collect::<Vec<_>>().join(", "))
+                    format!(
+                        "[{}]",
+                        type_args.iter().map(ty).collect::<Vec<_>>().join(", ")
+                    )
                 };
                 format!("impl {name}{args}:")
             }
@@ -191,7 +197,13 @@ impl Fmt {
 
     fn stmt(&mut self, s: &Stmt, level: usize) {
         match s {
-            Stmt::Let { pat, mutable, ty: t, value, .. } => {
+            Stmt::Let {
+                pat,
+                mutable,
+                ty: t,
+                value,
+                ..
+            } => {
                 let mut l = String::from("let ");
                 if *mutable {
                     l.push_str("mut ");
@@ -203,7 +215,12 @@ impl Fmt {
                 l.push_str(&format!(" = {}", expr(value)));
                 self.line(level, &l);
             }
-            Stmt::Guard { pat, expr: e, else_body, .. } => {
+            Stmt::Guard {
+                pat,
+                expr: e,
+                else_body,
+                ..
+            } => {
                 let mut l = String::from("guard ");
                 if let Some(p) = pat {
                     l.push_str(&format!("let {} = ", pattern(p)));
@@ -212,8 +229,12 @@ impl Fmt {
                 self.line(level, &l);
                 self.block(else_body, level + 1);
             }
-            Stmt::If { cond, then, else_, .. } => self.if_chain(level, "", cond, then, else_.as_ref()),
-            Stmt::For { pat, iter, body, .. } => {
+            Stmt::If {
+                cond, then, else_, ..
+            } => self.if_chain(level, "", cond, then, else_.as_ref()),
+            Stmt::For {
+                pat, iter, body, ..
+            } => {
                 self.line(level, &format!("for {} in {}:", pattern(pat), expr(iter)));
                 self.block(body, level + 1);
             }
@@ -225,20 +246,35 @@ impl Fmt {
                 self.line(level, &l);
             }
             Stmt::Defer(e, _) => self.line(level, &format!("defer {}", expr(e))),
-            Stmt::Assign { target, op, value, .. } => {
-                self.line(level, &format!("{} {} {}", expr(target), assign_op(op), expr(value)));
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                self.line(
+                    level,
+                    &format!("{} {} {}", expr(target), assign_op(op), expr(value)),
+                );
             }
             Stmt::Expr(e, _) => self.line(level, &expr(e)),
         }
     }
 
     /// if / else if / else 链（prefix 为 "else " 时内联渲染 else if）
-    fn if_chain(&mut self, level: usize, prefix: &str, cond: &Expr, then: &Block, else_: Option<&ElseBranch>) {
+    fn if_chain(
+        &mut self,
+        level: usize,
+        prefix: &str,
+        cond: &Expr,
+        then: &Block,
+        else_: Option<&ElseBranch>,
+    ) {
         self.line(level, &format!("{prefix}if {}:", expr(cond)));
         self.block(then, level + 1);
         match else_ {
             Some(ElseBranch::If(inner)) => {
-                if let Stmt::If { cond, then, else_, .. } = inner.as_ref() {
+                if let Stmt::If {
+                    cond, then, else_, ..
+                } = inner.as_ref()
+                {
                     self.if_chain(level, "else ", cond, then, else_.as_ref());
                 }
             }
@@ -274,7 +310,10 @@ fn assign_op(op: &AssignOp) -> &'static str {
 fn constraint(c: &Constraint) -> String {
     let mut s = c.path.join(".");
     if !c.args.is_empty() {
-        s.push_str(&format!("({})", c.args.iter().map(expr).collect::<Vec<_>>().join(", ")));
+        s.push_str(&format!(
+            "({})",
+            c.args.iter().map(expr).collect::<Vec<_>>().join(", ")
+        ));
     }
     s
 }
@@ -285,11 +324,17 @@ fn pattern(p: &Pattern) -> String {
     match p {
         Pattern::Wildcard => "_".to_string(),
         Pattern::Binding(n) => n.clone(),
-        Pattern::Tuple(ps) => format!("({})", ps.iter().map(pattern).collect::<Vec<_>>().join(", ")),
+        Pattern::Tuple(ps) => format!(
+            "({})",
+            ps.iter().map(pattern).collect::<Vec<_>>().join(", ")
+        ),
         Pattern::Variant { path, payloads } => {
             let mut s = path.join(".");
             if let Some(ps) = payloads {
-                s.push_str(&format!("({})", ps.iter().map(pattern).collect::<Vec<_>>().join(", ")));
+                s.push_str(&format!(
+                    "({})",
+                    ps.iter().map(pattern).collect::<Vec<_>>().join(", ")
+                ));
             }
             s
         }
@@ -300,10 +345,25 @@ fn pattern(p: &Pattern) -> String {
 fn literal(l: &Lit) -> String {
     match l {
         Lit::Int(s) | Lit::Float(s) => s.clone(),
-        // 字符串内容为原始 token 文本（转义序列原样保留），重加引号即可
-        Lit::Str(s) => format!("\"{s}\""),
+        // AST 中的字符串已是反转义后的运行时文本，写回需重新转义（v0.2 转义语义）
+        Lit::Str(s) => format!("\"{}\"", escape_str_lit(s)),
         Lit::Bool(b) => b.to_string(),
     }
+}
+
+/// Lit 文本写回转义：\ → \\ 、" → \" 、{ → {{ 、} → }}（与 parser unescape_lit / split_interp 对偶）
+fn escape_str_lit(t: &str) -> String {
+    let mut out = String::with_capacity(t.len() + 8);
+    for c in t.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ── 类型 ────────────────────────────────────────────────────
@@ -313,14 +373,20 @@ fn ty(t: &Type) -> String {
         Type::Path { path, args } => {
             let mut s = path.join(".");
             if !args.is_empty() {
-                s.push_str(&format!("[{}]", args.iter().map(ty).collect::<Vec<_>>().join(", ")));
+                s.push_str(&format!(
+                    "[{}]",
+                    args.iter().map(ty).collect::<Vec<_>>().join(", ")
+                ));
             }
             s
         }
         Type::Option(inner) => format!("{}?", ty(inner)),
         Type::Tuple(ts) => format!("({})", ts.iter().map(ty).collect::<Vec<_>>().join(", ")),
         Type::Fn { params, ret } => {
-            let mut s = format!("fn({})", params.iter().map(ty).collect::<Vec<_>>().join(", "));
+            let mut s = format!(
+                "fn({})",
+                params.iter().map(ty).collect::<Vec<_>>().join(", ")
+            );
             if let Some(r) = ret {
                 s.push_str(&format!(" -> {}", ty(r)));
             }
@@ -401,7 +467,7 @@ fn expr(e: &Expr) -> String {
             let mut s = String::from("\"");
             for p in parts {
                 match p {
-                    StrPart::Lit(t) => s.push_str(t),
+                    StrPart::Lit(t) => s.push_str(&escape_str_lit(t)),
                     StrPart::Interp(inner) => s.push_str(&format!("{{{}}}", expr(inner))),
                 }
             }
@@ -409,17 +475,32 @@ fn expr(e: &Expr) -> String {
             s
         }
         Expr::List { items, .. } => {
-            format!("[{}]", items.iter().map(expr).collect::<Vec<_>>().join(", "))
+            format!(
+                "[{}]",
+                items.iter().map(expr).collect::<Vec<_>>().join(", ")
+            )
         }
         Expr::Tuple { items, .. } => {
-            format!("({})", items.iter().map(expr).collect::<Vec<_>>().join(", "))
+            format!(
+                "({})",
+                items.iter().map(expr).collect::<Vec<_>>().join(", ")
+            )
         }
         Expr::Path { segs, .. } => segs.join("."),
         Expr::Field { recv, name, .. } => format!("{}.{}", at_least(recv, 8), name),
-        Expr::Method { recv, name, type_args, args, .. } => {
+        Expr::Method {
+            recv,
+            name,
+            type_args,
+            args,
+            ..
+        } => {
             let mut s = format!("{}.{}", at_least(recv, 8), name);
             if !type_args.is_empty() {
-                s.push_str(&format!("[{}]", type_args.iter().map(ty).collect::<Vec<_>>().join(", ")));
+                s.push_str(&format!(
+                    "[{}]",
+                    type_args.iter().map(ty).collect::<Vec<_>>().join(", ")
+                ));
             }
             s.push_str(&format!("({})", args_str(args)));
             s
@@ -430,9 +511,19 @@ fn expr(e: &Expr) -> String {
         Expr::UnaryNeg { inner, .. } => format!("-{}", at_least(inner, 8)),
         Expr::Binary { op, lhs, rhs, .. } => {
             let p = op_prec(op);
-            format!("{} {} {}", at_least(lhs, p), op_str(op), at_least(rhs, p + 1))
+            format!(
+                "{} {} {}",
+                at_least(lhs, p),
+                op_str(op),
+                at_least(rhs, p + 1)
+            )
         }
-        Expr::Range { from, to, inclusive, .. } => {
+        Expr::Range {
+            from,
+            to,
+            inclusive,
+            ..
+        } => {
             let mut s = at_least(from, 5);
             s.push_str(if *inclusive { "..=" } else { ".." });
             if let Some(t) = to {
@@ -440,7 +531,9 @@ fn expr(e: &Expr) -> String {
             }
             s
         }
-        Expr::Match { scrutinee, arms, .. } => {
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
             // 嵌套缩进由调用方 block/line 处理不了——match 是多行结构，
             // 这里渲染为带回车的多行文本交给 stmt 层逐行输出
             let mut f = Fmt { out: String::new() };

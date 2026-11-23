@@ -11,20 +11,45 @@ use dyad_syntax::Program;
 use crate::instr::{CodeObj, CompiledProgram, Const, Instr, ParamInfo};
 
 /// 内建单段函数（对齐 interp eval_call_path 单段分支）
-const BUILTIN_SINGLE: [&str; 11] = [
-    "Ok", "Err", "Some", "None", "Failed", "Elapsed", "Cancelled", "Semaphore", "range", "zip",
+const BUILTIN_SINGLE: [&str; 12] = [
+    "Ok",
+    "Err",
+    "Some",
+    "None",
+    "Failed",
+    "Elapsed",
+    "Cancelled",
+    "Semaphore",
+    "range",
+    "zip",
     "exit",
+    "Server",
 ];
 
-/// 内建两段路径（log/env/fs/csv，按 segs.len()==2 分派）
-const BUILTIN_TWO: [(&str, &str); 7] = [
+/// 内建两段路径（log/env/fs/csv/json/http，按 segs.len()==2 分派）
+const BUILTIN_TWO: [(&str, &str); 22] = [
     ("log", "info"),
     ("log", "warn"),
     ("log", "error"),
     ("env", "required"),
     ("env", "get"),
     ("fs", "glob"),
+    ("fs", "exists"),
+    ("fs", "read"),
+    ("fs", "write"),
+    ("fs", "append"),
+    ("fs", "mkdir"),
+    ("fs", "mkdir_all"),
+    ("fs", "remove"),
+    ("fs", "remove_all"),
+    ("fs", "list"),
     ("csv", "read"),
+    ("json", "parse"),
+    ("json", "stringify"),
+    ("http", "get"),
+    ("http", "post"),
+    ("http", "put"),
+    ("http", "delete"),
 ];
 
 /// 内建空载荷变体裸引用（对齐 interp lookup 兜底）
@@ -374,14 +399,22 @@ impl Compiler {
                 let end = fc.here();
                 fc.patch(skip, end);
             }
-            Stmt::Guard { pat, expr, else_body, .. } => {
+            Stmt::Guard {
+                pat,
+                expr,
+                else_body,
+                ..
+            } => {
                 self.compile_expr(fc, expr)?;
                 let mut to_else = Vec::new();
                 let mut fails = Vec::new();
                 match pat {
                     None => {
                         // 无 let：条件值直接由 JumpIfFalse 弹出（勿存隐藏槽）
-                        to_else.push(fc.emit(Instr::JumpIfFalse { target: 0, guard: true }));
+                        to_else.push(fc.emit(Instr::JumpIfFalse {
+                            target: 0,
+                            guard: true,
+                        }));
                     }
                     Some(p) => {
                         let h = fc.slots.alloc_anon();
@@ -402,9 +435,14 @@ impl Compiler {
                 let main_at = fc.here();
                 fc.patch(skip_else, main_at);
             }
-            Stmt::If { cond, then, else_, .. } => {
+            Stmt::If {
+                cond, then, else_, ..
+            } => {
                 self.compile_expr(fc, cond)?;
-                let to_else = fc.emit(Instr::JumpIfFalse { target: 0, guard: false });
+                let to_else = fc.emit(Instr::JumpIfFalse {
+                    target: 0,
+                    guard: false,
+                });
                 self.compile_block_stmts(fc, then)?;
                 let mut to_end = None;
                 if else_.is_some() {
@@ -423,7 +461,9 @@ impl Compiler {
                     fc.patch(j, end);
                 }
             }
-            Stmt::For { pat, iter, body, .. } => {
+            Stmt::For {
+                pat, iter, body, ..
+            } => {
                 self.compile_expr(fc, iter)?;
                 fc.emit(Instr::IterMake);
                 let iter_s = fc.slots.alloc_anon();
@@ -450,7 +490,10 @@ impl Compiler {
                     fc.patch(f, pf);
                 }
                 let prefix = self.str_idx("for 模式不匹配 ");
-                fc.emit(Instr::PanicShow { slot: item_s, prefix });
+                fc.emit(Instr::PanicShow {
+                    slot: item_s,
+                    prefix,
+                });
                 let pat_end = fc.here();
                 fc.patch(skip, pat_end);
                 self.compile_block_stmts(fc, body)?;
@@ -473,7 +516,9 @@ impl Compiler {
                 fc.defers.push(d);
                 fc.emit(Instr::RegisterDefer(d));
             }
-            Stmt::Assign { target, op, value, .. } => {
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
                 self.compile_assign(fc, target, *op, value)?;
             }
             Stmt::Expr(e, _) => {
@@ -623,7 +668,13 @@ impl Compiler {
                 let n = self.name_idx(name);
                 fc.emit(Instr::GetField(n));
             }
-            Expr::Method { recv, name, type_args, args, .. } => {
+            Expr::Method {
+                recv,
+                name,
+                type_args,
+                args,
+                ..
+            } => {
                 // FFI：x.as[T]() 显式下转（决策 #18）→ AsPy（Py 句柄 isinstance → Option[T]）
                 if name == "as" && !type_args.is_empty() {
                     if let Type::Path { path, .. } = &type_args[0] {
@@ -652,7 +703,11 @@ impl Compiler {
                     }
                 }
                 let n = self.name_idx(name);
-                fc.emit(Instr::CallMethod { name: n, argc, names });
+                fc.emit(Instr::CallMethod {
+                    name: n,
+                    argc,
+                    names,
+                });
             }
             Expr::Call { callee, args, .. } => self.compile_call(fc, callee, args)?,
             Expr::Index { recv, idx, .. } => {
@@ -670,7 +725,10 @@ impl Compiler {
                         s
                     }
                 };
-                let q = fc.emit(Instr::Question { err_slot: es, epilogue: 0 });
+                let q = fc.emit(Instr::Question {
+                    err_slot: es,
+                    epilogue: 0,
+                });
                 fc.question_fix.push(q);
             }
             Expr::UnaryNeg { inner, .. } => {
@@ -711,12 +769,19 @@ impl Compiler {
                     }
                 }
             }
-            Expr::Range { from, to, inclusive, .. } => {
+            Expr::Range {
+                from,
+                to,
+                inclusive,
+                ..
+            } => {
                 self.compile_expr(fc, from)?;
                 match to {
                     Some(t) => {
                         self.compile_expr(fc, t)?;
-                        fc.emit(Instr::MakeRange { inclusive: *inclusive });
+                        fc.emit(Instr::MakeRange {
+                            inclusive: *inclusive,
+                        });
                     }
                     None => {
                         let m1 = self.str_idx("range 起点应为 Int");
@@ -727,7 +792,9 @@ impl Compiler {
                     }
                 }
             }
-            Expr::Match { scrutinee, arms, .. } => self.compile_match(fc, scrutinee, arms)?,
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.compile_match(fc, scrutinee, arms)?,
             Expr::Closure { params, body, .. } => {
                 self.compile_closure(fc, params, body)?;
             }
@@ -905,12 +972,7 @@ impl Compiler {
 
     // ── 调用 ──
 
-    fn compile_call(
-        &mut self,
-        fc: &mut FnComp,
-        callee: &Expr,
-        args: &[Arg],
-    ) -> Result<(), String> {
+    fn compile_call(&mut self, fc: &mut FnComp, callee: &Expr, args: &[Arg]) -> Result<(), String> {
         match callee {
             Expr::Path { segs, .. } => self.compile_call_path(fc, segs, args),
             _ => {
@@ -1079,7 +1141,11 @@ impl Compiler {
                 }
             }
             let p = self.name_idx(&segs.join("."));
-            fc.emit(Instr::CallPy { path: p, argc, names });
+            fc.emit(Instr::CallPy {
+                path: p,
+                argc,
+                names,
+            });
             return Ok(());
         }
         // 方法分派兜底：前缀=接收者（字段链）、末段=方法名（xs.len() / b.items.push(v)）
@@ -1101,7 +1167,11 @@ impl Compiler {
                 }
             }
             let n = self.name_idx(last);
-            fc.emit(Instr::CallMethod { name: n, argc, names });
+            fc.emit(Instr::CallMethod {
+                name: n,
+                argc,
+                names,
+            });
             return Ok(());
         }
         self.eval_drop_args(fc, args)?;
@@ -1117,10 +1187,7 @@ impl Compiler {
             1 => self.seg_resolvable(fc, &prefix[0]),
             2 => {
                 if let Some(vs) = self.enums.get(&prefix[0]) {
-                    if vs
-                        .iter()
-                        .any(|(v, n)| v == &prefix[1] && *n == 0)
-                    {
+                    if vs.iter().any(|(v, n)| v == &prefix[1] && *n == 0) {
                         return true;
                     }
                 }
@@ -1224,7 +1291,11 @@ impl Compiler {
             Pattern::Binding(name) => {
                 let dst = fc.slots.alloc(name);
                 let n = self.name_idx(name);
-                fc.emit(Instr::MatchBare { slot: src, name: n, dst });
+                fc.emit(Instr::MatchBare {
+                    slot: src,
+                    name: n,
+                    dst,
+                });
             }
             Pattern::Literal(l) => {
                 let c = match l {
@@ -1234,7 +1305,11 @@ impl Compiler {
                     Lit::Bool(b) => Const::Bool(*b),
                 };
                 let idx = self.const_idx(c);
-                fails.push(fc.emit(Instr::MatchLiteral { slot: src, lit: idx, fail: 0 }));
+                fails.push(fc.emit(Instr::MatchLiteral {
+                    slot: src,
+                    lit: idx,
+                    fail: 0,
+                }));
             }
             Pattern::Tuple(ps) => {
                 fails.push(fc.emit(Instr::MatchTuple {
@@ -1472,10 +1547,12 @@ fn stmt_has_defer(s: &Stmt) -> bool {
     match s {
         Stmt::Defer(..) => true,
         Stmt::Let { value, .. } => expr_has_defer(value),
-        Stmt::Guard { expr, else_body, .. } => {
-            expr_has_defer(expr) || block_has_defer(else_body)
-        }
-        Stmt::If { cond, then, else_, .. } => {
+        Stmt::Guard {
+            expr, else_body, ..
+        } => expr_has_defer(expr) || block_has_defer(else_body),
+        Stmt::If {
+            cond, then, else_, ..
+        } => {
             expr_has_defer(cond)
                 || block_has_defer(then)
                 || else_.as_ref().map(else_has_defer).unwrap_or(false)
@@ -1499,11 +1576,15 @@ fn expr_has_defer(e: &Expr) -> bool {
     match e {
         // 闭包体独立编译为 code object，其 defer 不属于本函数
         Expr::Closure { .. } => false,
-        Expr::Int { .. } | Expr::Float { .. } | Expr::Duration { .. } | Expr::Bool { .. }
-        | Expr::NoneLit { .. } | Expr::Path { .. } => false,
-        Expr::Str { parts, .. } => parts.iter().any(|p| {
-            matches!(p, StrPart::Interp(x) if expr_has_defer(x))
-        }),
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Duration { .. }
+        | Expr::Bool { .. }
+        | Expr::NoneLit { .. }
+        | Expr::Path { .. } => false,
+        Expr::Str { parts, .. } => parts
+            .iter()
+            .any(|p| matches!(p, StrPart::Interp(x) if expr_has_defer(x))),
         Expr::List { items, .. } | Expr::Tuple { items, .. } => items.iter().any(expr_has_defer),
         Expr::Field { recv, .. }
         | Expr::Question { inner: recv, .. }
@@ -1520,7 +1601,9 @@ fn expr_has_defer(e: &Expr) -> bool {
         Expr::Range { from, to, .. } => {
             expr_has_defer(from) || to.as_ref().map(|t| expr_has_defer(t)).unwrap_or(false)
         }
-        Expr::Match { scrutinee, arms, .. } => {
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
             expr_has_defer(scrutinee)
                 || arms.iter().any(|a| match &a.body {
                     MatchBody::Expr(x) => expr_has_defer(x),

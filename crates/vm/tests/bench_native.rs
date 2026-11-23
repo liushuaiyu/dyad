@@ -187,7 +187,10 @@ fn value_map_closure() -> i64 {
     let mut total: i64 = 0;
     for i in 0..black_box(2000i64) {
         // 每轮闭包对象分配（对齐 MakeClosure：Rc 分配 + 捕获快照）
-        let closure = Rc::new(VmClosureVal { code_idx: 0, captures: vec![Value::Int(black_box(i))] });
+        let closure = Rc::new(VmClosureVal {
+            code_idx: 0,
+            captures: vec![Value::Int(black_box(i))],
+        });
         let cap = &closure.captures[0];
         let ys: Vec<Value> = match &xs {
             Value::List(items) => items
@@ -254,7 +257,11 @@ fn bench_native_ceiling() {
             dyad_interp::RunOutcome::Done(v) => v,
             _ => panic!(),
         };
-        assert_eq!(as_int(&value_loop_sum()), as_int(&vm_v), "loop_sum 三层结果不一致");
+        assert_eq!(
+            as_int(&value_loop_sum()),
+            as_int(&vm_v),
+            "loop_sum 三层结果不一致"
+        );
         assert_eq!(as_int(&value_loop_sum_shared()), as_int(&vm_v));
         assert_eq!(raw_loop_sum(), as_int(&vm_v));
 
@@ -286,7 +293,11 @@ fn bench_native_ceiling() {
             dyad_interp::RunOutcome::Done(v) => v,
             _ => panic!(),
         };
-        assert_eq!(value_interpolation() as i64, as_int(&vm_v), "interpolation 结果不一致");
+        assert_eq!(
+            value_interpolation() as i64,
+            as_int(&vm_v),
+            "interpolation 结果不一致"
+        );
         assert_eq!(raw_interpolation() as i64, as_int(&vm_v));
     }
 
@@ -295,41 +306,86 @@ fn bench_native_ceiling() {
             "loop_sum（5 万次循环累加+整除）",
             LOOP_SUM,
             vm_time(LOOP_SUM, VM_RUNS),
-            time_min(|| { value_loop_sum(); }, FAST_RUNS),
-            time_min(|| { raw_loop_sum(); }, FAST_RUNS),
-            Some(time_min(|| { value_loop_sum_shared(); }, FAST_RUNS)),
+            time_min(
+                || {
+                    value_loop_sum();
+                },
+                FAST_RUNS,
+            ),
+            time_min(
+                || {
+                    raw_loop_sum();
+                },
+                FAST_RUNS,
+            ),
+            Some(time_min(
+                || {
+                    value_loop_sum_shared();
+                },
+                FAST_RUNS,
+            )),
         ),
         (
             "fib(20)（递归 ~2.2 万次调用）",
             FIB,
             vm_time(FIB, VM_RUNS),
-            time_min(|| {
-                let n = Value::Int(20);
-                value_fib(&n);
-            }, FAST_RUNS),
-            time_min(|| { raw_fib(black_box(20)); }, FAST_RUNS),
+            time_min(
+                || {
+                    let n = Value::Int(20);
+                    value_fib(&n);
+                },
+                FAST_RUNS,
+            ),
+            time_min(
+                || {
+                    raw_fib(black_box(20));
+                },
+                FAST_RUNS,
+            ),
             None,
         ),
         (
             "map_closure（2000 轮 × 8 元素闭包映射）",
             MAP_CLOSURE,
             vm_time(MAP_CLOSURE, VM_RUNS),
-            time_min(|| { value_map_closure(); }, FAST_RUNS),
-            time_min(|| { raw_map_closure(); }, FAST_RUNS),
+            time_min(
+                || {
+                    value_map_closure();
+                },
+                FAST_RUNS,
+            ),
+            time_min(
+                || {
+                    raw_map_closure();
+                },
+                FAST_RUNS,
+            ),
             None,
         ),
         (
             "interpolation（3000 轮字符串插值）",
             INTERPOLATION,
             vm_time(INTERPOLATION, VM_RUNS),
-            time_min(|| { value_interpolation(); }, FAST_RUNS),
-            time_min(|| { raw_interpolation(); }, FAST_RUNS),
+            time_min(
+                || {
+                    value_interpolation();
+                },
+                FAST_RUNS,
+            ),
+            time_min(
+                || {
+                    raw_interpolation();
+                },
+                FAST_RUNS,
+            ),
             None,
         ),
     ];
 
-    println!("\n{:<36} {:>9} {:>9} {:>9} {:>10} {:>10} {:>8}",
-        "程序", "vm(µs)", "value", "shared", "raw", "vm/value", "vm/raw");
+    println!(
+        "\n{:<36} {:>9} {:>9} {:>9} {:>10} {:>10} {:>8}",
+        "程序", "vm(µs)", "value", "shared", "raw", "vm/value", "vm/raw"
+    );
     println!("{}", "-".repeat(96));
     for (name, src, tv, tval, traw, tshared) in &cases {
         let _ = src;
@@ -345,6 +401,10 @@ fn bench_native_ceiling() {
             *tv as f64 / *traw as f64,
         );
     }
-    println!("\n判据：vm/value ≥ 3x → Cranelift（值表示不变）立项；raw 列为值表示特化后的绝对余量。");
-    println!("注：vm 计时含 parse/compile 前端（与 bench.rs 同口径）；value/raw 为纯计算体，不含前端。");
+    println!(
+        "\n判据：vm/value ≥ 3x → Cranelift（值表示不变）立项；raw 列为值表示特化后的绝对余量。"
+    );
+    println!(
+        "注：vm 计时含 parse/compile 前端（与 bench.rs 同口径）；value/raw 为纯计算体，不含前端。"
+    );
 }

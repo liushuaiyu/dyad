@@ -36,7 +36,10 @@ fn main():
     let (out, logs) = vm_run(src).expect("vm 失败");
     assert!(matches!(out, RunOutcome::Done(_)));
     // VM 调度顺序：join 先跑 A，main 收尾 join-all 再跑 B
-    assert_eq!(logs, vec!["[info] run A", "[info] joined A", "[info] run B"]);
+    assert_eq!(
+        logs,
+        vec!["[info] run A", "[info] joined A", "[info] run B"]
+    );
 }
 
 #[test]
@@ -140,7 +143,10 @@ fn main():
 ";
     let (out, logs) = vm_run(src).expect("vm 失败");
     assert!(matches!(out, RunOutcome::Done(_)));
-    assert_eq!(logs, vec!["[info] elapsed: Elapsed", "[info] cancelled: Cancelled"]);
+    assert_eq!(
+        logs,
+        vec!["[info] elapsed: Elapsed", "[info] cancelled: Cancelled"]
+    );
 }
 
 #[test]
@@ -309,4 +315,122 @@ fn main():
     let (out, _) = vm_run(src).expect("vm 失败");
     assert!(matches!(out, RunOutcome::Done(_)));
     let _ = display(&dyad_interp::Value::Unit);
+}
+
+// ── http 仅 interp 后端（v1 决策，docs/标准库_v1.md §4）──
+
+#[test]
+fn http_server_rejected_on_vm() {
+    // Server 构造编译通过（BUILTIN_SINGLE 含 Server），运行时报明确错误
+    // 而非「未知调用目标」；单线程协作式调度下 accept 会阻塞整个调度器
+    let src = "fn main():\n    let s = Server(\":8000\", 1)\n";
+    let err = vm_run(src).expect_err("vm 应拒绝 http server");
+    assert!(err.contains("仅 interp 后端支持"), "{err}");
+}
+
+// ── http client（docs/标准库_v1.md §4.4）：有界阻塞调用，vm 复用 interp
+// helper，与 interp 双后端一致 ──
+
+/// mock 服务器：对每个连接返回预设 (状态码, 响应体)
+fn mock_http(responses: Vec<(u16, &str)>) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock 绑定失败");
+    let port = listener.local_addr().unwrap().port();
+    let responses: Vec<(u16, String)> = responses
+        .into_iter()
+        .map(|(c, b)| (c, b.to_string()))
+        .collect();
+    std::thread::spawn(move || {
+        for (code, body) in responses {
+            let (mut stream, _) = listener.accept().expect("mock accept 失败");
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reason = if code == 200 { "OK" } else { "Not Found" };
+            let resp = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    port
+}
+
+#[test]
+fn http_client_on_vm_matches_interp() {
+    // 非 2xx 不是错误：404 → Ok(Response)，status() 反向映射 NotFound
+    let port = mock_http(vec![
+        (200, "{\"n\": 41}"),
+        (200, "{\"n\": 41}"),
+        (404, "gone"),
+    ]);
+    let src = format!(
+        "\
+enum Status:
+    Ok
+    NotFound
+    Other(Int)
+
+fn status_name(s: Status) -> String:
+    match s:
+        case Status.Ok => return \"Ok\"
+        case Status.NotFound => return \"gone\"
+        case Status.Other(n) => return \"O{{n}}\"
+
+fn stat_line(url: String) -> Result[String, String]:
+    let r = http.get(url)?
+    let s = r.status()
+    let b = r.body()
+    return Ok(status_name(s) + \"|\" + b)
+
+fn json_line(url: String) -> Result[String, String]:
+    let r = http.get(url)?
+    let m = r.json()?
+    return Ok(\"J \" + json.stringify(m))
+
+fn main():
+    match stat_line(\"http://127.0.0.1:{port}/json\"):
+        case Ok(v) => log.info(v)
+        case Err(e) => log.info(\"ERR {{e}}\")
+    match json_line(\"http://127.0.0.1:{port}/json\"):
+        case Ok(v) => log.info(v)
+        case Err(e) => log.info(\"JERR {{e}}\")
+    match stat_line(\"http://127.0.0.1:{port}/missing\"):
+        case Ok(v) => log.info(v)
+        case Err(e) => log.info(\"ERR {{e}}\")
+"
+    );
+    let (out, logs) = vm_run(&src).expect("vm 失败");
+    assert!(matches!(out, RunOutcome::Done(_)));
+    assert_eq!(
+        logs,
+        vec![
+            "[info] Ok|{\"n\": 41}",
+            "[info] J {\"n\":41}",
+            "[info] gone|gone"
+        ]
+    );
+}
+
+#[test]
+fn http_client_connect_error_is_err_on_vm() {
+    // 连接失败 → Err(String)，沿 match 分支呈现（对齐 interp 错误文案前缀）
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("探针绑定失败");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let src = format!(
+        "\
+fn main():
+    match http.get(\"http://127.0.0.1:{port}/x\"):
+        case Ok(_) => log.info(\"unexpected\")
+        case Err(e) => log.info(\"ERR {{e}}\")
+"
+    );
+    let (out, logs) = vm_run(&src).expect("vm 失败");
+    assert!(matches!(out, RunOutcome::Done(_)));
+    assert_eq!(logs.len(), 1);
+    assert!(
+        logs[0].starts_with("[info] ERR 连接 127.0.0.1:") && logs[0].contains("失败"),
+        "logs={logs:?}"
+    );
 }

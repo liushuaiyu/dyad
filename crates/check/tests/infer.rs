@@ -5,7 +5,13 @@ use dyad_diagnostics::Diagnostic;
 use dyad_syntax::ast::{Expr, Item, Span, Stmt};
 
 /// 解析 + 检查，返回（诊断, 绑定类型表, notes），解析失败 panic
-fn check_src(src: &str) -> (Vec<String>, std::collections::HashMap<String, String>, Vec<String>) {
+fn check_src(
+    src: &str,
+) -> (
+    Vec<String>,
+    std::collections::HashMap<String, String>,
+    Vec<String>,
+) {
     let prog = dyad_syntax::parse(src).expect("解析失败");
     let (diags, bindings, notes) = check_detailed(&prog);
     (
@@ -23,26 +29,20 @@ fn check_full(src: &str) -> Vec<Diagnostic> {
 
 #[test]
 fn let_infer_basic() {
-    let (diags, b, _) = check_src(
-        "fn f() -> Int:\n    let x = 1\n    return x + 2\n",
-    );
+    let (diags, b, _) = check_src("fn f() -> Int:\n    let x = 1\n    return x + 2\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.x"], "Int");
 }
 
 #[test]
 fn let_with_annotation_checks() {
-    let (diags, _, _) = check_src(
-        "fn f():\n    let x: Int = \"hi\"\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    let x: Int = \"hi\"\n");
     assert_eq!(diags, vec!["D0101"]);
 }
 
 #[test]
 fn closure_param_inferred_from_body() {
-    let (diags, b, _) = check_src(
-        "fn f():\n    let g = fn(a) { a + 1 }\n    let h = g\n",
-    );
+    let (diags, b, _) = check_src("fn f():\n    let g = fn(a) { a + 1 }\n    let h = g\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.a"], "Int");
     assert_eq!(b["f.h"], "fn(Int) -> Int");
@@ -50,9 +50,8 @@ fn closure_param_inferred_from_body() {
 
 #[test]
 fn closure_param_inferred_from_generic_method() {
-    let (diags, b, _) = check_src(
-        "fn f(xs: List[String]):\n    let r = xs.map(fn(s) { s.len() })\n",
-    );
+    let (diags, b, _) =
+        check_src("fn f(xs: List[String]):\n    let r = xs.map(fn(s) { s.len() })\n");
     assert!(diags.is_empty(), "{diags:?}");
     // 闭包参数 s 由 List.map 的方案实例化统一为元素类型 String
     assert_eq!(b["f.s"], "String");
@@ -91,9 +90,7 @@ fn join_timeout_elapsed_variant() {
 
 #[test]
 fn question_requires_result() {
-    let (diags, _, _) = check_src(
-        "fn f() -> Int:\n    return 5?\n",
-    );
+    let (diags, _, _) = check_src("fn f() -> Int:\n    return 5?\n");
     assert_eq!(diags, vec!["D0103"]);
 }
 
@@ -107,58 +104,47 @@ fn question_propagates_with_from_conversion() {
 
 #[test]
 fn condition_must_be_bool() {
-    let (diags, _, _) = check_src(
-        "fn f():\n    if 1:\n        return\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    if 1:\n        return\n");
     assert_eq!(diags, vec!["D0104"]);
 }
 
 #[test]
 fn binary_type_mismatch() {
-    let (diags, _, _) = check_src(
-        "fn f():\n    let x = 1 + \"a\"\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    let x = 1 + \"a\"\n");
     assert_eq!(diags, vec!["D0101"]);
 }
 
 #[test]
 fn struct_field_check_and_infer() {
-    let (diags, b, _) = check_src(
-        "struct P:\n    x: Int\n\nfn f():\n    let p = P(x: 1)\n    let y = p.x\n",
-    );
+    let (diags, b, _) =
+        check_src("struct P:\n    x: Int\n\nfn f():\n    let p = P(x: 1)\n    let y = p.x\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.y"], "Int");
 }
 
 #[test]
 fn struct_field_type_mismatch() {
-    let (diags, _, _) = check_src(
-        "struct P:\n    x: Int\n\nfn f():\n    let p = P(x: \"a\")\n",
-    );
+    let (diags, _, _) = check_src("struct P:\n    x: Int\n\nfn f():\n    let p = P(x: \"a\")\n");
     assert_eq!(diags, vec!["D0101"]);
 }
 
 #[test]
 fn struct_missing_field() {
-    let (diags, _, _) = check_src(
-        "struct P:\n    x: Int\n\nfn f():\n    let p = P(y: 1)\n",
-    );
+    let (diags, _, _) = check_src("struct P:\n    x: Int\n\nfn f():\n    let p = P(y: 1)\n");
     assert_eq!(diags, vec!["D0101"]);
 }
 
 #[test]
 fn arg_count_mismatch() {
-    let (diags, _, _) = check_src(
-        "fn f(a: Int, b: Int) -> Int:\n    return a + b\n\nfn g():\n    f(1)\n",
-    );
+    let (diags, _, _) =
+        check_src("fn f(a: Int, b: Int) -> Int:\n    return a + b\n\nfn g():\n    f(1)\n");
     assert!(diags.iter().any(|c| c == "D0101"));
 }
 
 #[test]
 fn guard_let_unwraps_option() {
-    let (diags, b, _) = check_src(
-        "fn f(o: String?):\n    guard let s = o else:\n        return\n    let n = s\n",
-    );
+    let (diags, b, _) =
+        check_src("fn f(o: String?):\n    guard let s = o else:\n        return\n    let n = s\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.s"], "String");
     assert_eq!(b["f.n"], "String");
@@ -166,18 +152,14 @@ fn guard_let_unwraps_option() {
 
 #[test]
 fn option_or_fallback() {
-    let (diags, b, _) = check_src(
-        "fn f():\n    let d = env.get(\"X\") or \"cpu\"\n",
-    );
+    let (diags, b, _) = check_src("fn f():\n    let d = env.get(\"X\") or \"cpu\"\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.d"], "String");
 }
 
 #[test]
 fn for_loop_elem_type() {
-    let (diags, b, _) = check_src(
-        "fn f(xs: List[String]):\n    for x in xs:\n        let y = x\n",
-    );
+    let (diags, b, _) = check_src("fn f(xs: List[String]):\n    for x in xs:\n        let y = x\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.x"], "String");
     assert_eq!(b["f.y"], "String");
@@ -194,9 +176,7 @@ fn match_arm_patterns_bind_enum_payload() {
 
 #[test]
 fn assign_type_mismatch() {
-    let (diags, _, _) = check_src(
-        "fn f():\n    let mut x = 1\n    x = \"a\"\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    let mut x = 1\n    x = \"a\"\n");
     assert_eq!(diags, vec!["D0101"]);
 }
 
@@ -236,9 +216,8 @@ fn match_option_exhaustive() {
 
 #[test]
 fn match_option_missing_none() {
-    let (diags, _, _) = check_src(
-        "fn f(o: String?) -> String:\n    return match o:\n        case Some(s) => s\n",
-    );
+    let (diags, _, _) =
+        check_src("fn f(o: String?) -> String:\n    return match o:\n        case Some(s) => s\n");
     assert_eq!(diags, vec!["D0105"]);
 }
 
@@ -263,17 +242,13 @@ fn match_join_error_nested_exhaustive() {
 
 #[test]
 fn option_type_stacking_rejected() {
-    let (diags, _, _) = check_src(
-        "fn f(o: (String?)?):\n    return\n",
-    );
+    let (diags, _, _) = check_src("fn f(o: (String?)?):\n    return\n");
     assert_eq!(diags, vec!["D0106"]);
 }
 
 #[test]
 fn option_explicit_stacking_rejected() {
-    let (diags, _, _) = check_src(
-        "fn f(o: Option[String?]):\n    return\n",
-    );
+    let (diags, _, _) = check_src("fn f(o: Option[String?]):\n    return\n");
     assert_eq!(diags, vec!["D0106"]);
 }
 
@@ -289,34 +264,28 @@ fn option_single_ok() {
 
 #[test]
 fn some_ctor_arg_count_checked() {
-    let (diags, _, _) = check_src(
-        "fn f():\n    let x = Some(1, 2)\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    let x = Some(1, 2)\n");
     assert!(diags.iter().any(|c| c == "D0101"));
 }
 
 #[test]
 fn some_ctor_type_inferred() {
-    let (diags, b, _) = check_src(
-        "fn f(s: String):\n    let o = Some(s)\n",
-    );
+    let (diags, b, _) = check_src("fn f(s: String):\n    let o = Some(s)\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.o"], "Option[String]");
 }
 
 #[test]
 fn elapsed_ctor_rejects_payload() {
-    let (diags, _, _) = check_src(
-        "fn f() -> Result[Int, JoinError[String]]:\n    return Err(Elapsed(1))\n",
-    );
+    let (diags, _, _) =
+        check_src("fn f() -> Result[Int, JoinError[String]]:\n    return Err(Elapsed(1))\n");
     assert!(diags.iter().any(|c| c == "D0101"));
 }
 
 #[test]
 fn failed_ctor_payload_type_checked() {
-    let (diags, _, _) = check_src(
-        "fn f() -> Result[Int, JoinError[String]]:\n    return Err(Failed(1))\n",
-    );
+    let (diags, _, _) =
+        check_src("fn f() -> Result[Int, JoinError[String]]:\n    return Err(Failed(1))\n");
     assert_eq!(diags, vec!["D0101"]);
 }
 
@@ -340,26 +309,20 @@ fn declared_enum_ctor_ok() {
 
 #[test]
 fn closure_capture_mut_binding_rejected() {
-    let (diags, _, _) = check_src(
-        "fn f():\n    let mut x = 1\n    let g = fn() { x + 1 }\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    let mut x = 1\n    let g = fn() { x + 1 }\n");
     assert_eq!(diags, vec!["D0107"]);
 }
 
 #[test]
 fn closure_capture_immutable_ok() {
-    let (diags, _, _) = check_src(
-        "fn f():\n    let x = 1\n    let g = fn() { x + 1 }\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    let x = 1\n    let g = fn() { x + 1 }\n");
     assert!(diags.is_empty(), "{diags:?}");
 }
 
 #[test]
 fn closure_param_shadows_outer_mut_ok() {
     // 闭包参数与外层 mut 绑定同名：参数在自己的作用域，不算捕获
-    let (diags, _, _) = check_src(
-        "fn f():\n    let mut x = 1\n    let g = fn(x) { x + 1 }\n",
-    );
+    let (diags, _, _) = check_src("fn f():\n    let mut x = 1\n    let g = fn(x) { x + 1 }\n");
     assert!(diags.is_empty(), "{diags:?}");
 }
 
@@ -521,7 +484,9 @@ fn must_format_unknown_format_name() {
     let (diags, _, _) = check_src("struct S:\n    email: String must format(Phone)\n");
     assert_eq!(diags, vec!["D0109"]);
     // 已知格式名通过
-    let (diags, _, _) = check_src("struct S:\n    email: String must format(Email)\n    u: String must format(Url)\n");
+    let (diags, _, _) = check_src(
+        "struct S:\n    email: String must format(Email)\n    u: String must format(Url)\n",
+    );
     assert!(diags.is_empty(), "{diags:?}");
 }
 
@@ -614,8 +579,9 @@ fn d0102_unknown_type_name_with_dyi() {
 #[test]
 fn use_external_symbols_stay_lenient() {
     // 非 py use 行登记的外部符号：类型注解、构造、方法、前缀路径均宽容
+    // （Server 曾在此用作外部占位，现已转正为内建 → 改用 Cache）
     let (diags, _, _) = check_src(
-        "use std.http.{Server, Status}\nuse appdb.Repo\n\nfn f(r: Repo) -> Status:\n    let s = Server(addr: \":80\")\n    let x = s.anything(1, 2)\n    let g = r.find(1)\n    return Status.A\n",
+        "use std.http.{Status}\nuse appdb.Repo\nuse std.cache.Cache\n\nfn f(r: Repo) -> Status:\n    let s = Cache(addr: \":80\")\n    let x = s.anything(1, 2)\n    let g = r.find(1)\n    return Status.A\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
@@ -651,8 +617,7 @@ fn d0101_index_on_result_and_tuple() {
 #[test]
 fn d0101_field_on_non_struct() {
     // 枚举值取字段 → D0101（应用 match 解构变体）
-    let (diags, _, _) =
-        check_src("enum E:\n    A\n    B(Int)\n\nfn f(e: E):\n    let x = e.a\n");
+    let (diags, _, _) = check_src("enum E:\n    A\n    B(Int)\n\nfn f(e: E):\n    let x = e.a\n");
     assert_eq!(diags, vec!["D0101"]);
 }
 
@@ -685,4 +650,165 @@ fn d0101_pattern_variant_not_in_enum() {
         "enum E:\n    A\n\nfn f(e: E) -> Int:\n    match e:\n        case E.A:\n            return 1\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
+}
+
+// ── fs 内建类型契约（docs/标准库_v1.md §3） ──
+
+#[test]
+fn fs_builtins_type_check() {
+    let (diags, b, _) = check_src(
+        "fn f() -> Result[Int, String]:\n    let t = fs.read(\"a.txt\")?\n    fs.write(\"b.txt\", t)?\n    fs.mkdir(\"d\")?\n    fs.remove_all(\"d\")?\n    let n = fs.list(\".\")?\n    return Ok(n.len())\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.t"], "String");
+    assert_eq!(b["f.n"], "List[String]");
+}
+
+#[test]
+fn fs_builtin_arg_type_mismatch() {
+    // fs.read 实参非 String → D0101（调用签名不匹配）
+    let (diags, _, _) = check_src("fn f():\n    let x = fs.read(42)\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn fs_builtin_arity_mismatch() {
+    // fs.write 缺内容参数 → D0101
+    let (diags, _, _) = check_src("fn f():\n    fs.write(\"b.txt\")\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+// ── json 内建类型契约（docs/标准库_v1.md §2：泛型值类型 V 随使用点统一） ──
+
+#[test]
+fn json_builtins_type_check() {
+    // m["count"] 与 n + 1 迫使 V 统一为 Int；stringify 返回 String
+    let (diags, b, _) = check_src(
+        "fn f() -> Result[Int, String]:\n    let m = json.parse(\"{{}}\")?\n    let n = m[\"count\"]\n    let s = json.stringify(m)\n    return Ok(n + 1)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.s"], "String");
+}
+
+#[test]
+fn json_stringify_result_misuse() {
+    // stringify 返回 String，误当 Int 用 → D0101
+    let (diags, _, _) = check_src("fn f():\n    let s = json.stringify(42)\n    return s + 1\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+// ── http server 装配校验（docs/标准库_v1.md §4.1，D0112；v1 仅 interp 后端） ──
+
+#[test]
+fn http_server_route_assembly_ok() {
+    // :id ↔ 形参 id(Int)；verbose 有默认值 → query；state 形参与 Server[S] 单化
+    let (diags, _, _) = check_src(
+        "struct Repo:\n    n: Int\n\nfn get_user(state: Repo, id: Int, verbose: Bool = false) -> Result[String, String]:\n    return Ok(\"user-{id}\")\n\nfn main():\n    let s = Server(\":8000\", Repo(n: 1))\n    s.get(\"/users/:id\", get_user)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn http_route_param_name_mismatch() {
+    // 路由 :uid 与形参 id 名字不对应 → D0112（按名绑定）
+    let (diags, _, _) = check_src(
+        "fn get_user(id: Int) -> Result[Int, String]:\n    return Ok(id)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.get(\"/users/:uid\", get_user)\n",
+    );
+    assert!(diags.contains(&"D0112".to_string()), "{diags:?}");
+}
+
+#[test]
+fn http_route_param_type_unresolvable() {
+    // 路由参数类型必须可解析 Int/Float/String，Bool → D0112
+    let (diags, _, _) = check_src(
+        "fn get_user(flag: Bool) -> Result[Int, String]:\n    return Ok(1)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.get(\"/users/:flag\", get_user)\n",
+    );
+    assert!(diags.contains(&"D0112".to_string()), "{diags:?}");
+}
+
+#[test]
+fn http_handler_two_state_params() {
+    // 两个无默认值且非路径参数的形参 → 无法装配 → D0112
+    let (diags, _, _) = check_src(
+        "fn h(a: Int, b: Int) -> Result[Int, String]:\n    return Ok(a + b)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.get(\"/x\", h)\n",
+    );
+    assert!(diags.contains(&"D0112".to_string()), "{diags:?}");
+}
+
+#[test]
+fn http_state_type_mismatch() {
+    // state 形参类型与 Server[S] 的 S 不一致 → D0101（单化失败）
+    let (diags, _, _) = check_src(
+        "fn get_user(state: String, id: Int) -> Result[Int, String]:\n    return Ok(id)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.get(\"/users/:id\", get_user)\n",
+    );
+    assert!(diags.contains(&"D0101".to_string()), "{diags:?}");
+}
+
+// ── http client（docs/标准库_v1.md §4.4）──
+
+#[test]
+fn http_client_well_typed() {
+    // http.get → Result[Response, String]；status() → Status（用户声明枚举）；
+    // body() → String；json() → Result[Map[String, V], String]
+    let src = "\
+enum Status:
+    Ok
+    NotFound
+    Other(Int)
+
+fn describe(s: Status) -> String:
+    match s:
+        case Status.Ok => return \"ok\"
+        case Status.NotFound => return \"gone\"
+        case Status.Other(n) => return \"other\"
+
+fn probe(url: String) -> Result[String, String]:
+    let r = http.get(url)?
+    let s = r.status()
+    let b = r.body()
+    let m = r.json()?
+    let _ = m
+    return Ok(describe(s) + \"|\" + b)
+
+fn post_it(url: String) -> Result[String, String]:
+    let r = http.post(url, \"{{}}\")
+    let n = match r:
+        case Ok(resp) => describe(resp.status())
+        case Err(e) => e
+    let _ = http.delete(url)
+    let _ = http.put(url, \"{{}}\")
+    return Ok(n)
+";
+    let (diags, _, _) = check_src(src);
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn http_client_wrong_arg_type() {
+    // url 非 String → D0101
+    let (diags, _, _) = check_src("fn main():\n    let r = http.get(1)\n    let _ = r\n");
+    assert!(diags.contains(&"D0101".to_string()), "{diags:?}");
+    // body 非 String → D0101
+    let (diags, _, _) =
+        check_src("fn main():\n    let r = http.post(\"http://x/\", 2)\n    let _ = r\n");
+    assert!(diags.contains(&"D0101".to_string()), "{diags:?}");
+}
+
+#[test]
+fn http_client_arity() {
+    // http.get 只收一个实参；http.post 两个
+    let (diags, _, _) = check_src("fn main():\n    let r = http.get()\n    let _ = r\n");
+    assert!(!diags.is_empty(), "{diags:?}");
+    let (diags, _, _) =
+        check_src("fn main():\n    let r = http.post(\"http://x/\")\n    let _ = r\n");
+    assert!(!diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn http_client_status_pattern_mismatch() {
+    // describe 返回 String，与其他类型拼接 → D0101（status() 契约链路生效）
+    let (diags, _, _) = check_src(
+        "enum Status:\n    NotFound\n\nfn f(url: String) -> Result[Int, String]:\n    let r = http.get(url)?\n    let s = r.status()\n    let _ = s + 1\n    return Ok(1)\n",
+    );
+    assert!(diags.contains(&"D0101".to_string()), "{diags:?}");
 }

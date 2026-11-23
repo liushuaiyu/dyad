@@ -20,7 +20,10 @@ pub fn py_error_value(type_name: &str, message: &str) -> Value {
     let mut fields = std::collections::HashMap::new();
     fields.insert("type".to_string(), Value::Str(type_name.to_string()));
     fields.insert("message".to_string(), Value::Str(message.to_string()));
-    Value::Struct("PyError".to_string(), std::rc::Rc::new(std::cell::RefCell::new(fields)))
+    Value::Struct(
+        "PyError".to_string(),
+        std::rc::Rc::new(std::cell::RefCell::new(fields)),
+    )
 }
 
 /// PyErr → PyError 结构体值（type=异常类名，message=异常文本）
@@ -31,7 +34,11 @@ fn py_err_to_value(err: PyErr, py: Python<'_>) -> Value {
         .name()
         .map(|n| n.to_string())
         .unwrap_or_else(|_| "Exception".to_string());
-    let msg = err.value(py).str().map(|s| s.to_string()).unwrap_or_else(|_| format!("{err}"));
+    let msg = err
+        .value(py)
+        .str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| format!("{err}"));
     py_error_value(&type_name, &msg)
 }
 
@@ -122,7 +129,10 @@ pub fn downcast(v: &Value, class_full: &str) -> Result<Value, String> {
     Python::attach(|py| {
         let m: Bound<PyModule> = py.import(module).map_err(|e| {
             let pv = py_err_to_value(e, py);
-            format!("as[{class_full}]() 无法导入模块 {module}：{}", crate::value::display(&pv))
+            format!(
+                "as[{class_full}]() 无法导入模块 {module}：{}",
+                crate::value::display(&pv)
+            )
         })?;
         let mut cls: Bound<PyAny> = m.into_any();
         for a in attrs.split('.') {
@@ -130,13 +140,13 @@ pub fn downcast(v: &Value, class_full: &str) -> Result<Value, String> {
                 .getattr(a)
                 .map_err(|_| format!("as[{class_full}]() 解析类失败：{module} 无属性 {a}"))?;
         }
-        let ok = obj
-            .bind(py)
-            .is_instance(&cls)
-            .map_err(|e| {
-                let pv = py_err_to_value(e, py);
-                format!("as[{class_full}]() 判定失败：{}", crate::value::display(&pv))
-            })?;
+        let ok = obj.bind(py).is_instance(&cls).map_err(|e| {
+            let pv = py_err_to_value(e, py);
+            format!(
+                "as[{class_full}]() 判定失败：{}",
+                crate::value::display(&pv)
+            )
+        })?;
         Ok(if ok {
             Value::option_some(v.clone())
         } else {
@@ -172,8 +182,10 @@ pub fn to_python(py: Python<'_>, v: &Value) -> Result<Py<PyAny>, String> {
             Ok(d.unbind().into_any())
         }
         Value::Tuple(items) => {
-            let elems: Vec<Py<PyAny>> =
-                items.iter().map(|i| to_python(py, i)).collect::<Result<_, String>>()?;
+            let elems: Vec<Py<PyAny>> = items
+                .iter()
+                .map(|i| to_python(py, i))
+                .collect::<Result<_, String>>()?;
             PyTuple::new(py, &elems)
                 .map_err(|e| format!("{e}"))
                 .map(|t| t.unbind().into_any())
@@ -198,7 +210,10 @@ pub fn from_value(obj: &Bound<'_, PyAny>) -> Value {
         return obj.extract::<i64>().map(Value::Int).unwrap_or(Value::Unit);
     }
     if obj.cast::<PyFloat>().is_ok() {
-        return obj.extract::<f64>().map(Value::Float).unwrap_or(Value::Unit);
+        return obj
+            .extract::<f64>()
+            .map(Value::Float)
+            .unwrap_or(Value::Unit);
     }
     if obj.cast::<PyString>().is_ok() {
         return Value::Str(obj.extract::<String>().unwrap_or_default());

@@ -75,10 +75,7 @@ fn defer_lifo_order() {
     )
     .unwrap();
     assert!(matches!(out, Out::Done(_)));
-    assert_eq!(
-        logs,
-        vec!["[info] body", "[info] second", "[info] first"]
-    );
+    assert_eq!(logs, vec!["[info] body", "[info] second", "[info] first"]);
 }
 
 #[test]
@@ -129,16 +126,11 @@ fn spawn_closure_body_runs() {
 
 #[test]
 fn exit_code_and_uncaught_err() {
-    let (out, _) = run(
-        "fn main():\n    log.info(\"bye\")\n    exit(3)\n",
-    )
-    .unwrap();
+    let (out, _) = run("fn main():\n    log.info(\"bye\")\n    exit(3)\n").unwrap();
     assert!(matches!(out, Out::Exit(3)));
 
-    let (out, _) = run(
-        "enum E:\n    Boom\n\nfn main() -> Result[Int, E]:\n    return Err(E.Boom)\n",
-    )
-    .unwrap();
+    let (out, _) =
+        run("enum E:\n    Boom\n\nfn main() -> Result[Int, E]:\n    return Err(E.Boom)\n").unwrap();
     assert!(matches!(out, Out::Uncaught(s) if s == "Boom"));
 }
 
@@ -254,11 +246,14 @@ fn repl_exit_and_redefine() {
     assert_eq!(sess_eval(&mut it, "n"), "9");
     match it.eval_snippet("exit(7)").unwrap() {
         SnippetOut::Exit(7) => {}
-        other => panic!("期望 Exit(7)，得到 {:?}", match other {
-            SnippetOut::Value(_) => "Value",
-            SnippetOut::Defined(_) => "Defined",
-            SnippetOut::Exit(_) => "other exit",
-        }),
+        other => panic!(
+            "期望 Exit(7)，得到 {:?}",
+            match other {
+                SnippetOut::Value(_) => "Value",
+                SnippetOut::Defined(_) => "Defined",
+                SnippetOut::Exit(_) => "other exit",
+            }
+        ),
     }
 }
 
@@ -277,14 +272,11 @@ fn must_len_violation_on_construction() {
 #[test]
 fn must_range_violation_and_bounds() {
     // 上界越界
-    let r = run(
-        "struct T:\n    age: Int must range(0..=150)\n\nfn main():\n    let t = T(age: 200)\n",
-    );
+    let r =
+        run("struct T:\n    age: Int must range(0..=150)\n\nfn main():\n    let t = T(age: 200)\n");
     assert!(r.err().unwrap().contains("range(0..=150)"));
     // 下界越界
-    let r = run(
-        "struct T:\n    id: Int must range(0..)\n\nfn main():\n    let t = T(id: -1)\n",
-    );
+    let r = run("struct T:\n    id: Int must range(0..)\n\nfn main():\n    let t = T(id: -1)\n");
     assert!(r.err().unwrap().contains("range(0..)"));
     // 边界值与无上界通过
     let (out, _) = run(
@@ -376,7 +368,10 @@ fn must_fn_postcondition() {
         "fn norm(n: Int) -> Int must range(0..=100):\n    return n * 2\n\nfn main():\n    log.info(\"{norm(200)}\")\n",
     );
     let err = r.err().expect("后置失败应 Panic");
-    assert!(err.contains("norm.返回值 值 400 不满足 range(0..=100)"), "{err}");
+    assert!(
+        err.contains("norm.返回值 值 400 不满足 range(0..=100)"),
+        "{err}"
+    );
     // 后置通过
     let (out, _) = run(
         "fn norm(n: Int) -> Int must range(0..=100):\n    return n * 2\n\nfn main() -> Int:\n    return norm(50)\n",
@@ -443,4 +438,219 @@ fn open_range_expr_rejected() {
     // 开区间 range 表达式运行时拒绝（仅 must 约束支持无上界，测试锁定）
     let r = run("fn main():\n    let r = 0..\n");
     assert!(r.err().unwrap().contains("开区间 range"));
+}
+
+// ── fs 内建（docs/标准库_v1.md §3；实现 dyad_interp::fs_io，vm 共享） ──
+
+fn fs_tmpdir(tag: &str) -> String {
+    let d = std::env::temp_dir().join(format!("dyad-fs-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.to_string_lossy().to_string()
+}
+
+#[test]
+fn fs_write_read_append_roundtrip() {
+    let dir = fs_tmpdir("wr");
+    let f = format!("{dir}/a.txt");
+    let src = format!(
+        "fn main() -> Result[String, String]:\n    fs.write(\"{f}\", \"hello\")?\n    let r1 = fs.read(\"{f}\")?\n    fs.append(\"{f}\", \" world\")?\n    let r2 = fs.read(\"{f}\")?\n    fs.remove(\"{f}\")?\n    return Ok(r1 + \"/\" + r2)\n"
+    );
+    let (out, _) = run(&src).unwrap();
+    match out {
+        Out::Done(s) => assert_eq!(s, "Ok(hello/hello world)"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+    assert!(!std::path::Path::new(&f).exists(), "fs.remove 未删除文件");
+}
+
+#[test]
+fn fs_mkdir_list_remove_roundtrip() {
+    let dir = fs_tmpdir("mlr");
+    let src = format!(
+        "fn main() -> Result[String, String]:\n    fs.mkdir(\"{dir}/sub\")?\n    fs.mkdir(\"{dir}/sub\")?\n    fs.write(\"{dir}/sub/b.txt\", \"beta\")?\n    fs.write(\"{dir}/sub/a.txt\", \"alpha\")?\n    let names = fs.list(\"{dir}/sub\")?\n    let acc = \"\"\n    for n in names:\n        acc += n + \",\"\n    fs.remove(\"{dir}/sub/b.txt\")?\n    let rest = fs.list(\"{dir}/sub\")?\n    let acc2 = \"\"\n    for n in rest:\n        acc2 += n + \",\"\n    fs.remove_all(\"{dir}/sub\")?\n    return Ok(acc + \"|\" + acc2)\n"
+    );
+    let (out, _) = run(&src).unwrap();
+    // list 确定性排序（对齐 fs.glob 口径）；mkdir 幂等；remove 仅删单文件
+    match out {
+        Out::Done(s) => assert_eq!(s, "Ok(a.txt,b.txt,|a.txt,)"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+    assert!(
+        !std::path::Path::new(&dir).join("sub").exists(),
+        "fs.remove_all 未删目录"
+    );
+}
+
+#[test]
+fn fs_error_paths_are_result_err() {
+    // 读缺文件：`?` 在 main 顶层传播 → Uncaught（解包后的错误串）
+    let dir = fs_tmpdir("err");
+    let src =
+        format!("fn main() -> Result[String, String]:\n    return fs.read(\"{dir}/nope.txt\")?\n");
+    let (out, _) = run(&src).unwrap();
+    let msg = match out {
+        Out::Uncaught(s) => s,
+        o => panic!("预期 Uncaught，实际 {}", dbg_out(&o)),
+    };
+    assert!(
+        msg.starts_with("fs.read 失败") && msg.contains("nope.txt"),
+        "{msg}"
+    );
+
+    // 写缺目录 / mkdir 缺父目录 / remove_all 缺路径：Err 值可用 match 取出
+    let src = format!(
+        "fn probe() -> String:\n    let r = match fs.write(\"{dir}/missing/x.txt\", \"v\"):\n        case Ok(_) => \"ok\"\n        case Err(e) => \"err:\" + e\n    return r\n\nfn main() -> String:\n    return probe()\n"
+    );
+    let (out, _) = run(&src).unwrap();
+    match out {
+        Out::Done(s) => assert!(s.starts_with("err:fs.write 失败"), "{s}"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+
+    let src = format!(
+        "fn main() -> Result[String, String]:\n    return fs.mkdir(\"{dir}/missing/child\")?\n"
+    );
+    let (out, _) = run(&src).unwrap();
+    let msg = match out {
+        Out::Uncaught(s) => s,
+        o => panic!("预期 Uncaught，实际 {}", dbg_out(&o)),
+    };
+    assert!(msg.starts_with("fs.mkdir 失败"), "{msg}");
+
+    let src = format!(
+        "fn main() -> Result[String, String]:\n    return fs.remove_all(\"{dir}/missing/tree\")?\n"
+    );
+    let (out, _) = run(&src).unwrap();
+    let msg = match out {
+        Out::Uncaught(s) => s,
+        o => panic!("预期 Uncaught，实际 {}", dbg_out(&o)),
+    };
+    assert!(msg.starts_with("fs.remove_all 失败"), "{msg}");
+}
+
+#[test]
+fn fs_exists_predicate() {
+    // 签名契约 docs/标准库_v1.md §1.2：谓词语义，不失败，返回 Bool
+    let dir = fs_tmpdir("ex");
+    let f = format!("{dir}/flag.txt");
+    std::fs::write(&f, "v").unwrap();
+    let src = format!(
+        "fn main() -> String:\n    let a = fs.exists(\"{f}\")\n    let b = fs.exists(\"{dir}/nope.txt\")\n    return \"{{a}}/{{b}}\"\n"
+    );
+    let (out, _) = run(&src).unwrap();
+    match out {
+        Out::Done(s) => assert_eq!(s, "true/false"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+}
+
+// ── 字符串转义（v0.2 决策，docs/标准库_v1.md §2 前置） ──
+
+#[test]
+fn string_escape_semantics() {
+    // \" → " 、\\ → \ 、{{ → { 、}} → } ；插值与转义共存
+    let (out, logs) = run(r#"fn main():
+    let q = "a\"b\\c"
+    log.info("{q}")
+    log.info("{{\"k\": 1}}")
+"#)
+    .unwrap();
+    assert_eq!(
+        logs,
+        vec![
+            "[info] a\"b\\c".to_string(),
+            "[info] {\"k\": 1}".to_string()
+        ]
+    );
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+}
+
+// ── json 内建（docs/标准库_v1.md §2；实现 dyad_interp::json_parse/json_stringify，vm 共享） ──
+
+#[test]
+fn json_parse_value_mapping() {
+    // 值映射契约：null→None、整数→Int、小数→Float、bool、嵌套 List/Map
+    // 源码内嵌 JSON：字面 { } 写 {{ }}（v0.2 转义语义）
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"name\": \"Ada\", \"age\": 36, \"score\": 91.5, \"ok\": true, \"note\": null, \"tags\": [\"x\", 2], \"addr\": {{\"city\": \"SZ\"}}}}")?
+    if m["name"] != "Ada":
+        return Err("name")
+    if m["age"] != 36:
+        return Err("age")
+    if m["score"] != 91.5:
+        return Err("score")
+    if m["ok"] != true:
+        return Err("ok")
+    if m["note"] != None:
+        return Err("note")
+    let tags = m["tags"]
+    if tags.len() != 2:
+        return Err("tags.len")
+    if tags[0] != "x":
+        return Err("tags0")
+    if m["addr"]["city"] != "SZ":
+        return Err("city")
+    return Ok("mapped")
+"#;
+    let (out, _) = run(src).unwrap();
+    match out {
+        Out::Done(s) => assert_eq!(s, "Ok(mapped)", "{s}"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+}
+
+#[test]
+fn json_stringify_roundtrip() {
+    // parse → stringify 幂等稳定；键序按 Map 排序（BTreeMap）；Float 保小数
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"name\": \"Ada\", \"nums\": [1, 2.5, null], \"flag\": false}}")?
+    let t1 = json.stringify(m)
+    let m2 = json.parse(t1)?
+    let t2 = json.stringify(m2)
+    if t1 != t2:
+        return Err("unstable")
+    if t1 != "{{\"flag\":false,\"name\":\"Ada\",\"nums\":[1,2.5,null]}}":
+        return Err(t1)
+    return Ok("stable")
+"#;
+    let (out, _) = run(src).unwrap();
+    match out {
+        Out::Done(s) => assert_eq!(s, "Ok(stable)", "{s}"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+}
+
+#[test]
+fn json_error_paths() {
+    // 非法 JSON → Err 值（含原因与偏移）；顶层非对象 → Err；stringify 非 JsonValue → Panic
+    let src = r#"fn main() -> String:
+    let r = match json.parse("{{bad"):
+        case Ok(_) => "ok"
+        case Err(e) => e
+    return r
+"#;
+    let (out, _) = run(src).unwrap();
+    match out {
+        Out::Done(s) => assert!(s.starts_with("json.parse 失败"), "{s}"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+
+    let src = r#"fn main() -> String:
+    let r = match json.parse("[1]"):
+        case Ok(_) => "ok"
+        case Err(e) => e
+    return r
+"#;
+    let (out, _) = run(src).unwrap();
+    match out {
+        Out::Done(s) => assert!(s.contains("仅支持顶层对象"), "{s}"),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+
+    let r = run(
+        "struct P:\n    x: Int\n\nfn main():\n    let t = json.stringify(P(x: 1))\n    return\n",
+    );
+    let msg = r.err().unwrap();
+    assert!(msg.contains("json.stringify 不支持 struct P"), "{msg}");
 }

@@ -77,8 +77,13 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
 
     for pkg in &pkgs {
         let entry_path = pkg.root.join(&pkg.entry);
-        let src = std::fs::read_to_string(&entry_path)
-            .map_err(|e| format!("E_MISSING: 读取依赖包 {} 的 {} 失败：{e}", pkg.name, entry_path.display()))?;
+        let src = std::fs::read_to_string(&entry_path).map_err(|e| {
+            format!(
+                "E_MISSING: 读取依赖包 {} 的 {} 失败：{e}",
+                pkg.name,
+                entry_path.display()
+            )
+        })?;
         let prog = parse_src(&src, &format!("依赖包 {}", pkg.name))?;
         let names = decl_names(&prog);
         for n in &names {
@@ -103,9 +108,7 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
     // 主程序声明与依赖去重（依赖间已查，此处补主程序侧）
     for n in decl_names(&main_prog) {
         if let Some(prev) = seen.get(&n) {
-            return Err(format!(
-                "E_DUP: 顶层声明 {n} 重名：依赖包 {prev} 与主程序"
-            ));
+            return Err(format!("E_DUP: 顶层声明 {n} 重名：依赖包 {prev} 与主程序"));
         }
     }
 
@@ -141,12 +144,18 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
     }
 
     items.extend(flatten_items(main_prog));
-    Ok(Project { manifest, pkgs, program: dyad_syntax::Program { items } })
+    Ok(Project {
+        manifest,
+        pkgs,
+        program: dyad_syntax::Program { items },
+    })
 }
 
 /// `dyad new <name>`：生成项目骨架
 pub fn cmd_new(name: &str) -> Result<(), String> {
-    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         || name.is_empty()
         || name.chars().next().unwrap().is_ascii_digit()
     {
@@ -156,8 +165,7 @@ pub fn cmd_new(name: &str) -> Result<(), String> {
     if dir.exists() {
         return Err(format!("E_MANIFEST: 目录 {name} 已存在"));
     }
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("E_LOCK: 创建 {name} 失败：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("E_LOCK: 创建 {name} 失败：{e}"))?;
     std::fs::write(
         dir.join("dyad.toml"),
         format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
@@ -174,20 +182,38 @@ pub fn cmd_new(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `dyad add <pkg>[@req]` / `--path DIR` / `--git URL`：向 [dependencies] 追加一行
+/// `dyad add <pkg>[@req]` / `--path DIR` / `--git URL [--tag TAG]`：向 [dependencies] 追加一行。
+/// @req 对 registry 依赖为版本要求；对 git 依赖为 tags 枚举的版本要求（req = "…" 键）
 pub fn cmd_add(project_dir: &Path, args: &[&str]) -> Result<(), String> {
     let mut pkg: Option<(String, Option<String>)> = None; // (name, req)
     let mut path_dep: Option<String> = None;
     let mut git_dep: Option<String> = None;
+    let mut tag: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
             "--path" => {
-                path_dep = Some(args.get(i + 1).ok_or("E_MANIFEST: --path 需要目录参数")?.to_string());
+                path_dep = Some(
+                    args.get(i + 1)
+                        .ok_or("E_MANIFEST: --path 需要目录参数")?
+                        .to_string(),
+                );
                 i += 2;
             }
             "--git" => {
-                git_dep = Some(args.get(i + 1).ok_or("E_MANIFEST: --git 需要URL参数")?.to_string());
+                git_dep = Some(
+                    args.get(i + 1)
+                        .ok_or("E_MANIFEST: --git 需要URL参数")?
+                        .to_string(),
+                );
+                i += 2;
+            }
+            "--tag" => {
+                tag = Some(
+                    args.get(i + 1)
+                        .ok_or("E_MANIFEST: --tag 需要标签名参数")?
+                        .to_string(),
+                );
                 i += 2;
             }
             other => {
@@ -203,14 +229,22 @@ pub fn cmd_add(project_dir: &Path, args: &[&str]) -> Result<(), String> {
             }
         }
     }
-    let (name, req) = pkg.ok_or("E_MANIFEST: 用法 dyad add <pkg>[@req] [--path DIR | --git URL]")?;
-    let hits = [path_dep.is_some(), git_dep.is_some()].iter().filter(|&&b| b).count();
+    let (name, req) = pkg.ok_or(
+        "E_MANIFEST: 用法 dyad add <pkg>[@req] [--path DIR | --git URL [--tag TAG]]",
+    )?;
+    let hits = [path_dep.is_some(), git_dep.is_some()]
+        .iter()
+        .filter(|&&b| b)
+        .count();
     if hits > 1 {
         return Err("E_MANIFEST: --path 与 --git 互斥".into());
     }
+    if tag.is_some() && path_dep.is_some() {
+        return Err("E_MANIFEST: --tag 只用于 git 依赖".into());
+    }
     if let Some(r) = &req {
-        if path_dep.is_some() || git_dep.is_some() {
-            return Err("E_MANIFEST: 版本要求只用于 registry 依赖".into());
+        if path_dep.is_some() {
+            return Err("E_MANIFEST: 版本要求只用于 registry/git 依赖".into());
         }
         dyad_pkg::parse_req(r)?; // 语法预检
     }
@@ -219,7 +253,14 @@ pub fn cmd_add(project_dir: &Path, args: &[&str]) -> Result<(), String> {
     let line = if let Some(p) = path_dep {
         format!("{name} = {{ path = \"{p}\" }}")
     } else if let Some(g) = git_dep {
-        format!("{name} = {{ git = \"{g}\" }}")
+        let mut parts = vec![format!("git = \"{g}\"")];
+        if let Some(t) = &tag {
+            parts.push(format!("tag = \"{t}\""));
+        }
+        if let Some(r) = &req {
+            parts.push(format!("req = \"{r}\""));
+        }
+        format!("{name} = {{ {} }}", parts.join(", "))
     } else {
         let r = req.unwrap_or_else(|| "*".to_string());
         format!("{name} = {{ registry = \"{r}\" }}")
@@ -236,13 +277,121 @@ pub fn cmd_add(project_dir: &Path, args: &[&str]) -> Result<(), String> {
     }
     let new_src = if let Some(pos) = src.find("[dependencies]") {
         let after = pos + "[dependencies]".len();
-        format!("{}\n{}\n{}", &src[..after], line, &src[after..].trim_start_matches('\n'))
+        format!(
+            "{}\n{}\n{}",
+            &src[..after],
+            line,
+            &src[after..].trim_start_matches('\n')
+        )
     } else {
         format!("{}\n[dependencies]\n{}\n", src.trim_end(), line)
     };
     dyad_pkg::parse_manifest(&new_src)?; // 回读校验
-    std::fs::write(&mp, new_src)
-        .map_err(|e| format!("E_LOCK: 写 {} 失败：{e}", mp.display()))?;
+    std::fs::write(&mp, new_src).map_err(|e| format!("E_LOCK: 写 {} 失败：{e}", mp.display()))?;
     println!("已添加依赖 {name}（dyad.lock 将在下次 build/run 时更新）");
+    Ok(())
+}
+
+/// 递归拷贝目录（exclude 为顶层条目名）
+fn copy_dir_filtered(src: &Path, dest: &Path, exclude: &[&str]) -> Result<usize, String> {
+    let mut copied = 0usize;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("E_PUBLISH: 读取 {} 失败：{e}", src.display()))?;
+    std::fs::create_dir_all(dest)
+        .map_err(|e| format!("E_PUBLISH: 创建 {} 失败：{e}", dest.display()))?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if exclude.contains(&fname) {
+            continue;
+        }
+        let q = dest.join(fname);
+        if p.is_dir() {
+            copied += copy_dir_filtered(&p, &q, &[])?;
+        } else if p.is_file() {
+            std::fs::copy(&p, &q)
+                .map_err(|e| format!("E_PUBLISH: 拷贝 {} 失败：{e}", p.display()))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// `dyad publish [dir]`（docs/包管理_v0.md §4 收口）：校验 → 全量检查 →
+/// 拷入本地 registry `<name>/<version>/`（不允许覆盖）→ 写哈希 sidecar `<version>.sha256`
+pub fn cmd_publish(dir_arg: &str) -> Result<(), String> {
+    let mdir = find_manifest_dir(Path::new(dir_arg))
+        .ok_or("E_PUBLISH: 未找到 dyad.toml（dyad publish [dir]）")?;
+    let manifest = dyad_pkg::manifest::load_manifest(&mdir)?;
+    if manifest.name.is_empty()
+        || !manifest
+            .name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        || manifest
+            .name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(true)
+    {
+        return Err(format!(
+            "E_PUBLISH: 包名 {} 须为 snake_case 且不以数字开头",
+            manifest.name
+        ));
+    }
+
+    // 发布前质量门：解析依赖 + 拼接 + 全量类型检查（与 dyad build 同管线）
+    let p = load_project(&mdir)?;
+    let entry = mdir.join(&p.manifest.entry);
+    if !entry.is_file() {
+        return Err(format!(
+            "E_PUBLISH: 入口 {} 不存在（dyad.toml entry）",
+            entry.display()
+        ));
+    }
+    let dyi = dyad_syntax::dyi::registry_for_source(&entry);
+    let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
+    if !tdiags.is_empty() {
+        let out = tdiags
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("E_PUBLISH: 类型检查未通过：\n{out}"));
+    }
+    // path 依赖不随包发布 → 提示
+    for dep in &manifest.deps {
+        if matches!(dep.source, dyad_pkg::DepSource::Path(_)) {
+            eprintln!(
+                "提示：path 依赖 {} 不会随包发布，消费者需自行提供",
+                dep.name
+            );
+        }
+    }
+
+    // 拷入 registry（目标已存在 → 拒绝覆盖）
+    let ver = manifest.version.to_string();
+    let pkg_root = dyad_pkg::registry::registry_dir().join(&manifest.name);
+    let dest = pkg_root.join(&ver);
+    if dest.exists() {
+        return Err(format!(
+            "E_PUBLISH: registry 中已存在 {}@{ver}（不允许覆盖；新版本请先改 dyad.toml version）",
+            manifest.name
+        ));
+    }
+    std::fs::create_dir_all(&pkg_root)
+        .map_err(|e| format!("E_PUBLISH: 创建 {} 失败：{e}", pkg_root.display()))?;
+    let hash = dyad_pkg::hash::dir_hash(&mdir, &[".git", "dyad.lock"])?;
+    let n_files = copy_dir_filtered(&mdir, &dest, &[".git", "dyad.lock"])?;
+    std::fs::write(pkg_root.join(format!("{ver}.sha256")), &hash)
+        .map_err(|e| format!("E_PUBLISH: 写哈希 sidecar 失败：{e}"))?;
+    println!(
+        "已发布 {}@{ver} → {}（{n_files} 个文件，sha256:{hash}）；\n依赖方：dyad add {}@\"{}\"",
+        manifest.name,
+        dest.display(),
+        manifest.name,
+        ver
+    );
     Ok(())
 }

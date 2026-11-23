@@ -79,11 +79,11 @@ fn parity_panic(src: &str) -> String {
 
 #[test]
 fn interpolation_and_escape() {
-    // 词法层 Lit 段保留原始转义序列（interp/native 一致），故输出含 \" 字面
+    // 字符串转义 v0.2（规格 §12 修订 #9）：源码 \" → "（interp/native 一致）
     let src = "fn main():\n    let n = 3\n    log.info(\"n={n}, quote=\\\"x\\\"\")\n";
     let (out, logs) = parity(src);
     assert!(matches!(out, Out::Done(_)));
-    assert_eq!(logs, vec!["[info] n=3, quote=\\\"x\\\""]);
+    assert_eq!(logs, vec!["[info] n=3, quote=\"x\""]);
 }
 
 // ── match 各模式（MatchVariant/Literal/Tuple/Bare）──
@@ -112,7 +112,12 @@ fn main():
     let (_, logs) = parity(src);
     assert_eq!(
         logs,
-        vec!["[info] A zero 1", "[info] A other 5", "[info] B hi", "[info] none"]
+        vec![
+            "[info] A zero 1",
+            "[info] A other 5",
+            "[info] B hi",
+            "[info] none"
+        ]
     );
 }
 
@@ -130,7 +135,12 @@ fn main():
     let (_, logs) = parity(src);
     assert_eq!(
         logs,
-        vec!["[info] one", "[info] two", "[info] str", "[info] other true"]
+        vec![
+            "[info] one",
+            "[info] two",
+            "[info] str",
+            "[info] other true"
+        ]
     );
 }
 
@@ -214,7 +224,10 @@ fn main():
     log.info(\"{false or 9}\")
 ";
     let (_, logs) = parity(src);
-    assert_eq!(logs, vec!["[info] 5", "[info] 2", "[info] true", "[info] 9"]);
+    assert_eq!(
+        logs,
+        vec!["[info] 5", "[info] 2", "[info] true", "[info] 9"]
+    );
 }
 
 // ── Uncaught err 侧（RetErr → h_ret_err）──
@@ -281,7 +294,15 @@ fn main():
     log.info(\"after\")
 ";
     let (_, logs) = parity(src);
-    assert_eq!(logs, vec!["[info] body", "[info] second", "[info] first", "[info] after"]);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] body",
+            "[info] second",
+            "[info] first",
+            "[info] after"
+        ]
+    );
 }
 
 #[test]
@@ -340,9 +361,7 @@ fn main():
 
 #[test]
 fn struct_must_violation_message() {
-    parity_panic(
-        "struct P:\n    n: Int must range(1..=10)\n\nfn main():\n    let p = P(n: 99)\n",
-    );
+    parity_panic("struct P:\n    n: Int must range(1..=10)\n\nfn main():\n    let p = P(n: 99)\n");
 }
 
 #[test]

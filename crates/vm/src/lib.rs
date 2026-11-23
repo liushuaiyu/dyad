@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use dyad_compiler::{CodeObj, CompiledProgram, Const, Instr};
 use dyad_interp::{
-    apply_binop, display, num_cmp, unwrap_err, wildcard_match, Flow, RunOutcome, Value,
-    VmClosureVal,
+    apply_binop, display, http_client_request, num_cmp, status_code_variant, unwrap_err,
+    wildcard_match, Flow, HttpResponseState, RunOutcome, Value, VmClosureVal,
 };
 use dyad_syntax::ast::{BinOp, Constraint, Expr, StrPart};
 use dyad_syntax::dyi::DyiRegistry;
@@ -275,19 +275,17 @@ impl Vm {
                     )));
                 }
                 Some(TaskState::Panicked(_)) => {} // Exit 中断：错误随 Exit 传播
-                Some(TaskState::Pending) => {
-                    match self.schedule_join(id, None)? {
-                        Some(v) => {
-                            if v.is_err_side() {
-                                return Err(Flow::Panic(format!(
-                                    "spawn 的任务在作用域退出前未 join，且返回错误：{}",
-                                    display(&v)
-                                )));
-                            }
+                Some(TaskState::Pending) => match self.schedule_join(id, None)? {
+                    Some(v) => {
+                        if v.is_err_side() {
+                            return Err(Flow::Panic(format!(
+                                "spawn 的任务在作用域退出前未 join，且返回错误：{}",
+                                display(&v)
+                            )));
                         }
-                        None => unreachable!("budget=None 不会超时"),
                     }
-                }
+                    None => unreachable!("budget=None 不会超时"),
+                },
                 _ => {}
             }
         }
@@ -498,6 +496,81 @@ impl Vm {
         }
     }
 
+    /// wasm shim 桥接（闭包版）：调用方 fb 已含全量 locals（call_buf 写入
+    /// [captures..., params..., 局部槽...]，对齐 bind_call 的 Closure 路径），
+    /// 直接按该 locals 压帧执行——闭包槽位布局参数在 captures 之后，
+    /// 不能走 exec_frame_now（其 args 从 slot 0 起，会读错参数位）
+    pub fn exec_closure_frame_now(
+        &mut self,
+        code: Rc<CodeObj>,
+        locals: Vec<Value>,
+    ) -> Result<Value, Flow> {
+        let depth = self.frames.len();
+        self.frames.push(VFrame {
+            base: self.stack.len(),
+            ip: 0,
+            locals,
+            defers: Vec::new(),
+            code,
+        });
+        match self.exec_frames(depth)? {
+            FrameOut::Value(v) | FrameOut::ErrVal(v) => Ok(v),
+            FrameOut::Yielded => unreachable!("budget=None 不会让出"),
+        }
+    }
+
+    /// wasm shim 桥接（defer 版）：defer 与宿主函数共享槽位布局，locals 传入
+    /// 宿主帧全量槽位快照，完成后写回（对齐 native run_defers 在共享 fb 上
+    /// 直接执行的可见性语义——defer 内对宿主局部的赋值向外可见）。执行循环
+    /// 对齐 exec_frames，边界收尾对齐 finish_ret（嵌套 defers LIFO → join-all
+    /// → 截栈），差异仅两点：返回值丢弃、ret musts 跳过（defer code object
+    /// 无返回约束）。defer 内 Panic/Exit/嵌套边界错误一律吞掉（对齐 VM
+    /// exec_defer 的 `Err(_) => break` / interp `let _ =`），残帧现场清理
+    pub fn exec_defer_frame_now(&mut self, code: Rc<CodeObj>, locals: &mut [Value]) {
+        let depth = self.frames.len();
+        self.frames.push(VFrame {
+            base: self.stack.len(),
+            ip: 0,
+            locals: locals.to_vec(),
+            defers: Vec::new(),
+            code,
+        });
+        loop {
+            match self.step() {
+                Ok(Step::Continue) => {}
+                Ok(Step::Ret(v, err_side)) if self.frames.len() == depth + 1 => {
+                    // defer 帧自身完成（顶帧 = defer 帧）
+                    let _ = (v, err_side);
+                    self.run_top_defers();
+                    let f = self.frames.pop().expect("VM 内部错误：帧栈为空");
+                    let _ = self.join_leftover_tasks(&f.locals);
+                    self.stack.truncate(f.base);
+                    locals.clone_from_slice(&f.locals);
+                    return;
+                }
+                Ok(Step::Ret(v, err_side)) => {
+                    // 嵌套调用完成：正常函数边界收尾（错误同样吞掉）
+                    if self.finish_ret(v, err_side).is_err() {
+                        self.cleanup_frames_to(depth);
+                        return;
+                    }
+                }
+                Err(_) => {
+                    self.cleanup_frames_to(depth);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 弹掉 depth 之上的全部残帧并截栈（defer 吞错路径的现场清理）
+    fn cleanup_frames_to(&mut self, depth: usize) {
+        while self.frames.len() > depth {
+            let f = self.frames.pop().expect("VM 内部错误：帧栈为空");
+            self.stack.truncate(f.base);
+        }
+    }
+
     // ── 绿色线程调度器（docs/字节码指令集_v0.md §6）──
 
     /// 为任务建帧但不执行：校验 arity（spawn 点，对齐 interp 立即调用）、
@@ -662,7 +735,12 @@ impl Vm {
     // ── 指令分派 ──
 
     fn step(&mut self) -> Result<Step, Flow> {
-        let code = self.frames.last().expect("VM 内部错误：帧栈为空").code.clone();
+        let code = self
+            .frames
+            .last()
+            .expect("VM 内部错误：帧栈为空")
+            .code
+            .clone();
         let ip = self.frames.last().unwrap().ip;
         if ip >= code.code.len() {
             return Err(Flow::Panic(format!(
@@ -736,9 +814,7 @@ impl Vm {
                 match v {
                     Value::Int(n) => self.stack.push(Value::Int(-n)),
                     Value::Float(f) => self.stack.push(Value::Float(-f)),
-                    other => {
-                        return Err(Flow::Panic(format!("无法取负：{}", display(&other))))
-                    }
+                    other => return Err(Flow::Panic(format!("无法取负：{}", display(&other)))),
                 }
             }
             Instr::Cmp(k) => {
@@ -763,7 +839,11 @@ impl Vm {
                     Value::Bool(false) => self.jump(target),
                     Value::Bool(true) => {}
                     other => {
-                        let kind = if guard { "guard 条件应为 Bool，得到 " } else { "if 条件应为 Bool，得到 " };
+                        let kind = if guard {
+                            "guard 条件应为 Bool，得到 "
+                        } else {
+                            "if 条件应为 Bool，得到 "
+                        };
                         return Err(Flow::Panic(format!("{kind}{}", display(&other))));
                     }
                 }
@@ -774,9 +854,11 @@ impl Vm {
                     // Option Some→载荷 / None→rhs
                     Value::Bool(true) => OrOut::KeepTrue,
                     Value::Bool(false) => OrOut::Fall,
-                    Value::EnumVariant { enum_name, variant, payload }
-                        if enum_name == "Option" =>
-                    {
+                    Value::EnumVariant {
+                        enum_name,
+                        variant,
+                        payload,
+                    } if enum_name == "Option" => {
                         if variant == "Some" && payload.len() == 1 {
                             OrOut::Some(payload[0].clone())
                         } else {
@@ -942,15 +1024,22 @@ impl Vm {
                     return Err(Flow::Panic(self.const_str(c)));
                 }
             }
-            Instr::MakeStruct { name, fields, has_pos } => {
+            Instr::MakeStruct {
+                name,
+                fields,
+                has_pos,
+            } => {
                 let values = self.pop_n(fields.len());
                 let sname = self.const_name(name);
-                let field_names: Vec<String> =
-                    fields.iter().map(|f| self.const_name(*f)).collect();
+                let field_names: Vec<String> = fields.iter().map(|f| self.const_name(*f)).collect();
                 let v = self.make_struct(&sname, &field_names, values, has_pos)?;
                 self.stack.push(v);
             }
-            Instr::MakeVariant { enum_, variant, argc } => {
+            Instr::MakeVariant {
+                enum_,
+                variant,
+                argc,
+            } => {
                 let payload = self.pop_n(argc as usize);
                 let ename = self.const_name(enum_);
                 let vname = self.const_name(variant);
@@ -1208,7 +1297,12 @@ impl Vm {
                 self.frames.last_mut().unwrap().defers.push(d);
             }
 
-            Instr::MatchVariant { slot, name, n, fail } => {
+            Instr::MatchVariant {
+                slot,
+                name,
+                n,
+                fail,
+            } => {
                 let v = self
                     .frames
                     .last()
@@ -1219,9 +1313,9 @@ impl Vm {
                     .unwrap_or(Value::Unit);
                 let nme = self.const_name(name);
                 match v {
-                    Value::EnumVariant { variant, payload, .. }
-                        if variant == nme && payload.len() == n as usize =>
-                    {
+                    Value::EnumVariant {
+                        variant, payload, ..
+                    } if variant == nme && payload.len() == n as usize => {
                         for p in payload {
                             self.stack.push(p);
                         }
@@ -1299,16 +1393,13 @@ impl Vm {
                 match v {
                     Value::List(l) => {
                         let items = l.borrow().clone();
-                        self.stack
-                            .push(Value::List(Rc::new(RefCell::new(items))));
+                        self.stack.push(Value::List(Rc::new(RefCell::new(items))));
                     }
                     Value::Range(f, t, inc) => {
                         // 物化为快照 List（对齐 interp：迭代中 push 不影响遍历）
                         let end = if inc { t + 1 } else { t };
-                        let items: Vec<Value> =
-                            (f..end).map(Value::Int).collect();
-                        self.stack
-                            .push(Value::List(Rc::new(RefCell::new(items))));
+                        let items: Vec<Value> = (f..end).map(Value::Int).collect();
+                        self.stack.push(Value::List(Rc::new(RefCell::new(items))));
                     }
                     other => {
                         return Err(Flow::Panic(format!(
@@ -1318,7 +1409,12 @@ impl Vm {
                     }
                 }
             }
-            Instr::IterNext { iter_slot, idx_slot, item_slot, done } => {
+            Instr::IterNext {
+                iter_slot,
+                idx_slot,
+                item_slot,
+                done,
+            } => {
                 let f = self.frames.last().unwrap();
                 let idx = match f.locals.get(idx_slot as usize) {
                     Some(Value::Int(n)) => *n,
@@ -1450,6 +1546,13 @@ impl Vm {
                     ))),
                 }
             }
+            "Server" => {
+                // v1 决策（docs/标准库_v1.md §4）：http 仅 interp 后端——
+                // vm 单线程协作式调度下 accept 会阻塞整个调度器
+                Err(Flow::Panic(
+                    "http server 仅 interp 后端支持（v1 决策）；vm 后端遇到 Server 构造".into(),
+                ))
+            }
             "range" => {
                 need(1, args.len())?;
                 match &args[0] {
@@ -1543,6 +1646,88 @@ impl Vm {
                     Err(msg) => Value::result_err(Value::Str(msg)),
                 }))
             }
+            "json.parse" | "json.stringify" => {
+                // 签名契约见 docs/标准库_v1.md §2（复用 interp json_parse/json_stringify）
+                need(1, args.len())?;
+                if path == "json.parse" {
+                    let Value::Str(text) = &args[0] else {
+                        return Err(Flow::Panic("json.parse 参数应为 String".into()));
+                    };
+                    return Ok(Some(match dyad_interp::json_parse(text) {
+                        Ok(v) => Value::result_ok(v),
+                        Err(msg) => Value::result_err(Value::Str(msg)),
+                    }));
+                }
+                dyad_interp::json_stringify(&args[0])
+                    .map(Some)
+                    .map_err(Flow::Panic)
+            }
+            "http.get" | "http.post" | "http.put" | "http.delete" => {
+                // 签名契约 docs/标准库_v1.md §4.4（复用 interp client helper，双后端一致）：
+                // 连接失败/DNS → Err(String)；非 2xx 不是错误（status() 是数据）
+                let arity = if path == "http.get" || path == "http.delete" {
+                    1
+                } else {
+                    2
+                };
+                need(arity, args.len())?;
+                let Value::Str(url) = &args[0] else {
+                    return Err(Flow::Panic(format!("{path} url 参数应为 String")));
+                };
+                let body = if arity == 2 {
+                    match &args[1] {
+                        Value::Str(s) => Some(s.as_str()),
+                        _ => return Err(Flow::Panic(format!("{path} body 参数应为 String"))),
+                    }
+                } else {
+                    None
+                };
+                let method = path.strip_prefix("http.").unwrap().to_uppercase();
+                Ok(Some(match http_client_request(&method, url, body) {
+                    Ok((status, resp_body)) => {
+                        Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
+                            status,
+                            body: resp_body,
+                        })))
+                    }
+                    Err(msg) => Value::result_err(Value::Str(msg)),
+                }))
+            }
+            "fs.exists" => {
+                // 签名契约 docs/标准库_v1.md §1.2：谓词语义，不失败，返回 Bool
+                need(1, args.len())?;
+                let Value::Str(p) = &args[0] else {
+                    return Err(Flow::Panic("fs.exists 参数应为 String".into()));
+                };
+                Ok(Some(Value::Bool(std::path::Path::new(p).exists())))
+            }
+            "fs.read" | "fs.write" | "fs.append" | "fs.mkdir" | "fs.mkdir_all" | "fs.remove"
+            | "fs.remove_all" | "fs.list" => {
+                // 签名契约见 docs/标准库_v1.md §3：错误统一 Err(String) 沿 `?` 传播
+                // （复用 interp fs_io，双后端一致）
+                let op = path.strip_prefix("fs.").unwrap();
+                let arity = if op == "write" || op == "append" {
+                    2
+                } else {
+                    1
+                };
+                need(arity, args.len())?;
+                let Value::Str(p) = &args[0] else {
+                    return Err(Flow::Panic(format!("fs.{op} 参数应为 String")));
+                };
+                let content = if arity == 2 {
+                    match &args[1] {
+                        Value::Str(s) => Some(s.as_str()),
+                        _ => return Err(Flow::Panic(format!("fs.{op} 内容参数应为 String"))),
+                    }
+                } else {
+                    None
+                };
+                Ok(Some(match dyad_interp::fs_io(op, p, content) {
+                    Ok(v) => Value::result_ok(v),
+                    Err(msg) => Value::result_err(Value::Str(msg)),
+                }))
+            }
             _ => Err(Flow::Panic(format!("未知内建 {path}"))),
         }
     }
@@ -1555,12 +1740,7 @@ impl Vm {
         values: Vec<Value>,
         has_pos: bool,
     ) -> Result<Value, Flow> {
-        let decl = self
-            .prog
-            .structs
-            .get(sname)
-            .cloned()
-            .unwrap_or_default();
+        let decl = self.prog.structs.get(sname).cloned().unwrap_or_default();
         let mut map: HashMap<String, Value> = HashMap::new();
         for (fname, v) in field_names.iter().zip(values) {
             if !decl.contains(fname) {
@@ -1677,9 +1857,7 @@ impl Vm {
                 match id_or {
                     Some(id) => {
                         let budget = match pos.first() {
-                            Some(Value::Duration(us)) => {
-                                Some((*us as u64 / 1000) * STEPS_PER_MS)
-                            }
+                            Some(Value::Duration(us)) => Some((*us as u64 / 1000) * STEPS_PER_MS),
                             _ => None,
                         };
                         match self.schedule_join(id, budget)? {
@@ -1705,6 +1883,33 @@ impl Vm {
             }
             (Value::Semaphore(_), "acquire") => Ok(MethodOut::Value(Value::Permit)),
             (Value::Permit, "release") => Ok(MethodOut::Value(Value::Unit)),
+            (Value::HttpServer(_), _) => {
+                // v1 决策（docs/标准库_v1.md §4）：http 仅 interp 后端
+                Err(Flow::Panic(
+                    "http server 仅 interp 后端支持（v1 决策）".into(),
+                ))
+            }
+            (Value::HttpResponse(r), m @ ("status" | "body" | "json")) => {
+                // 只读访问器（docs/标准库_v1.md §4.4，对齐 interp）
+                if !pos.is_empty() || !named.is_empty() {
+                    return Err(Flow::Panic(format!("{m} 不接受实参")));
+                }
+                match m {
+                    "status" => {
+                        let (variant, payload) = status_code_variant(r.status);
+                        Ok(MethodOut::Value(Value::EnumVariant {
+                            enum_name: "Status".into(),
+                            variant: variant.into(),
+                            payload,
+                        }))
+                    }
+                    "body" => Ok(MethodOut::Value(Value::Str(r.body.clone()))),
+                    _ => Ok(MethodOut::Value(match dyad_interp::json_parse(&r.body) {
+                        Ok(v) => Value::result_ok(v),
+                        Err(msg) => Value::result_err(Value::Str(msg)),
+                    })),
+                }
+            }
             _ => {
                 if let Some((idx, vals)) = self.resolve_impl_method(&recv, name, pos, named)? {
                     let code = Rc::new(self.prog.code_objects[idx as usize].clone());
@@ -1824,12 +2029,16 @@ impl Vm {
     /// `?` 传播前的 From 转换（决策 #19，对齐 interp convert_err_via_from）：
     /// err 侧载荷类型 ≠ 当前函数错误类型时，查 impl From[X] for E（methods[E]["from"]）转换
     pub fn convert_err_via_from(&mut self, v: Value, code: &Rc<CodeObj>) -> Result<Value, Flow> {
-        let Some(err_ty) = &code.err_ty else { return Ok(v) };
+        let Some(err_ty) = &code.err_ty else {
+            return Ok(v);
+        };
         // 只处理 Result.Err 单载荷（JoinError 同名直通；Option 无错误收敛概念）
         let (payload_ty, payload) = match &v {
-            Value::EnumVariant { enum_name, variant, payload }
-                if enum_name == "Result" && variant == "Err" && payload.len() == 1 =>
-            {
+            Value::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+            } if enum_name == "Result" && variant == "Err" && payload.len() == 1 => {
                 (payload_type_name(&payload[0]), payload[0].clone())
             }
             _ => return Ok(v),
@@ -1911,11 +2120,7 @@ impl Vm {
                 // 名称 → 当前帧槽位（must 参数引用局部变量）
                 if let Some(f) = self.frames.last() {
                     if let Some(slot) = f.code.names.get(name) {
-                        return Ok(f
-                            .locals
-                            .get(*slot as usize)
-                            .cloned()
-                            .unwrap_or(Value::Unit));
+                        return Ok(f.locals.get(*slot as usize).cloned().unwrap_or(Value::Unit));
                     }
                 }
                 match name.as_str() {
@@ -1925,7 +2130,12 @@ impl Vm {
                     _ => Err(Flow::Panic(format!("未知名称：{name}"))),
                 }
             }
-            Expr::Range { from, to, inclusive, .. } => {
+            Expr::Range {
+                from,
+                to,
+                inclusive,
+                ..
+            } => {
                 let f = self.must_eval(from)?;
                 let Value::Int(f) = f else {
                     return Err(Flow::Panic("range 起点应为 Int".into()));
@@ -1935,9 +2145,7 @@ impl Vm {
                         Value::Int(n) => n,
                         _ => return Err(Flow::Panic("range 终点应为 Int".into())),
                     },
-                    None => {
-                        return Err(Flow::Panic("开区间 range 暂不支持运行时迭代".into()))
-                    }
+                    None => return Err(Flow::Panic("开区间 range 暂不支持运行时迭代".into())),
                 };
                 Ok(Value::Range(f, t, *inclusive))
             }
@@ -1982,14 +2190,14 @@ impl Vm {
         // 可空字段：None 直通；Some(x) 解包校验
         let v_opt;
         let v = match v {
-            Value::EnumVariant { variant, payload, .. }
-                if variant == "None" && payload.is_empty() =>
-            {
+            Value::EnumVariant {
+                variant, payload, ..
+            } if variant == "None" && payload.is_empty() => {
                 return Ok(());
             }
-            Value::EnumVariant { variant, payload, .. }
-                if variant == "Some" && payload.len() == 1 =>
-            {
+            Value::EnumVariant {
+                variant, payload, ..
+            } if variant == "Some" && payload.len() == 1 => {
                 v_opt = &payload[0];
                 &v_opt
             }
@@ -2011,7 +2219,12 @@ impl Vm {
             "len" => {
                 let a = c.args.first().ok_or_else(|| fail("len()".into()))?;
                 match a {
-                    Expr::Range { from, to, inclusive, .. } => {
+                    Expr::Range {
+                        from,
+                        to,
+                        inclusive,
+                        ..
+                    } => {
                         let lo = self.must_int(from, sname, field, op)?;
                         let to = to.as_ref().ok_or_else(|| fail("len(下界..上界)".into()))?;
                         let hi = self.must_int(to, sname, field, op)?;
@@ -2021,7 +2234,11 @@ impl Vm {
                         } else {
                             format!("len({lo}..{hi})")
                         };
-                        let ok = if *inclusive { n >= lo && n <= hi } else { n > lo && n < hi };
+                        let ok = if *inclusive {
+                            n >= lo && n <= hi
+                        } else {
+                            n > lo && n < hi
+                        };
                         (ok, d)
                     }
                     _ => {
@@ -2035,7 +2252,13 @@ impl Vm {
             }
             "range" => {
                 let a = c.args.first().ok_or_else(|| fail("range()".into()))?;
-                let Expr::Range { from, to, inclusive, .. } = a else {
+                let Expr::Range {
+                    from,
+                    to,
+                    inclusive,
+                    ..
+                } = a
+                else {
                     let other = self.must_eval(a)?;
                     return Err(param_err("区间表达式", &other));
                 };
@@ -2059,9 +2282,7 @@ impl Vm {
                     (Some(hi), true) => {
                         ge_lo && num_cmp(v, hi).is_some_and(|o| o != std::cmp::Ordering::Greater)
                     }
-                    (Some(hi), false) => {
-                        ge_lo && num_cmp(v, hi) == Some(std::cmp::Ordering::Less)
-                    }
+                    (Some(hi), false) => ge_lo && num_cmp(v, hi) == Some(std::cmp::Ordering::Less),
                     (None, _) => ge_lo,
                 };
                 let d = match (&hi_v, *inclusive) {
@@ -2100,9 +2321,7 @@ impl Vm {
                 let a = c.args.first().ok_or_else(|| fail("format()".into()))?;
                 let name = match a {
                     Expr::Path { segs, .. } if segs.len() == 1 => segs[0].clone(),
-                    Expr::Str { parts, .. }
-                        if matches!(parts.as_slice(), [StrPart::Lit(_)]) =>
-                    {
+                    Expr::Str { parts, .. } if matches!(parts.as_slice(), [StrPart::Lit(_)]) => {
                         match &parts[0] {
                             StrPart::Lit(s) => s.clone(),
                             _ => return Err(param_err("格式名", v)),
@@ -2196,8 +2415,7 @@ fn collect_glob(pat: &str, out: &mut Vec<String>) -> Result<(), Flow> {
     } else {
         dir_part.trim_end_matches('/').to_string()
     };
-    let rd = std::fs::read_dir(&base)
-        .map_err(|_| Flow::Panic(format!("目录不存在：{base}")))?;
+    let rd = std::fs::read_dir(&base).map_err(|_| Flow::Panic(format!("目录不存在：{base}")))?;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if wildcard_match(pat_part, &name) {
@@ -2211,5 +2429,3 @@ fn collect_glob(pat: &str, out: &mut Vec<String>) -> Result<(), Flow> {
     }
     Ok(())
 }
-
-

@@ -59,7 +59,10 @@ fn d0006_default_syntax_error() {
 
 #[test]
 fn d0007_chained_comparison() {
-    assert_eq!(parse_code("fn f():\n    if a < b < c:\n        return 1\n"), "D0007");
+    assert_eq!(
+        parse_code("fn f():\n    if a < b < c:\n        return 1\n"),
+        "D0007"
+    );
 }
 
 #[test]
@@ -70,7 +73,10 @@ fn d0008_positional_after_named() {
 #[test]
 fn d0009_closure_multi_statement() {
     // 闭包体内出现语句（return）即拒绝（规格修订 #3）
-    assert_eq!(parse_code("fn f():\n    let g = fn(x) { return x }\n"), "D0009");
+    assert_eq!(
+        parse_code("fn f():\n    let g = fn(x) { return x }\n"),
+        "D0009"
+    );
 }
 
 #[test]
@@ -101,7 +107,10 @@ fn d0011_missing_newline_after_stmt() {
 
 #[test]
 fn d0012_generic_method_without_call() {
-    assert_eq!(parse_code("fn f(self):\n    return self.as[Tensor]\n"), "D0012");
+    assert_eq!(
+        parse_code("fn f(self):\n    return self.as[Tensor]\n"),
+        "D0012"
+    );
 }
 
 #[test]
@@ -130,5 +139,10 @@ fn error_to_diagnostic_render() {
 }
 
 fn tok(kind: Tk, text: &str, line: usize, col: usize) -> Token {
-    Token { kind, text: text.into(), line, col }
+    Token {
+        kind,
+        text: text.into(),
+        line,
+        col,
+    }
 }

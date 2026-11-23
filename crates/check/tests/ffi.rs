@@ -60,10 +60,18 @@ fn d0111_undeclared_py_method_and_call() {
     let reg = registry(DYI);
     let (diags, _, _) = check_detailed_with_dyi(&prog, &reg);
     let c = codes(&diags);
-    assert_eq!(c.iter().filter(|x| x.as_str() == "D0111").count(), 2, "{c:?}");
+    assert_eq!(
+        c.iter().filter(|x| x.as_str() == "D0111").count(),
+        2,
+        "{c:?}"
+    );
     // 无注册表 → 宽容（Phase 1 行为不变）
     let (diags0, _, _) = check_detailed(&prog);
-    assert!(diags0.is_empty(), "无 .dyi 时应零诊断：{:?}", codes(&diags0));
+    assert!(
+        diags0.is_empty(),
+        "无 .dyi 时应零诊断：{:?}",
+        codes(&diags0)
+    );
 }
 
 /// 实参校验：命名实参按名对位、类型不匹配 D0101、缺参 D0101
@@ -83,14 +91,22 @@ fn dyi_arg_checking() {
     )
     .unwrap();
     let (diags, _, _) = check_detailed_with_dyi(&bad, &reg);
-    assert!(codes(&diags).contains(&"D0101".to_string()), "{:?}", codes(&diags));
+    assert!(
+        codes(&diags).contains(&"D0101".to_string()),
+        "{:?}",
+        codes(&diags)
+    );
     // 缺必需参数
     let miss = dyad_syntax::parse(
         "use py.demo as demo\nfn get() -> Result[Handle, PyError]:\n    let h = demo.load()?\n    return Ok(h)\n",
     )
     .unwrap();
     let (diags, _, _) = check_detailed_with_dyi(&miss, &reg);
-    assert!(codes(&diags).contains(&"D0101".to_string()), "{:?}", codes(&diags));
+    assert!(
+        codes(&diags).contains(&"D0101".to_string()),
+        "{:?}",
+        codes(&diags)
+    );
 }
 
 /// as[T]() → Option[T]（决策 #18，guard 组合）
@@ -128,5 +144,9 @@ fn dyi_class_accepts_py_param() {
     .unwrap();
     let reg = registry(DYI);
     let (diags, _, _) = check_detailed_with_dyi(&prog, &reg);
-    assert!(diags.is_empty(), "Handle 应可传给 Py 参数：{:?}", codes(&diags));
+    assert!(
+        diags.is_empty(),
+        "Handle 应可传给 Py 参数：{:?}",
+        codes(&diags)
+    );
 }

@@ -10,12 +10,14 @@ use crate::semver::Version;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// 解析后的依赖包（拓扑序，依赖在前；不含主项目自身）
+/// 解析后的依赖包（拓扑序，依赖在前；不含主项目自身）。
+/// hash：registry 包的内容哈希 hex（锁文件 provenance；path/git 为 None）
 #[derive(Debug, Clone)]
 pub struct ResolvedPkg {
     pub name: String,
     pub version: Version,
     pub source: String, // registry | git | path
+    pub hash: Option<String>,
     pub root: PathBuf,
     pub entry: String,
 }
@@ -27,8 +29,12 @@ fn locate_registry_pinned(
     pinned: Option<&Version>,
 ) -> Result<(Version, PathBuf), String> {
     let pkg_dir = registry_dir().join(name);
-    let entries = std::fs::read_dir(&pkg_dir)
-        .map_err(|e| format!("E_MISSING: registry 中找不到包 {name}（{}）：{e}", pkg_dir.display()))?;
+    let entries = std::fs::read_dir(&pkg_dir).map_err(|e| {
+        format!(
+            "E_MISSING: registry 中找不到包 {name}（{}）：{e}",
+            pkg_dir.display()
+        )
+    })?;
     let mut best: Option<(Version, PathBuf)> = None;
     let mut pinned_hit: Option<(Version, PathBuf)> = None;
     for ent in entries.flatten() {
@@ -56,6 +62,17 @@ fn locate_registry_pinned(
         return Ok(hit);
     }
     best.ok_or_else(|| format!("E_MISSING: registry 中没有满足 {req:?} 的 {name}"))
+}
+
+/// registry 定位 + 哈希校验（sidecar 存在则比对；返回实际哈希供锁记录）
+fn locate_registry_verified(
+    name: &str,
+    req: &crate::semver::Req,
+    pinned: Option<&Version>,
+) -> Result<(Version, PathBuf, String), String> {
+    let (ver, root) = locate_registry_pinned(name, req, pinned)?;
+    let hash = crate::hash::verify_registry_hash(name, &ver.to_string(), &root)?;
+    Ok((ver, root, hash))
 }
 
 /// 解析整个依赖图（不含主项目），返回拓扑序包列表
@@ -96,7 +113,9 @@ fn resolve_graph(
             ));
         }
         // 定位
-        let (loc, src_kind) = match source {
+        let (loc, src_kind, hash): (crate::registry::DepLocation, &str, Option<String>) = match
+            source
+        {
             DepSource::Path(p) => {
                 let root = base
                     .join(p)
@@ -109,17 +128,22 @@ fn resolve_graph(
                         m.name
                     ));
                 }
-                (crate::registry::DepLocation { root, manifest: m }, "path")
+                (crate::registry::DepLocation { root, manifest: m }, "path", None)
             }
-            DepSource::Git(_url) => {
+            DepSource::Git { .. } => {
                 let loc = crate::registry::locate_dep(name, source, base)?;
-                (loc, "git")
+                (loc, "git", None)
             }
             DepSource::Registry { req } => {
-                // 锁钉住的版本仍满足 req 且存在于 registry → 用钉住版本；否则取最高
-                let (_ver, root) = locate_registry_pinned(name, req, locked.get(name))?;
+                // 锁钉住的版本仍满足 req 且存在于 registry → 用钉住版本；否则取最高。
+                // 定位后哈希校验（sidecar 缺失放行，篡改 → E_HASH）
+                let (_ver, root, h) = locate_registry_verified(name, req, locked.get(name))?;
                 let m = load_manifest(&root)?;
-                (crate::registry::DepLocation { root, manifest: m }, "registry")
+                (
+                    crate::registry::DepLocation { root, manifest: m },
+                    "registry",
+                    Some(h),
+                )
             }
         };
         let ver = loc.manifest.version.clone();
@@ -135,7 +159,9 @@ fn resolve_graph(
         visiting.push(name.to_string());
         // 深依赖先解析（依赖在前）
         for d in &loc.manifest.deps {
-            visit(&d.name, &d.source, &loc.root, order, resolved, visiting, locked)?;
+            visit(
+                &d.name, &d.source, &loc.root, order, resolved, visiting, locked,
+            )?;
         }
         visiting.pop();
         resolved.insert(name.to_string(), ver.clone());
@@ -143,6 +169,7 @@ fn resolve_graph(
             name: name.to_string(),
             version: ver,
             source: src_kind.to_string(),
+            hash,
             root: loc.root,
             entry: loc.manifest.entry.clone(),
         });
@@ -150,7 +177,15 @@ fn resolve_graph(
     }
 
     for d in &root_manifest.deps {
-        visit(&d.name, &d.source, base_dir, &mut order, &mut resolved, &mut visiting, locked)?;
+        visit(
+            &d.name,
+            &d.source,
+            base_dir,
+            &mut order,
+            &mut resolved,
+            &mut visiting,
+            locked,
+        )?;
     }
     Ok(order)
 }
@@ -163,7 +198,7 @@ fn lock_usable(m: &Manifest, lock: &[LockEntry]) -> bool {
     for dep in &m.deps {
         let want_kind = match &dep.source {
             DepSource::Path(_) => "path",
-            DepSource::Git(_) => "git",
+            DepSource::Git { .. } => "git",
             DepSource::Registry { .. } => "registry",
         };
         let hit = lock.iter().find(|e| e.name == dep.name);
@@ -190,7 +225,9 @@ pub fn resolve_project(project_dir: &Path) -> Result<(Manifest, Vec<ResolvedPkg>
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| {
-            crate::semver::parse_version(&e.version).ok().map(|v| (e.name, v))
+            crate::semver::parse_version(&e.version)
+                .ok()
+                .map(|v| (e.name, v))
         })
         .collect();
 
@@ -202,13 +239,14 @@ pub fn resolve_project(project_dir: &Path) -> Result<(Manifest, Vec<ResolvedPkg>
 
     let pkgs = resolve_graph(&manifest, project_dir, &effective_locked)?;
 
-    // 写锁（含 path 依赖的落点提示）
+    // 写锁（含 path 依赖的落点提示；registry 包记录内容哈希）
     let entries: Vec<LockEntry> = pkgs
         .iter()
         .map(|p| LockEntry {
             name: p.name.clone(),
             version: p.version.to_string(),
             source: p.source.clone(),
+            hash: p.hash.clone(),
         })
         .collect();
     let rewrote = write_lock(&lock_path, &entries)?;
@@ -252,7 +290,12 @@ mod tests {
         // registry: lib-0.2.0 依赖 base ^0.1；base-0.1.2 / 0.1.9
         let reg = tmp.join("registry");
         std::fs::create_dir_all(reg.join("lib").join("0.2.0")).unwrap();
-        write_pkg(&reg.join("lib").join("0.2.0"), "lib", "0.2.0", &[("base", "0.1")]);
+        write_pkg(
+            &reg.join("lib").join("0.2.0"),
+            "lib",
+            "0.2.0",
+            &[("base", "0.1")],
+        );
         std::fs::create_dir_all(reg.join("base").join("0.1.2")).unwrap();
         write_pkg(&reg.join("base").join("0.1.2"), "base", "0.1.2", &[]);
         std::fs::create_dir_all(reg.join("base").join("0.1.9")).unwrap();
@@ -264,7 +307,10 @@ mod tests {
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(
             app.join("dyad.toml"),
-            format!("[package]\nname=\"app\"\nversion=\"0.1.0\"\n\n[dependencies]\n{}\n", reg_dep("lib", "0.2")),
+            format!(
+                "[package]\nname=\"app\"\nversion=\"0.1.0\"\n\n[dependencies]\n{}\n",
+                reg_dep("lib", "0.2")
+            ),
         )
         .unwrap();
         std::fs::write(app.join("main.dyad"), "fn main():\n    return\n").unwrap();
@@ -298,9 +344,19 @@ mod tests {
         let reg = tmp.join("registry");
         // a 依赖 base ^0.1，b 依赖 base ^0.9（交集为空 → E_CONFLICT via E_MISSING 之一）
         std::fs::create_dir_all(reg.join("a").join("0.1.0")).unwrap();
-        write_pkg(&reg.join("a").join("0.1.0"), "a", "0.1.0", &[("base", "0.1")]);
+        write_pkg(
+            &reg.join("a").join("0.1.0"),
+            "a",
+            "0.1.0",
+            &[("base", "0.1")],
+        );
         std::fs::create_dir_all(reg.join("b").join("0.1.0")).unwrap();
-        write_pkg(&reg.join("b").join("0.1.0"), "b", "0.1.0", &[("base", "0.9")]);
+        write_pkg(
+            &reg.join("b").join("0.1.0"),
+            "b",
+            "0.1.0",
+            &[("base", "0.9")],
+        );
         std::fs::create_dir_all(reg.join("base").join("0.1.0")).unwrap();
         write_pkg(&reg.join("base").join("0.1.0"), "base", "0.1.0", &[]);
         // 自环 c → c
@@ -322,14 +378,20 @@ mod tests {
         .unwrap();
         std::fs::write(app.join("main.dyad"), "fn main():\n    return\n").unwrap();
         let err = resolve_project(&app).unwrap_err();
-        assert!(err.starts_with("E_MISSING") || err.starts_with("E_CONFLICT"), "{err}");
+        assert!(
+            err.starts_with("E_MISSING") || err.starts_with("E_CONFLICT"),
+            "{err}"
+        );
 
         // 环
         let app2 = tmp.join("app-cycle");
         std::fs::create_dir_all(&app2).unwrap();
         std::fs::write(
             app2.join("dyad.toml"),
-            format!("[package]\nname=\"app\"\nversion=\"0.1.0\"\n\n[dependencies]\n{}\n", reg_dep("c", "0.1")),
+            format!(
+                "[package]\nname=\"app\"\nversion=\"0.1.0\"\n\n[dependencies]\n{}\n",
+                reg_dep("c", "0.1")
+            ),
         )
         .unwrap();
         std::fs::write(app2.join("main.dyad"), "fn main():\n    return\n").unwrap();
@@ -341,7 +403,10 @@ mod tests {
         std::fs::create_dir_all(&app3).unwrap();
         std::fs::write(
             app3.join("dyad.toml"),
-            format!("[package]\nname=\"app\"\nversion=\"0.1.0\"\n\n[dependencies]\n{}\n", reg_dep("ghost", "0.1")),
+            format!(
+                "[package]\nname=\"app\"\nversion=\"0.1.0\"\n\n[dependencies]\n{}\n",
+                reg_dep("ghost", "0.1")
+            ),
         )
         .unwrap();
         std::fs::write(app3.join("main.dyad"), "fn main():\n    return\n").unwrap();

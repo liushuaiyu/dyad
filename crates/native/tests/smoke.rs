@@ -6,8 +6,8 @@
 use std::rc::Rc;
 
 use dyad_interp::{value_eq, RunOutcome, Value};
-use dyad_syntax::dyi::DyiRegistry;
 use dyad_native::NativeBackend;
+use dyad_syntax::dyi::DyiRegistry;
 
 const LOOP_SUM: &str =
     "fn main() -> Int:\n    let mut total = 0\n    for i in 0..50000:\n        total = total + i / 7\n    return total\n";
@@ -44,7 +44,10 @@ fn native_run(src: &str) -> Value {
 fn native_loop_sum_matches_interp() {
     let expected = interp_run(LOOP_SUM);
     let got = native_run(LOOP_SUM);
-    assert!(value_eq(&got, &expected), "native 与 interp 不一致：{got:?} vs {expected:?}");
+    assert!(
+        value_eq(&got, &expected),
+        "native 与 interp 不一致：{got:?} vs {expected:?}"
+    );
 }
 
 #[test]
