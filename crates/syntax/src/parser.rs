@@ -237,6 +237,7 @@ impl Parser {
     }
 
     fn parse_use(&mut self, doc: Vec<String>) -> Result<UseDecl, ParseError> {
+        let sp = self.span_here();
         self.expect(Tk::Use)?;
         let mut path = vec![self.expect(Tk::Ident)?.text];
         let mut selective = None;
@@ -274,6 +275,7 @@ impl Parser {
         let is_py = path.first().map_or(false, |s| s == "py");
         Ok(UseDecl {
             doc,
+            span: sp,
             is_py,
             path,
             alias,
@@ -381,6 +383,7 @@ impl Parser {
     }
 
     fn parse_impl(&mut self, doc: Vec<String>) -> Result<ImplDef, ParseError> {
+        let sp = self.span_here();
         self.expect(Tk::Impl)?;
         let target = if self.at(Tk::Ident) && self.peek().text == "From" && self.at2(Tk::LBracket) {
             self.bump(); // From
@@ -406,7 +409,12 @@ impl Parser {
             let fdoc = p.collect_docs();
             p.parse_fn(fdoc)
         })?;
-        Ok(ImplDef { doc, target, fns })
+        Ok(ImplDef {
+            doc,
+            span: sp,
+            target,
+            fns,
+        })
     }
 
     fn parse_fn(&mut self, doc: Vec<String>) -> Result<FnDef, ParseError> {
@@ -662,6 +670,11 @@ impl Parser {
                 let e = self.parse_expr()?;
                 block_ended = expr_ends_block(&e);
                 Stmt::Defer(Box::new(e), sp)
+            }
+            Tk::Select => {
+                let s = self.parse_select()?;
+                block_ended = true;
+                s
             }
             _ => {
                 let e = self.parse_expr()?;
@@ -1068,6 +1081,43 @@ impl Parser {
             Tk::Spawn => {
                 let sp = self.span_here();
                 self.bump();
+                // 带括号命名形式：spawn(f, name: "…")（决策 #15 任务命名）
+                // spawn(f) 与 spawn(f, name: x) 均合法；其余形态报错
+                if self.at(Tk::LParen) {
+                    self.expect(Tk::LParen)?;
+                    let args = self.parse_args()?;
+                    self.expect(Tk::RParen)?;
+                    if args.is_empty() || args[0].name.is_some() {
+                        return Err(self.err_code(
+                            "D0008",
+                            "spawn 括号形式第一个实参必须是任务表达式：spawn(f) 或 spawn(f, name: \"...\")",
+                        ));
+                    }
+                    let mut named: Option<Expr> = None;
+                    for a in &args[1..] {
+                        match &a.name {
+                            Some(n) if n == "name" => {
+                                if named.is_some() {
+                                    return Err(
+                                        self.err_code("D0008", "spawn 的 name 实参只能出现一次")
+                                    );
+                                }
+                                named = Some(a.value.clone());
+                            }
+                            _ => {
+                                return Err(self.err_code(
+                                    "D0008",
+                                    "spawn 只接受任务表达式与可选 name 实参：spawn(f, name: \"...\")",
+                                ))
+                            }
+                        }
+                    }
+                    return Ok(Expr::Spawn {
+                        inner: Box::new(args[0].value.clone()),
+                        name: named.map(Box::new),
+                        span: sp,
+                    });
+                }
                 let target = if self.at(Tk::Fn) {
                     self.parse_closure()?
                 } else {
@@ -1075,6 +1125,7 @@ impl Parser {
                 };
                 Ok(Expr::Spawn {
                     inner: Box::new(target),
+                    name: None,
                     span: sp,
                 })
             }
@@ -1159,6 +1210,84 @@ impl Parser {
             arms,
             span: sp,
         })
+    }
+
+    /// select 语句（示例 4 / 决策 #12，规格 §10.8）：
+    /// select: / 缩进块 / 每臂 `case` 开头。臂形态：
+    ///   case r = ch.recv() => expr      绑定完整 Result
+    ///   case ch.recv() => expr          不绑定
+    ///   case r = t.join():  <块>        块臂（对齐 match 两种臂体）
+    ///   case _ => expr                  default 兜底（无就绪臂时立即执行）
+    fn parse_select(&mut self) -> Result<Stmt, ParseError> {
+        let sp = self.span_here();
+        self.expect(Tk::Select)?;
+        self.expect(Tk::Colon)?;
+        self.expect(Tk::Newline)?;
+        self.expect(Tk::Indent)?;
+        let mut arms = Vec::new();
+        let mut defaults = 0;
+        loop {
+            self.skip_newlines();
+            if self.eat(Tk::Dedent) {
+                break;
+            }
+            self.expect(Tk::Case)?;
+            let arm_sp = self.span_here();
+            // default 臂：`case _ =>` / `case _ :`（_ 不可绑定）
+            let is_default = matches!(self.peek().kind, Tk::Ident)
+                && self.peek().text == "_"
+                && matches!(self.peek2_kind(), Tk::FatArrow | Tk::Colon);
+            let (bind, op, default_) = if is_default {
+                self.bump(); // _
+                defaults += 1;
+                (None, None, true)
+            } else {
+                let bind = if matches!(self.peek().kind, Tk::Ident) && self.peek2_kind() == Tk::Eq {
+                    let name = self.bump().text;
+                    self.expect(Tk::Eq)?;
+                    if name == "_" {
+                        return Err(self.err_code(
+                            "D0002",
+                            "select 臂绑定名不可为 `_`（通配请用 `case _ =>` 兜底臂）",
+                        ));
+                    }
+                    Some(name)
+                } else {
+                    None
+                };
+                let op = self.parse_binary(1)?;
+                (bind, Some(op), false)
+            };
+            let body = if self.eat(Tk::FatArrow) {
+                // 臂内表达式允许 return（对齐 match 臂，规格修订 #4）
+                if self.at(Tk::Return) {
+                    let rsp = self.span_here();
+                    self.bump();
+                    let value = if matches!(self.peek().kind, Tk::Newline | Tk::Dedent) {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_binary(1)?))
+                    };
+                    MatchBody::Expr(Expr::Return { value, span: rsp })
+                } else {
+                    MatchBody::Expr(self.parse_binary(1)?)
+                }
+            } else {
+                self.expect(Tk::Colon)?;
+                MatchBody::Block(self.plain_block()?)
+            };
+            arms.push(SelectArm {
+                bind,
+                op,
+                default_,
+                body,
+                span: arm_sp,
+            });
+        }
+        if defaults > 1 {
+            return Err(self.err_code("D0002", "select 至多一个 `case _` 兜底臂"));
+        }
+        Ok(Stmt::Select { arms, span: sp })
     }
 
     /// 闭包（v0.1：空体或单表达式体；多语句体见规格修订 #3）

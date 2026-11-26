@@ -683,8 +683,17 @@ fn method_named_args_missing_param_panics() {
 }
 
 #[test]
-fn builtin_method_named_args_panic() {
-    parity_panic("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n");
+fn builtin_method_named_args_bind_by_contract() {
+    // 内建方法命名实参按 std.dyi 契约形参名对位（push(v)，2026-11-25 落地，双后端一致）
+    let (out, logs) = parity("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n    log.info(\"{xs.len()}\")\n");
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(logs, vec!["[info] 2"]);
+}
+
+#[test]
+fn builtin_method_named_args_unknown_name_panics() {
+    // 契约形参为 v，未知名 w 拒绝（不静默丢名）
+    parity_panic("fn main():\n    let xs = [1]\n    xs.push(w: 2)\n");
 }
 
 #[test]

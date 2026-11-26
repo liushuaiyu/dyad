@@ -122,6 +122,12 @@ fn run_behavior_identical_after_fmt_demo_batch() {
     run_equiv("demo_batch.dyad", "dyad_fmt_equiv_batch.dyad");
 }
 
+/// 示例 4：Channel/select 演示在 interp 下输出确定（join 先于消费）
+#[test]
+fn run_behavior_identical_after_fmt_demo_channel() {
+    run_equiv("demo_channel.dyad", "dyad_fmt_equiv_channel.dyad");
+}
+
 fn run_equiv(src_name: &str, tmp_name: &str) {
     // 原文件行为
     let before = dyad(&["run", &examples(src_name)]);
@@ -157,7 +163,7 @@ fn run_equiv(src_name: &str, tmp_name: &str) {
     );
 }
 
-/// 五个示例：fmt 后 `dyad check` 仍通过（覆盖三个不可运行的 FFI 示例）
+/// 六个示例：fmt 后 `dyad check` 仍通过（覆盖三个不可运行的 FFI 示例）
 #[test]
 fn check_passes_on_all_five_examples_after_fmt() {
     for name in [
@@ -166,6 +172,7 @@ fn check_passes_on_all_five_examples_after_fmt() {
         "batch.dyad",
         "demo_api.dyad",
         "demo_batch.dyad",
+        "demo_channel.dyad",
     ] {
         let path = temp_copy(name, "dyad_fmt_chk_equiv.dyad");
         let o = dyad(&["fmt", &path]);
@@ -187,6 +194,7 @@ fn fmt_check_roundtrip_all_examples() {
         "batch.dyad",
         "demo_api.dyad",
         "demo_batch.dyad",
+        "demo_channel.dyad",
     ] {
         let path = temp_copy(name, "dyad_fmt_roundtrip.dyad");
         dyad(&["fmt", &path]);

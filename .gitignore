@@ -12,3 +12,7 @@ __pycache__/
 # 系统文件
 Thumbs.db
 .DS_Store
+
+# 调试产物
+dump_bc.txt
+_wat.txt

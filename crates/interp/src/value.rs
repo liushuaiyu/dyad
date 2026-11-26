@@ -56,6 +56,12 @@ pub enum Value {
     HttpServer(Rc<RefCell<HttpServerState>>) = 19,
     /// http client 响应（§4.4，interp/vm 双后端共享 helper；构造后不可变）
     HttpResponse(Rc<HttpResponseState>) = 20,
+    /// Channel[T]（示例 4 / 决策 #12）：共享底层状态，send/recv/close 作用于同一通道
+    Channel(Rc<RefCell<ChannelState>>) = 21,
+    /// Mutex[T]（决策 #13）：共享底层状态，lock/unlock 作用于同一把锁
+    Mutex(Rc<RefCell<MutexState>>) = 22,
+    /// MutexGuard[T]（Mutex.lock 返回；unlock 释放；`.v` 直取内值）
+    MutexGuard(Rc<RefCell<MutexState>>) = 23,
 }
 
 /// http server 运行时状态：监听地址 + 注入 state + 已注册路由
@@ -76,6 +82,56 @@ pub struct HttpServerState {
 pub struct HttpResponseState {
     pub status: u16,
     pub body: String,
+}
+
+/// Channel 运行时状态（示例 4 / 决策 #12 双模式）：
+/// cap≥1 缓冲队列；cap=0 rendezvous（无缓冲握手，`recv_waiting` 记录在途接收数）。
+/// interp 顺序语义下会阻塞的操作（满发送/空接收/cap=0 握手）报 Panic；
+/// vm 绿色线程调度通过自旋等待实现真实阻塞/唤醒。
+#[derive(Debug)]
+pub struct ChannelState {
+    pub cap: usize,
+    pub buf: std::collections::VecDeque<Value>,
+    pub closed: bool,
+    /// rendezvous：等待接收的 recv 数（发送点据此直接握手交付）
+    pub recv_waiting: usize,
+    /// vm 停车等待本通道的任务 id（send 满 / recv 空停车；通道变更时唤醒）
+    pub waiting: Vec<usize>,
+}
+
+impl ChannelState {
+    pub fn new(cap: i64) -> Self {
+        ChannelState {
+            cap: cap.max(0) as usize,
+            buf: std::collections::VecDeque::new(),
+            closed: false,
+            recv_waiting: 0,
+            waiting: Vec::new(),
+        }
+    }
+
+    /// recv 就绪：有缓冲值，或已关闭（关闭后 recv 立即返回 ChannelClosed）
+    pub fn recv_ready(&self) -> bool {
+        !self.buf.is_empty() || self.closed
+    }
+}
+
+/// Mutex 持有者（决策 #13 自死锁检测判据）：main 上下文 / 绿色线程任务 id
+#[derive(Debug, Clone, PartialEq)]
+pub enum MutexHolder {
+    Main,
+    Task(usize),
+}
+
+/// Mutex 运行时状态（决策 #13 guard 模式）：
+/// `holder = Some(_)` 即已锁定；vm 停车等待本锁的任务 id 记录在 `waiting`
+/// （unlock 时唤醒，对齐 ChannelState.waiting 惯例）。
+#[derive(Debug)]
+pub struct MutexState {
+    pub value: Value,
+    pub holder: Option<MutexHolder>,
+    /// vm：停车等待本锁的任务 id（unlock 后重跑 lock 指令重探）
+    pub waiting: Vec<usize>,
 }
 
 /// native 后端内联快路径使用的 tag 常量（与 Value 显式判别值一一对应）
@@ -101,6 +157,9 @@ pub mod tags {
     pub const PY_HANDLE: u64 = 18;
     pub const HTTP_SERVER: u64 = 19;
     pub const HTTP_RESPONSE: u64 = 20;
+    pub const CHANNEL: u64 = 21;
+    pub const MUTEX: u64 = 22;
+    pub const MUTEX_GUARD: u64 = 23;
 }
 
 /// 闭包：参数 + 单表达式体 + 定义时的作用域快照（仅可捕获不可变绑定，快照共享 Rc）
@@ -178,6 +237,29 @@ impl Value {
             variant: "Cancelled".into(),
             payload: vec![],
         }
+    }
+
+    /// Channel[T](cap) 构造（示例 4 / 决策 #12）
+    pub fn channel(cap: i64) -> Value {
+        Value::Channel(Rc::new(RefCell::new(ChannelState::new(cap))))
+    }
+
+    /// ChannelClosed 单载荷错误值（recv 关闭侧；Err(ChannelClosed) 包装）
+    pub fn channel_closed() -> Value {
+        Value::EnumVariant {
+            enum_name: "ChannelClosed".into(),
+            variant: "ChannelClosed".into(),
+            payload: vec![],
+        }
+    }
+
+    /// Mutex(v) 构造（决策 #13）：空闲锁，holder=None
+    pub fn mutex(v: Value) -> Value {
+        Value::Mutex(Rc::new(RefCell::new(MutexState {
+            value: v,
+            holder: None,
+            waiting: Vec::new(),
+        })))
     }
 
     /// 是否为 Result/Option 的"失败"侧（`?` 传播的判据）
@@ -276,6 +358,9 @@ pub fn display(v: &Value) -> String {
         Value::Task(_) => "<task>".into(),
         Value::Semaphore(n) => format!("Semaphore({n})"),
         Value::Permit => "<permit>".into(),
+        Value::Channel(_) => "<channel>".into(),
+        Value::Mutex(_) => "<mutex>".into(),
+        Value::MutexGuard(_) => "<mutex guard>".into(),
         Value::PyHandle(_) => crate::py::repr_display(v),
         Value::HttpServer(_) => "<http server>".into(),
         Value::HttpResponse(_) => "<http response>".into(),

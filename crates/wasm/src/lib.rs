@@ -10,10 +10,16 @@
 //!   参数是线性内存偏移，闭包内换算 `mem_base + fb` 为 host 指针
 //! - **装配层**：Emitter 产出模块（consts 镜像进线性内存 0 号区，主帧紧随）；
 //!   本 driver 持 Engine/Store/Instance/Memory + Box<Rt>（地址稳定）
-//! - **调用混合模式**：wasm 生成码跑直线/控制流；Call/CallIndirect/
-//!   CallMethod 走 helper → call_buf 经 `rt.fptrs` 进入 `wasm_fn_shim`
-//!   → 被调函数整体交 VM 解释执行（exec_frame_now）。被调帧由 VM 自管
-//!   （递归/闭包捕获/参数 must/defer 语义零分叉），线性内存无需调用栈区
+//! - **调用直调 wasm 化（Phase 3 生态两步闭环，RFC-0005 附录 D bis/D ter）**：
+//!   静态已知 code object 的 Call 指令 emit 为「线性内存帧栈 bump 被调帧 +
+//!   实参 memory.copy + `call $dyad_fn_{code}`」——被调函数体在 wasm 内执行，
+//!   跳过 host import 往返与 VM 解释。host 侧状态 (rt.ret/rt.cur_idx) 经
+//!   h_direct_pre/post 保存恢复；帧栈指针存线性内存镜像区末尾 8B 槽位（wasm
+//!   与 host shim 直读写，免 wasmtime Global API），越界守卫转 Panic。
+//!   CallIndirect（闭包）/CallMethod（方法分派）经 helper → call_buf →
+//!   `wasm_fn_shim` **重入 wasm**（locals 整块拷进同一帧栈 → TypedFunc 调
+//!   `$dyad_fn`，被调函数体全程 wasm 执行）；内建仍交 VM（混合模式残余：
+//!   一次绑定/分派往返 + 内建调用）
 //!
 //! run 期间线性内存不得 growth（growth 会搬移数据区 → Rt.fb 换算悬空）：
 //! 模块内存按 buf_sizes 总和一次性预分配，run 前不清页（清主帧区即可）。
@@ -28,19 +34,50 @@ pub use emitter::{emit_module, Emitted};
 
 use std::rc::Rc;
 
-use wasmtime::{Caller, Engine, Instance, Linker, Memory, Module, Store};
+use wasmtime::{Caller, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
 
 use dyad_compiler::CompiledProgram;
 use dyad_interp::{unwrap_err, Flow, RunOutcome, Value};
-use dyad_native::helpers::{h, helper_addrs, probe_layout, Rt};
+use dyad_native::helpers::{h, helper_addrs, probe_layout, Rt, VSZ};
 use dyad_syntax::dyi::DyiRegistry;
 use dyad_vm::Vm;
 
-/// Store 数据：两个裸地址（usize 天然 Send；Rt 本体归 WasmBackend 持有）
+/// Store 数据：两个裸地址（usize 天然 Send；Rt 本体归 WasmBackend 持有）+
+/// shim 重入 wasm 句柄表的泄漏指针
 struct RtState {
     rt_addr: usize,
     mem_base: usize,
+    wasm_rt: usize,
 }
+
+/// shim 重入 wasm 所需句柄（Box::leak 落位、指针经 RtState 传递——进程级
+/// 存活，对齐 Rt「泄漏不可观察」哲学）
+struct WasmRt {
+    /// 每个 dyad 函数的调用句柄（下标 = code object 下标；TypedFunc 免 Val
+    /// 装箱——签名统一 (i32 fb) -> i32 status）
+    funcs: Vec<TypedFunc<i32, i32>>,
+    /// 帧栈区末界（溢出守卫；文案与 emitter 常量池追加项同源语义）
+    arena_end: u32,
+    /// 帧栈指针槽位偏移（线性内存镜像区末尾）
+    meta_off: u32,
+}
+
+// 当前 helper import 的 Caller 句柄（thread_local 传递：call_buf → fptrs
+// 进入的 shim 拿不到参数级 Caller，而 wasmtime 重入 wasm 调用必须有宿主
+// 上下文；import 闭包进入前置、退出后恢复——重入嵌套天然栈式覆盖）
+thread_local! {
+    static CALLER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn with_caller<T>(caller: &Caller<'_, RtState>, go: impl FnOnce() -> T) -> T {
+    let prev = CALLER.with(|c| c.replace(caller as *const Caller<'_, RtState> as usize));
+    let r = go();
+    CALLER.with(|c| c.set(prev));
+    r
+}
+
+/// Value 字节数（usize 版，shim 整块拷贝用）
+const VSZ_USIZE: usize = VSZ as usize;
 
 /// helper 真实签名统一为全 i64 参数（native ABI 契约），按 wasm 侧参数个数
 /// 分三档 transmute；wasm 侧参数 = 真实参数 - rt
@@ -59,59 +96,83 @@ fn host_parts(caller: &Caller<'_, RtState>, fb: i64) -> (*mut Rt, *mut Value) {
     }
 }
 
-/// 被调 Dyad 函数 shim：h_call/h_call_value/h_call_method → call_buf 经
-/// `rt.fptrs` 进入（NativeFn ABI：`fn(*mut Rt, *mut Value) -> i32`）。
-/// call_buf 已设 rt.cur_idx = 被调 code object 并把 captures+实参写入被调
-/// 帧 fb（槽位永不 drop——clone 一份交 VM，槽内原值遗忘）。实参段 =
-/// fb[captures.len() .. captures.len()+params.len()]（bind_call 合并序），
-/// 读出后交 VM 解释执行：
-/// - Ok(v)：v 写 *rt.ret（call_buf 指向 ret_val），status 0
-/// - Flow::Panic(m)：文案落 rt.msg_ptr，status 3
-/// - Flow::Exit(c)：Exit 码落 rt.aux，status 2
+/// 被调 Dyad 函数 shim：call_buf 经 `rt.fptrs` 进入（NativeFn ABI：
+/// `fn(*mut Rt, *mut Value) -> i32`）。call_buf 已设 rt.cur_idx = 被调 code
+/// object 并把 bind_call 全量 locals（[captures..., params..., 局部槽]）写入
+/// 宿主 arena 帧 fb（槽位永不 drop——clone 一份，槽内原值遗忘）。
+/// - **defer 体**：与宿主 wasm 帧共享槽位布局——全量 locals 快照交 VM 执行后
+///   写回（对齐 native run_defers 共享 fb 直接执行的可见性；defer 内错误一律
+///   吞掉、返回值丢弃，status 恒 0）
+/// - **其余体**：重入 wasm 执行（Phase 3 生态第二步，闭包/方法/内建 map 快
+///   路径 wasm 化）——locals 整块拷进线性内存帧栈（$frame_sp 经导出的全局
+///   句柄由 host bump/回收，与 wasm 侧 Call lowering 直调共用同一帧栈），经
+///   Func 句柄调 $dyad_fn_{cur_idx}（协议同 main：i32 fb → i32 status）。
+///   返回值语义对齐 call_buf：0/1 = *rt.ret 已写（h_ret 内联 defer 展开/ret
+///   musts），2 = Exit（rt.aux），3 = Panic（*rt.msg_ptr）。
+///   wasmtime 重入契约：经 Caller 上下文调用（thread_local 见 with_caller）
 unsafe extern "C" fn wasm_fn_shim(rt: *mut Rt, fb: *mut Value) -> i32 {
     let rt = &mut *rt;
     let code = rt.prog.code_objects[rt.cur_idx as usize].clone();
-    let vm = &mut *rt.vm;
     if code.name == "<defer>" {
-        // defer 体（run_defers 经 fptrs 进入）：与宿主帧共享槽位布局——全量
-        // locals 快照交 VM 执行后写回（对齐 native run_defers 共享 fb 直接
-        // 执行的可见性；defer 内错误一律吞掉、返回值丢弃，status 恒 0）
         let mut locals: Vec<Value> = (0..code.n_locals as usize)
             .map(|i| (*fb.add(i)).clone())
             .collect();
+        let vm = &mut *rt.vm;
         vm.exec_defer_frame_now(Rc::new(code), &mut locals);
         for (i, v) in locals.into_iter().enumerate() {
             *fb.add(i) = v;
         }
         return 0;
     }
-    let cap = code.captures.len();
-    let np = code.params.len();
-    let r = if cap > 0 {
-        // 闭包：call_buf 已把全量 locals（[captures..., params..., 局部槽]）写入
-        // fb——直接按槽位布局压帧（参数在 captures 之后，exec_frame_now 会读错位）
-        let n_locals = code.n_locals as usize;
-        let locals: Vec<Value> = (0..n_locals).map(|i| (*fb.add(i)).clone()).collect();
-        vm.exec_closure_frame_now(Rc::new(code), locals)
-    } else {
-        let args: Vec<Value> = (cap..cap + np).map(|i| (*fb.add(i)).clone()).collect();
-        vm.exec_frame_now(Rc::new(code), args)
+    let caller_ptr = CALLER.with(|c| c.get());
+    debug_assert_ne!(caller_ptr, 0, "shim 必须经 helper import 调用链进入");
+    let caller: &mut Caller<'static, RtState> =
+        &mut *(caller_ptr as *mut Caller<'static, RtState>);
+    let (mem_base, wasm_rt) = {
+        let st = caller.data();
+        (st.mem_base, st.wasm_rt)
     };
-    match r {
-        Ok(v) => {
-            *rt.ret = v;
-            0
-        }
-        Err(Flow::Panic(m)) => {
-            *rt.msg_ptr = m;
-            3
-        }
-        Err(Flow::Exit(c)) => {
-            rt.aux = c;
-            2
-        }
-        Err(_) => {
-            *rt.msg_ptr = "函数调用产生意外控制流".into();
+    let wr = &*(wasm_rt as *const WasmRt);
+    let idx = rt.cur_idx as usize;
+    // 帧栈指针 = 线性内存镜像区末尾 8B 槽位（wasm 与 host 直读写，免
+    // wasmtime Global API 的 store 屏障开销）
+    let fsp = unsafe {
+        (mem_base as *const u8)
+            .byte_add(wr.meta_off as usize)
+            .cast::<i32>()
+            .read_unaligned()
+    };
+    let need = (rt.buf_sizes[idx] * VSZ_USIZE) as i32;
+    if (fsp as u64) + (need as u64) > wr.arena_end as u64 {
+        // 溢出守卫：文案与 emitter Call lowering 的常量池追加项同源
+        *rt.msg_ptr = "调用栈溢出：wasm 直调帧区耗尽（递归过深）".into();
+        return 3;
+    }
+    unsafe {
+        (mem_base as *mut u8)
+            .byte_add(wr.meta_off as usize)
+            .cast::<i32>()
+            .write_unaligned(fsp + need)
+    };
+    // locals 整块拷贝：宿主 arena 帧 → 线性内存被调帧 [fsp, fsp+n_locals*VSZ)
+    // （槽位含堆值 host 指针——位拷贝共享，wasm 侧永不解引用）
+    std::ptr::copy_nonoverlapping(
+        fb as *const u8,
+        (mem_base + fsp as usize) as *mut u8,
+        code.n_locals as usize * VSZ_USIZE,
+    );
+    let status = wr.funcs[idx].call(&mut *caller, fsp);
+    // 帧回收（status 分派前统一恢复——Panic/Exit 传播路径同样需要）
+    unsafe {
+        (mem_base as *mut u8)
+            .byte_add(wr.meta_off as usize)
+            .cast::<i32>()
+            .write_unaligned(fsp)
+    };
+    match status {
+        Ok(s) => s,
+        Err(e) => {
+            *rt.msg_ptr = format!("wasm 执行陷阱：{e}");
             3
         }
     }
@@ -127,6 +188,8 @@ pub struct WasmBackend {
     memory: Memory,
     /// 主帧 fb 在线性内存中的偏移
     fb_off: u32,
+    /// 帧栈指针槽位偏移（镜像区末尾；run 前复位）
+    meta_off: u32,
 }
 
 impl WasmBackend {
@@ -158,6 +221,7 @@ impl WasmBackend {
             RtState {
                 rt_addr: &*rt_box as *const Rt as usize,
                 mem_base: 0, // instance 后回填
+                wasm_rt: 0,  // instance 后回填（shim 重入句柄表）
             },
         );
 
@@ -176,7 +240,7 @@ impl WasmBackend {
                         move |caller: Caller<'_, RtState>, fb: i64, sp: i64| -> i64 {
                             let f: H2 = unsafe { std::mem::transmute(fp) };
                             let (rt, fb) = host_parts(&caller, fb);
-                            unsafe { f(rt, fb, sp) }
+                            with_caller(&caller, || unsafe { f(rt, fb, sp) })
                         },
                     );
                 }
@@ -187,7 +251,7 @@ impl WasmBackend {
                         move |caller: Caller<'_, RtState>, fb: i64, sp: i64, a: i64| -> i64 {
                             let f: H3 = unsafe { std::mem::transmute(fp) };
                             let (rt, fb) = host_parts(&caller, fb);
-                            unsafe { f(rt, fb, sp, a) }
+                            with_caller(&caller, || unsafe { f(rt, fb, sp, a) })
                         },
                     );
                 }
@@ -195,15 +259,10 @@ impl WasmBackend {
                     let _ = linker.func_wrap(
                         "dyad",
                         name,
-                        move |caller: Caller<'_, RtState>,
-                              fb: i64,
-                              sp: i64,
-                              a: i64,
-                              b: i64|
-                              -> i64 {
+                        move |caller: Caller<'_, RtState>, fb: i64, sp: i64, a: i64, b: i64| -> i64 {
                             let f: H4 = unsafe { std::mem::transmute(fp) };
                             let (rt, fb) = host_parts(&caller, fb);
-                            unsafe { f(rt, fb, sp, a, b) }
+                            with_caller(&caller, || unsafe { f(rt, fb, sp, a, b) })
                         },
                     );
                 }
@@ -225,6 +284,23 @@ impl WasmBackend {
             .map_err(|e| format!("常量池镜像写入失败：{e}"))?;
         store.data_mut().mem_base = memory.data_ptr(&store) as usize;
 
+        // shim 重入 wasm 句柄表：每个 dyad 函数的 TypedFunc 句柄 + 帧栈末界
+        // （Box::leak 落位，指针经 RtState 传递——进程级存活，对齐 Rt 泄漏
+        // 不可观察哲学）
+        let mut funcs = Vec::with_capacity(prog.code_objects.len());
+        for i in 0..prog.code_objects.len() {
+            let f = instance
+                .get_typed_func::<i32, i32>(&mut store, &format!("dyad_fn_{i}"))
+                .map_err(|e| format!("wasm 导出函数缺失：dyad_fn_{i}（{e}）"))?;
+            funcs.push(f);
+        }
+        let wasm_rt = Box::into_raw(Box::new(WasmRt {
+            funcs,
+            arena_end: emitted.arena_end,
+            meta_off: emitted.meta_off,
+        }));
+        store.data_mut().wasm_rt = wasm_rt as usize;
+
         Ok(Self {
             vm,
             prog,
@@ -233,6 +309,7 @@ impl WasmBackend {
             instance,
             memory,
             fb_off: emitted.fb_off,
+            meta_off: emitted.meta_off,
         })
     }
 
@@ -265,6 +342,13 @@ impl WasmBackend {
         self.memory
             .write(&mut self.store, self.fb_off as usize, &zeros)
             .map_err(|e| format!("主帧清零失败：{e}"))?;
+        // 直调帧栈指针复位（帧栈区基址 = 主帧末尾；正常路径各层直调/shim 已
+        // LIFO 恢复，此处防御异常中断后的重跑幂等）。槽位 = 线性内存镜像区
+        // 末尾 8B
+        let fsp_bytes = (self.fb_off + (size * 80) as u32) as i32;
+        self.memory
+            .write(&mut self.store, self.meta_off as usize, &fsp_bytes.to_le_bytes())
+            .map_err(|e| format!("帧栈指针复位失败：{e}"))?;
 
         let mut out = Value::Unit;
         let mut msg = String::new();
@@ -323,6 +407,7 @@ fn real_args_wasm(idx: usize) -> usize {
         | h::PUSH_PY
         | h::AS_PY
         | h::SPAWN_CALL
+        | h::SELECT_POLL
         | h::REGISTER_DEFER
         | h::ABORT_FRAME => 3, // (fb, sp, op/c)
         h::NEG
@@ -333,10 +418,10 @@ fn real_args_wasm(idx: usize) -> usize {
         | h::AND_JUMP
         | h::INDEX_GET
         | h::INDEX_SET
-        | h::SPAWN_SEQ => 2, // (fb, sp)
+        | h::SPAWN_SEQ
+        | h::SPAWN_NAME => 2, // (fb, sp)
         h::CALL_BUILTIN
         | h::MATCH_BARE
-        | h::CALL
         | h::CALL_VALUE
         | h::CALL_METHOD
         | h::MAKE_STRUCT
@@ -348,6 +433,8 @@ fn real_args_wasm(idx: usize) -> usize {
         | h::ITER_NEXT
         | h::MAKE_CLOSURE
         | h::CALL_PY => 4, // (fb, sp, a, b)
+        h::DIRECT_PRE => 3, // (fb, dst_off, code_idx)
+        h::DIRECT_POST => 2, // (fb, sp)
         _ => unreachable!("未用到的 helper：{}", idx),
     }
 }

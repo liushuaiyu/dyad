@@ -191,7 +191,8 @@ pub enum Instr {
         names: Vec<u32>,
     },
     /// 方法分派：内建表 → impl 表（argc=位置实参个数，names=命名实参名常量；
-    /// 内建方法带命名实参 → Panic「{name} 不支持命名实参」；impl 方法按签名绑定）
+    /// impl 方法按签名绑定；内建方法按 std.dyi 契约形参名对位（rebind_builtin_named），
+    /// 无契约内建 → Panic「{name} 不支持命名实参」）
     CallMethod {
         name: u32,
         argc: u16,
@@ -221,8 +222,23 @@ pub enum Instr {
     SpawnCall {
         argc: u16,
     },
+    /// 任务命名（决策 #15）：栈顶 String → 任务命名槽位，被下一个 SpawnSeq/
+    /// SpawnCall 消费（记录进任务元数据 name，供 task.status()/concurrent.dump 观测；
+    /// 不传入任务体）
+    SpawnName,
     /// defer 块注册（压入本帧 defer 列表，LIFO 执行）
     RegisterDefer(u32),
+
+    // ── select（示例 4 / 决策 #12）──
+    /// select 轮询：按序探测 slots 各臂接收者就绪性
+    /// （recv = 有缓冲值或已关闭；join = 任务已完成）→ 压 Int(臂序 k)；
+    /// 无就绪且 has_default → 压 -1（default 臂）；无就绪且无 default →
+    /// 自旋运行其他任务切片后重探（协作式阻塞等待）；无可运行任务 → Panic 死锁。
+    /// interp 顺序语义对应Stmt::Select 的就绪探测 + 阻塞路径 Panic
+    SelectPoll {
+        slots: Vec<u16>,
+        has_default: bool,
+    },
 
     // ── match / 模式 ──
     /// 读槽位；变体名匹配且载荷数=n → 压 n 个载荷；否则跳 fail

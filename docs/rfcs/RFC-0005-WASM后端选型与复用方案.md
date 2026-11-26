@@ -1,6 +1,6 @@
 # RFC-0005：WASM 后端选型与复用方案
 
-**状态：定案（2026-11-13）。** 选型 wasmtime（JIT 编译，与 Cranelift native 后端同引擎）；复用 native 值模型运行时的三层拆解定案。**第 1~4 步全部完成（2026-11-20 收口，Linux / rustc 1.100.0）：parity 36 项 + CLI 验收 9 项全绿，release 编译延迟 4.2ms（红线余量 ~24 倍）；第 3 步 defer/spawn/py FFI 桥接（§7bis 串行化降级 + host 注入契约）；第 4 步四基准补测（附录 D：loop_sum 8.4x / fib 1.0x / map_closure 0.86x / interpolation 3.2x，调用密集边界实证）+ 部署示例（附录 D：最小 embedder 宿主，浏览器形态挂账 Phase 3）。**
+**状态：定案（2026-11-13）。** 选型 wasmtime（JIT 编译，与 Cranelift native 后端同引擎）；复用 native 值模型运行时的三层拆解定案。**第 1~4 步全部完成（2026-11-20 收口，Linux / rustc 1.100.0）：parity 36 项 + CLI 验收 9 项全绿，release 编译延迟 4.2ms（红线余量 ~24 倍）；第 3 步 defer/spawn/py FFI 桥接（§7bis 串行化降级 + host 注入契约）；第 4 步四基准补测（附录 D：loop_sum 8.4x / fib 1.0x / map_closure 0.86x / interpolation 3.2x，调用密集边界实证）+ 部署示例（附录 D：最小 embedder 宿主，浏览器形态挂账 Phase 3）；Phase 3 生态两步渐进直调闭环（附录 D bis：Call 直调 fib 10.15x；附录 D ter：闭包/方法 shim 重入 wasm，map_closure 0.86x→1.68x，全后端 parity 零放宽）。**
 
 | 项 | 内容 |
 |----|------|
@@ -87,8 +87,8 @@
 
 ## 7bis. WASM 目标语义边界（待办清单挂账项的落点）
 
-- **py FFI（✅ 2026-11-20 定案，第 3 步）**：采用「host import 直连」契约——PushPy/CallPy/AsPy 三条指令 emit 为 h_push_py/h_call_py/h_as_py host import，py 交互（pyo3 进程内桥接，dyad_interp::py）由宿主侧 VM 语义层统一承接，wasm 侧零 py 代码、无需另行注入交互函数。实测三端 parity：真实调用（`use py.json` + `json.dumps`）、Python 异常 → Err(PyError) 沿 err 侧返回（protocol -1 → h_ret_err 边界收尾）、导入失败文案逐字一致。.dyi 按目标过滤（wasm 目标裁剪不可用模块）推迟到 Phase 3 生态（决策 #10）。
-- **绿色线程（✅ 2026-11-20 定案，第 3 步）**：**串行化降级**——SpawnSeq/SpawnCall → h_spawn_seq/h_spawn_call 复用 VM 调度器（Pending 任务 + join/join_timeout 步数时钟 + 遗留收尾 join_leftover_tasks 全走 VM），wasm 侧零调度代码、无需栈切换/JSPI；结构化并发四条硬保证语义不破（未 join 遗留任务在边界收尾跑完/报错，wasm 经 h_ret/h_abort_frame 同一 helper）。JSPI 作为浏览器场景后备选项保留，触发条件：未来 spawn 出现真实阻塞 I/O 需求且串行化降级可感知。对照口径：interp v0 spawn 为顺序语义（任务体即刻执行、无 Elapsed 路径），调度类语义（join_timeout Elapsed / 遗留任务 panic）用 vm/wasm 两端对照（parity_vm_wasm），三端对照保留纯 spawn/join。
+- **py FFI（✅ 2026-11-20 定案，第 3 步）**：采用「host import 直连」契约——PushPy/CallPy/AsPy 三条指令 emit 为 h_push_py/h_call_py/h_as_py host import，py 交互（pyo3 进程内桥接，dyad_interp::py）由宿主侧 VM 语义层统一承接，wasm 侧零 py 代码、无需另行注入交互函数。实测三端 parity：真实调用（`use py.json` + `json.dumps`）、Python 异常 → Err(PyError) 沿 err 侧返回（protocol -1 → h_ret_err 边界收尾）、导入失败文案逐字一致。.dyi 按目标过滤（决策 #10）：**✅ 2026-11-24 落地「警告仍产出」**——`dyad build --target wasm` 遇 `use py.*` 产出 .wasm 但提示产物经 host import 依赖宿主 py 环境、不可独立运行（CLI 验收 9→10 项，见附录 D bis）。
+- **绿色线程（✅ 2026-11-20 定案，第 3 步）**：**串行化降级**——SpawnSeq/SpawnCall → h_spawn_seq/h_spawn_call 复用 VM 调度器（Pending 任务 + join/join_timeout 步数时钟 + 遗留收尾 join_leftover_tasks 全走 VM），wasm 侧零调度代码、无需栈切换/JSPI；结构化并发四条硬保证语义不破（未 join 遗留任务在边界收尾跑完/报错，wasm 经 h_ret/h_abort_frame 同一 helper）。JSPI 作为浏览器场景后备选项保留，触发条件：未来 spawn 出现真实阻塞 I/O 需求且串行化降级可感知（Call 直调 + 闭包/方法 shim 重入 wasm 后混合模式残余面收窄为内建调用 + 一次绑定往返，后备形态不变、再评估门槛已解锁，见附录 D bis / D ter）。对照口径：interp v0 spawn 为顺序语义（任务体即刻执行、无 Elapsed 路径），调度类语义（join_timeout Elapsed / 遗留任务 panic）用 vm/wasm 两端对照（parity_vm_wasm），三端对照保留纯 spawn/join。
 - **RFC-0004 附录 B 挂账核对**（map_closure 边界）：wasm 侧复用同一 helper 调用链，闭包体执行成本画像与 native 同源——第 4 步四基准实测时一并记录，不作回退判据。
 
 ## 附录 A：hello parity 实测通路（第 1 步验收）
@@ -168,6 +168,44 @@
 - **浏览器形态挂账 Phase 3 生态**：JS 侧宿主需实现 43 个 host import（值模型语义 + 内建全量）——等价于 JS 重写 VM，MVP 不可行；且 Call 混合模式需宿主持有字节码 prog，纯 .wasm 独立装载待 Call 全 wasm 化后开放（同改善路径）。当前部署单元口径 = 源码 + Dyad 运行时宿主；.wasm 产物 + host import 契约已就位，JSPI 后备选项见 §7bis。
 - 过程修复：CLI 契约提示硬编码「36 个」host import 过期（第 3 步后 43 个），改为 emitted.used_helpers.len() 实际值。
 
+## 附录 D bis：Phase 3 生态第一步——Call 直调 wasm 化 + .dyi 按目标过滤（2026-11-24）
+
+附录 D 边界归因的改善路径（Call 全 wasm 化）以**渐进直调**形态落地第一步：
+
+- **直调定案**：静态已知 code object 的 `Instr::Call{code, argc}` emit 为「线性内存帧栈直调」——$frame_sp 全局 bump 分配（4MB 预分配，run 期间不得 growth 以免 RtState.mem_base 悬空；溢出守卫转 Panic 文案，常量池尾部追加）→ 被调帧 memory.fill 清零（[np..nl) 局部槽）+ 实参 memory.copy 整块 → **h_direct_pre**（host 侧 rt.ret/rt.cur_idx 经新增 Rt.ret_stack 保存恢复；arity 由 checker D0101 保证，直调不再运行时校验）→ `call $dyad_fn_{code}`（被调函数体全程 wasm 执行，跳过 host import 往返与 VM 解释）→ h_direct_post 恢复 → status 分派（0/1=Ok、2=Exit、3=Panic → abort 收尾）。CallIndirect（闭包）/CallMethod（方法分派）/内建仍走 helper → wasm_fn_shim → VM 解释（混合模式残余）。
+- **过程修复两个 lowering 真 bug**（36 项 parity 全绿后收口）：① Call lowering 的 memory.copy src 地址漏一次 I32Add——fb 与 (sp−argc×VSZ) 未合并成单项，实际执行 `dst=fb, src=0`（把镜像 slot0 拷进调用方 fb+0，被调帧参数全零读成 Unit；WAT offset 对照定位，补第二次 I32Add）；② RetErr 误用 h_ret_err——该 helper 读 `*rt.ret`（仅服务 protocol -1「helper 已写 *rt.ret」的 blk_err 收尾），栈式帧下 *rt.ret 是调用方落点槽、读到残留值（`match double(-1)` 报「match 无匹配分支：-1」）；对齐 native lower.rs 改 h_ret（读栈顶 fb[sp−VSZ]）+ 返回 status 1（err 侧边界，call_buf/直调分派对 0/1 同为值语义）。
+- **bench 复测**（同口径同程序集，对照附录 D 混合模式基线；VM_RUNS=5/WASM_RUNS=50 最小值单轮）：
+
+| 基准 | vm(µs) | wasm(µs) | 加速比 | 对照 2026-11-20 混合模式 |
+|---|---:|---:|---:|---|
+| loop_sum | 4833 | 622 | **7.77x** | 8.3~8.5x 持平（无调用路径不变） |
+| fib(20)（~2.2 万次递归调用） | 5479 | 540 | **10.15x** | 1.0x → 10x（直调收益主场景） |
+| map_closure（2000 轮 × 8 元素闭包映射） | 7564 | 8449 | **0.90x** | 0.86x 持平（闭包仍走 shim→VM） |
+| interpolation | 876 | 280 | **3.13x** | 3.0~3.4x 持平 |
+
+- 判据②：编译延迟 ~2.4ms < 100ms ✅。框架回归：全 workspace 68 套件 574 项 0 失败（parity 36 全绿、CLI wasm_backend 10 项）。
+- **.dyi 按目标过滤（决策 #10 拍板「警告仍产出」）**：`dyad build --target wasm` 扫描 `use py.*`，产出 .wasm 但提示「产物经 host import（PushPy/CallPy/AsPy）依赖宿主 py 环境，不可独立运行」——对齐 hint 级诊断不拦 wasm 产出的口径，测试 wasm_backend 9→10 项。
+- **浏览器 JS 宿主挂账维持**：直调化后静态 Call 不再依赖宿主持有字节码（被调函数体已进 .wasm），但闭包/方法/内建仍需 host import——JS 宿主仍等价于重写 VM，触发条件不变（待闭包/方法 wasm 化或 JSPI 成熟，§7bis）。
+
+## 附录 D ter：Phase 3 生态第二步——闭包/方法 wasm 化（2026-11-25）
+
+D bis 挂账项「待闭包/方法 wasm 化或 JSPI 成熟」以 **shim 重入 wasm** 形态落地，附录 D 边界归因（map_closure 倒挂）就此闭环：
+
+- **定案**：[wasm_fn_shim](../../crates/wasm/src/lib.rs) 非 defer 分支从「交 VM 解释」改为**重入 wasm 执行**——call_buf 按 bind_call 语义写好全量 locals 后，shim 将 locals 整块拷进线性内存帧栈（$frame_sp 与 Call 直调共用同一帧栈：指针存镜像区末尾 8B 槽位，wasm 与 host 直读写；溢出守卫文案同源）→ `TypedFunc<i32, i32>` 调 `$dyad_fn_{cur_idx}`，status 协议与 main/直调一致。CallIndirect（h_call_value → bind_call → call_buf → shim）与 CallMethod（h_call_method → vm.call_method → `MethodOut::Frame(idx, args)` → call_buf → shim）的被调函数体**全程 wasm 执行**——残余 host 边界收窄为一次绑定/分派往返 + 内建调用；defer 体维持共享槽位快照分支（对齐 native run_defers 可见性语义，勿动）。
+- **三项热路径优化**：① 帧栈指针从 wasmtime Global 改为线性内存镜像区末尾槽位（免 Global API 每次读写的 store 屏障，bump/回收×2 ≈ 每调用省 ~50ns×3）；② 全 code object 预提取 `TypedFunc` 句柄表（`Box::leak` 落位 WasmRt，免每调用 Val 装箱）；③ h_call_method map 快路径内联闭包绑定（共享池 nnames==0 且方法名 map、argc==1 且 recv=List/arg=VmClosure 时跳过 vm.bind_call 分支树，直接 arity 检查 + captures.clone() + call_buf——map 每元素省一次完整分派）。
+- **过程修复 lowering 真 bug（SIGSEGV）**：`store_frame_sp` 的 i32.store 把 `I32Const(meta_off)` 压在已计算的 fsp 值**之后**，而 wasm store 弹栈序是 value 先、address 后（坑 2 同源）→ 运行时变成 `mem[fsp] = meta_off`：bump 写坏镜像区真槽位、帧回收读到陈旧 fsp 再写错位 → **4 字节 store 恰好覆盖 h_ret 刚写入的闭包 tag** → 下一条 MatchBare clone 出 tag=400 的假值解引用崩溃。魔法数实验定位（被覆盖字 word20 = `0xC0FFEE11_00000190`：高 4B 魔法完好、低 4B 被 400 覆盖，锁死 4 字节 store 窗口）。修复：值经 TMP_LOCAL 局部中转、address 常量先压。**教训**：主帧直调 case 侥幸通过（垃圾落在未读槽位），闭包返回后继续执行才暴露——直调帧栈是跨指令的长生命周期状态，单指令级 lowering 验证不足，必须覆盖「直调返回 → 调用方继续」的完整链路（parity case2 于此抓到）。
+- **bench 复测**（同口径同程序集，对照附录 D bis 单轮数据；VM_RUNS=5/WASM_RUNS=50 最小值单轮，跨次运行有抖动）：
+
+| 基准 | vm(µs) | wasm(µs) | 加速比 | 对照 D bis（Call 直调后） |
+|---|---:|---:|---:|---|
+| loop_sum | 4825 | 766 | **6.30x** | 7.77x（无调用路径，抖动范围持平） |
+| fib(20)（~2.2 万次递归调用） | 5644 | 658 | **8.58x** | 10.15x（抖动范围持平） |
+| map_closure（2000 轮 × 8 元素闭包映射） | 7366 | 4385 | **1.68x** | **0.90x → 1.68x（本次收益主场景，附录 D 倒挂 0.86x 彻底反转）** |
+| interpolation | 980 | 389 | **2.52x** | 3.13x（抖动范围持平） |
+
+- 判据②：编译延迟 2.4~3.1ms < 100ms ✅。回归：dyad-wasm parity 36 全绿、全 workspace **68 套件 574 项 0 失败**。
+- **残余面与 JS 宿主挂账更新**：内建调用 + 每次闭包/方法调用一次绑定往返（host 边界）为混合模式残余。JS 宿主的核心成本（值模型 + 内建全量 host import ≈ 重写 VM）未因本次消除，挂账触发条件维持 §7bis；但「闭包/方法 wasm 化」已达成，JSPI 后备与浏览器形态的再评估门槛就此解锁（§7bis 绿色线程行同步更新）。
+
 ## 决策记录（2026-11-13）
 
 - **决定**：① WASM 后端选型 wasmtime（wasm-encoder 产模块 + Cranelift JIT，wasmi 仅 dev-dep 对照）；② 复用方案按 §2 三层拆解定案（语义层 100% 复用 helpers.rs，表示层 fb 进线性内存原样承载 Value 位布局，常量池双份）；③ 验收判据按 §5 定案（parity + 编译延迟硬门槛，加速比软指标只记录不回退）；④ 第 2/3/4 步按 §6 排期。
@@ -178,3 +216,13 @@
 
 - **决定**：① 四基准补测落 crates/wasm/tests/bench.rs（与 native bench 同程序集同口径），数据记附录 D，软指标不断言（§5）；② 部署示例按最可行路径落地 = 最小 embedder 宿主（wasmtime），浏览器形态挂账 Phase 3（触发条件：Call 全 wasm 化后 JS 宿主可按 host import 契约独立装载）。
 - **理由**：① 无调用/低调用基准（loop_sum 8.4x、interpolation 3.2x）证实 wasm 直线路径质量，fib/map_closure 的归零/倒挂是混合模式 host 边界的预期结果（§2 复用方案换来的 290+ 项测试资产零改动继承），不构成回退信号；② 浏览器 demo 需 JS 实现 43 个 host import（等价重写 VM），投入产出远劣于 embedder 形态——契约已由 `dyad build` 提示与附录 D ②固定，挂账可随时接续。
+
+**决策记录（2026-11-24，Phase 3 生态第一步）**：
+
+- **决定**：① Call 全 wasm 化按**渐进直调**落地第一步——静态已知 code object 的 Call emit 为线性内存帧栈直调（h_direct_pre/post + Rt.ret_stack 保存恢复），闭包/方法/内建维持混合模式；② .dyi 按目标过滤（决策 #10）定案「警告仍产出」；③ 浏览器 JS 宿主与 JSPI 后备维持挂账（触发条件不变，残余面收窄为闭包/方法/内建）。
+- **理由**：① 直调使 fib(20) 从 1.0x 跃升 10.15x（递归调用密集正是附录 D 归因的收益主场景），而全量 wasm 化 rt.vm 调度器规模远超单步——渐进形态用最小改动吃到主要收益且 36 项 parity 零放宽；② .dyi 裁剪会让同一源码在不同 target 语义分叉（wasm 后端 py FFI 本就经 host import 三端 parity 一致），警告不阻断对齐 hint 级诊断口径；③ JS 宿主的核心成本（43 个 host import ≈ 重写 VM）未因直调消除，触发条件待闭包/方法 wasm 化或 JSPI 成熟再评。
+
+**决策记录（2026-11-25，Phase 3 生态第二步）**：
+
+- **决定**：① 闭包/方法 wasm 化按 **shim 重入 wasm** 落地——wasm_fn_shim 非 defer 分支经线性内存帧栈 + TypedFunc 重入 `$dyad_fn`，CallIndirect/CallMethod 被调函数体全程 wasm 执行；绑定/分派语义维持 vm.bind_call/vm.call_method 单一来源（不 wasm 化调度器），defer 体共享槽位快照分支不变；② 帧栈指针下沉线性内存镜像槽位（免 wasmtime Global API）+ TypedFunc 句柄表预提取 + h_call_method map 快路径内联闭包绑定；③ 浏览器 JS 宿主触发条件「待闭包/方法 wasm 化或 JSPI 成熟」前者已达成——JSPI 后备与浏览器形态解锁再评估，但 JS 宿主核心成本（值模型 + 内建全量）未变，挂账不主动启动。
+- **理由**：① 重入 wasm 复用 Call 直调的帧栈/协议资产（增量仅 shim 拷贝 + 调用 ~60 行），map_closure 0.90x→1.68x 证实绑定往返一次的边界成本已被 wasm 体执行收益覆盖，且 574 项回归零放宽（含 defer/spawn/py FFI 全语义面）；② 三项优化针对 shim 热路径实测占比最高的三段开销（Global API 屏障 / Val 装箱 / bind_call 分派树），map 快路径以 helper 内联换取每元素一次分派的消除，语义仍以 vm.bind_call 为单一来源（非快路径形态走原分支）；③ store_frame_sp 操作数序 SIGSEGV 证明直调帧栈 lowering 需覆盖「直调返回 → 调用方继续」完整链路（已由 parity case2 固化），风险面收敛。

@@ -1,0 +1,23 @@
+# dyi v0 ─ 真实 torch 接口镜像（手把手教程专用；examples/torch.dyi 为 mock 版，两者并存）
+# 本目录的 .dyi 与源文件同目录加载（FFI 接口约定）；随教程按需扩充。
+
+py module torch:
+    ## 加载完整序列化的模型。torch≥2.6 默认 weights_only=True，完整 pickle 模型需显式 false。
+    fn load(path: String, map_location: String, weights_only: Bool) -> Module    throws
+    fn cuda.is_available() -> Bool    throws
+
+py class torch.Tensor:
+    ## 沿指定维做 softmax。
+    fn softmax(self, dim: Int) -> Tensor    throws
+    ## 沿指定维取最大值下标（batch 维聚合后为 [B] 张量）。
+    fn argmax(self, dim: Int) -> Tensor    throws
+    ## 无实参形态：全量最大值，返回标量张量（配合 item() 提取数值）。
+    fn max(self) -> Tensor    throws
+    fn cpu(self) -> Tensor
+    ## argmax 行结果导出为整数列表（tolist 动态按元素返回，此处按教程用法声明 Int）。
+    fn tolist(self) -> List[Int]    throws
+    ## 标量张量 → Python 数值（浮点张量返回 Float）。
+    fn item(self) -> Float    throws
+
+py class torch.nn.Module:
+    fn eval(self) -> Unit

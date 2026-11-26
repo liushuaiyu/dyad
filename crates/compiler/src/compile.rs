@@ -11,7 +11,7 @@ use dyad_syntax::Program;
 use crate::instr::{CodeObj, CompiledProgram, Const, Instr, ParamInfo};
 
 /// 内建单段函数（对齐 interp eval_call_path 单段分支）
-const BUILTIN_SINGLE: [&str; 12] = [
+const BUILTIN_SINGLE: [&str; 15] = [
     "Ok",
     "Err",
     "Some",
@@ -20,14 +20,17 @@ const BUILTIN_SINGLE: [&str; 12] = [
     "Elapsed",
     "Cancelled",
     "Semaphore",
+    "Channel",
+    "ChannelClosed",
+    "Mutex",
     "range",
     "zip",
     "exit",
     "Server",
 ];
 
-/// 内建两段路径（log/env/fs/csv/json/http，按 segs.len()==2 分派）
-const BUILTIN_TWO: [(&str, &str); 22] = [
+/// 内建两段路径（log/env/fs/csv/json/http/concurrent，按 segs.len()==2 分派）
+const BUILTIN_TWO: [(&str, &str); 23] = [
     ("log", "info"),
     ("log", "warn"),
     ("log", "error"),
@@ -50,6 +53,7 @@ const BUILTIN_TWO: [(&str, &str); 22] = [
     ("http", "post"),
     ("http", "put"),
     ("http", "delete"),
+    ("concurrent", "dump"),
 ];
 
 /// 内建空载荷变体裸引用（对齐 interp lookup 兜底）
@@ -525,7 +529,139 @@ impl Compiler {
                 self.compile_expr(fc, e)?;
                 fc.emit(Instr::Pop);
             }
+            Stmt::Select { arms, .. } => {
+                self.compile_select(fc, arms)?;
+            }
         }
+        Ok(())
+    }
+
+    /// select 语句（示例 4 / 决策 #12，规格 §10.8）：
+    /// 各臂接收者先求值一次入隐藏槽（SelectPoll 期间共享，臂体重跑 op 复用）→
+    /// SelectPoll 压就绪臂序 k（default → -1）→ 跳转表分派臂体 →
+    /// 臂体重跑 op（recv 取值 / join 收结果，协作式调度下刚探测过必成功）→
+    /// 绑定（完整 Result）入臂内作用域 → 臂体 → Jump 汇合点
+    fn compile_select(&mut self, fc: &mut FnComp, arms: &[SelectArm]) -> Result<(), String> {
+        let mut slots: Vec<u16> = Vec::new();
+        let mut has_default = false;
+        for arm in arms {
+            if arm.default_ {
+                has_default = true;
+                continue;
+            }
+            let Some((recv_expr, _)) = select_op_parts(arm.op.as_ref().unwrap()) else {
+                let m = self.str_idx("select 臂操作须为 ch.recv() / task.join() 方法调用");
+                fc.emit(Instr::Panic(m));
+                return Ok(());
+            };
+            self.compile_expr(fc, &recv_expr)?;
+            let s = fc.slots.alloc_anon();
+            fc.emit(Instr::StoreLocal(s));
+            slots.push(s);
+        }
+        fc.emit(Instr::SelectPoll {
+            slots: slots.clone(),
+            has_default,
+        });
+        let idx_s = fc.slots.alloc_anon();
+        fc.emit(Instr::StoreLocal(idx_s));
+        let neg1 = self.const_idx(Const::Int(-1));
+        let mut to_end = Vec::new();
+        // 待补丁的「不匹配跳转」：假分支目标 = 下一臂测试起始（补丁时机=下一臂开始发射）
+        let mut pending_skips = Vec::new();
+        let mut k = 0usize;
+        for arm in arms {
+            // 上一臂不匹配 → 跳到这里（本臂测试起始）
+            let test_at = fc.here();
+            for j in pending_skips.drain(..) {
+                fc.patch(j, test_at);
+            }
+            if arm.default_ {
+                // -1 → default 臂（SelectPoll 仅在 has_default 时返回 -1）
+                fc.emit(Instr::PushLocal(idx_s));
+                fc.emit(Instr::PushConst(neg1));
+                fc.emit(Instr::Cmp(0));
+                pending_skips.push(fc.emit(Instr::JumpIfFalse {
+                    target: 0,
+                    guard: false,
+                }));
+                self.compile_arm_body(fc, arm, None)?;
+                to_end.push(fc.emit(Instr::Jump(0)));
+                continue;
+            }
+            // k → 臂体
+            let ck = self.const_idx(Const::Int(k as i64));
+            fc.emit(Instr::PushLocal(idx_s));
+            fc.emit(Instr::PushConst(ck));
+            fc.emit(Instr::Cmp(0));
+            pending_skips.push(fc.emit(Instr::JumpIfFalse {
+                target: 0,
+                guard: false,
+            }));
+            self.compile_arm_body(fc, arm, Some(slots[k]))?;
+            to_end.push(fc.emit(Instr::Jump(0)));
+            k += 1;
+        }
+        // 兜底：idx 异常（VM 内部错误）→ Panic，防 fall-through；
+        // 最后不匹配臂与 default 不匹配也落到这里
+        let m = self.str_idx("VM 内部错误：select 未选中任何臂");
+        let panic_at = fc.here();
+        for j in pending_skips.drain(..) {
+            fc.patch(j, panic_at);
+        }
+        fc.emit(Instr::Panic(m));
+        let end = fc.here();
+        for j in to_end {
+            fc.patch(j, end);
+        }
+        Ok(())
+    }
+
+    /// select 臂体：重跑 op（接收者用已存槽位）→ 绑定 → 臂体语句
+    fn compile_arm_body(
+        &mut self,
+        fc: &mut FnComp,
+        arm: &SelectArm,
+        recv_slot: Option<u16>,
+    ) -> Result<(), String> {
+        fc.slots.push_scope();
+        if let (Some(op), Some(slot)) = (&arm.op, recv_slot) {
+            // op 形态已由 checker D0113 保证：无实参 recv()/join() 方法调用
+            let Some((_, name)) = select_op_parts(op) else {
+                unreachable!("checker D0113 已拦截非方法调用臂");
+            };
+            fc.emit(Instr::PushLocal(slot));
+            let empty: Vec<Arg> = Vec::new();
+            let args: &[Arg] = match op {
+                Expr::Method { args, .. } | Expr::Call { args, .. } => args,
+                _ => &empty,
+            };
+            for a in args {
+                self.compile_expr(fc, &a.value)?;
+            }
+            let n = self.name_idx(&name);
+            fc.emit(Instr::CallMethod {
+                name: n,
+                argc: args.len() as u16,
+                names: vec![],
+            });
+            if let Some(b) = &arm.bind {
+                let s = fc.slots.alloc(b);
+                fc.emit(Instr::StoreLocal(s));
+            } else {
+                fc.emit(Instr::Pop);
+            }
+        }
+        match &arm.body {
+            MatchBody::Expr(e) => {
+                self.compile_expr(fc, e)?;
+                fc.emit(Instr::Pop);
+            }
+            MatchBody::Block(b) => {
+                self.compile_block_stmts(fc, b)?;
+            }
+        }
+        fc.slots.pop_scope();
         Ok(())
     }
 
@@ -798,7 +934,13 @@ impl Compiler {
             Expr::Closure { params, body, .. } => {
                 self.compile_closure(fc, params, body)?;
             }
-            Expr::Spawn { inner, .. } => match &**inner {
+            Expr::Spawn { inner, name, .. } => {
+                // 决策 #15：可选任务名先求值入命名槽位（下一个 SpawnSeq/SpawnCall 消费）
+                if let Some(n) = name {
+                    self.compile_expr(fc, n)?;
+                    fc.emit(Instr::SpawnName);
+                }
+                match &**inner {
                 // spawn fn(){...}：闭包值入栈，SpawnSeq 建任务（延迟执行）
                 Expr::Closure { .. } => {
                     self.compile_expr(fc, inner)?;
@@ -830,6 +972,7 @@ impl Compiler {
                 _ => {
                     self.compile_expr(fc, inner)?;
                     fc.emit(Instr::SpawnSeq);
+                }
                 }
             },
             Expr::Return { value, .. } => {
@@ -1546,6 +1689,13 @@ fn block_has_defer(b: &Block) -> bool {
 fn stmt_has_defer(s: &Stmt) -> bool {
     match s {
         Stmt::Defer(..) => true,
+        Stmt::Select { arms, .. } => arms.iter().any(|a| {
+            a.op.as_ref().map(expr_has_defer).unwrap_or(false)
+                || match &a.body {
+                    MatchBody::Expr(e) => expr_has_defer(e),
+                    MatchBody::Block(b) => block_has_defer(b),
+                }
+        }),
         Stmt::Let { value, .. } => expr_has_defer(value),
         Stmt::Guard {
             expr, else_body, ..

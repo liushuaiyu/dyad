@@ -9,8 +9,16 @@ use dyad_syntax::dyi::{DyiBlock, DyiRegistry};
 use std::collections::HashSet;
 
 /// checker 内建表中「表达式形态 / 特殊分派」的裸名（不在 fns 表，推理器特判）：
-/// spawn 为表达式形态；Some/None/Failed/Elapsed/Cancelled 为裸变体构造器特判
-const SPECIAL_BARE: &[&str] = &["Some", "None", "Failed", "Elapsed", "Cancelled", "spawn"];
+/// spawn 为表达式形态；Some/None/Failed/Elapsed/Cancelled/ChannelClosed 为裸变体构造器特判
+const SPECIAL_BARE: &[&str] = &[
+    "Some",
+    "None",
+    "Failed",
+    "Elapsed",
+    "Cancelled",
+    "ChannelClosed",
+    "spawn",
+];
 
 /// 裸名前缀的 std module（fn 名即 checker 表键）；其余模块键为 "模块.函数名"
 const BARE_MODULES: &[&str] = &["core"];
@@ -159,6 +167,18 @@ fn stdlib_signatures_are_queryable() {
     assert_eq!(jt.ret.display(), "Result[T, JoinError[E]]");
     assert!(reg.class_method("Permit", "release").is_some());
     assert!(reg.class_method("Semaphore", "acquire").is_some());
+    // Channel（示例 4 / 决策 #12，docs/标准库_v1.md §5.1）
+    assert_eq!(d("core", "Channel").ret.display(), "Channel[T]");
+    assert_eq!(d("core", "ChannelClosed").ret.display(), "ChannelClosed");
+    let send = reg.class_method("Channel", "send").expect("Channel.send 应可查询");
+    assert!(send.has_self());
+    assert_eq!(send.ret.display(), "Unit");
+    let recv = reg
+        .class_method("Channel", "recv")
+        .expect("Channel.recv 应可查询");
+    assert!(recv.has_self());
+    assert_eq!(recv.ret.display(), "Result[T, ChannelClosed]");
+    assert!(reg.class_method("Channel", "close").is_some());
     assert!(reg.class_method("String", "len").is_some());
     // Server 构造（裸名，装配校验 D0112 依赖的契约面）
     let server = d("http", "Server");

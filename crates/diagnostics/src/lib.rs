@@ -28,12 +28,15 @@
 //! | D0106  | `T?` 不可叠用（Option[Option[T]]）      |
 //! | D0107  | 闭包捕获 let mut 绑定                   |
 //! | D0108  | Task 重复 join（结果一次性消费）        |
+//! | D0113  | select 臂操作须为 recv()/join() 方法调用 |
 
 /// 诊断严重度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
     Warning,
+    /// 提示级（如 D0110 spawn 未 join）：不阻断 check/build/publish
+    Hint,
 }
 
 impl Severity {
@@ -41,6 +44,7 @@ impl Severity {
         match self {
             Severity::Error => "error",
             Severity::Warning => "warning",
+            Severity::Hint => "hint",
         }
     }
 }
@@ -102,6 +106,12 @@ impl Diagnostic {
     /// 附带相关位置（builder）
     pub fn with_notes(mut self, notes: Vec<Note>) -> Self {
         self.notes = notes;
+        self
+    }
+
+    /// 改写严重级（builder）：提示级诊断用 Hint，不阻断 check/build
+    pub fn with_severity(mut self, severity: Severity) -> Self {
+        self.severity = severity;
         self
     }
 
@@ -178,6 +188,8 @@ pub fn hint_for(code: &str) -> &'static str {
         "D0106" => "Option[Option[T]] 无法表达，去掉一层 ?；需要区分三层状态请定义 enum",
         "D0107" => "闭包仅可捕获不可变绑定：去掉该变量的 mut（改为 let），或把用到它的逻辑提取为具名函数",
         "D0108" => "join/join_timeout 一次性消费任务结果：把第一次 join 的 Result 存进变量复用，不要对同一 Task 再次 join",
+        "D0110" => "spawn 得到的 Task 变量应消费：调用 join/join_timeout 收取结果与错误；若确不关心结果，直接 spawn 不绑定变量（结构化并发会在作用域收尾）",
+        "D0113" => "select 臂只能监视 `ch.recv()` 或 `task.join()`（无实参方法调用）；其他逻辑移入臂体",
         _ => "详见 docs/语法规格_EBNF_v0.1.md",
     }
 }

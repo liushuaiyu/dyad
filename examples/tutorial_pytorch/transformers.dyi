@@ -1,0 +1,11 @@
+# dyi v0 ─ 真实 transformers 接口镜像（手把手教程专用）
+
+py class transformers.AutoTokenizer:
+    ## name 可为远端模型名或本地目录（教程用 prep.py 产出的 tiny_tok 本地目录）。
+    fn from_pretrained(name: String) -> PreTrainedTokenizer    throws
+
+py class transformers.PreTrainedTokenizer:
+    ## 调用即编码：返回 BatchEncoding 句柄（下标取 "input_ids" / "attention_mask"）。
+    ## tokenzier 实例本身可直接调用（__call__），Dyad 侧写 tok(texts, padding: true, ...)。
+    ## 无 close 方法——资源随句柄引用计数释放，无需 defer。
+    fn decode(self, ids: List[Int], skip_special_tokens: Bool) -> String    throws

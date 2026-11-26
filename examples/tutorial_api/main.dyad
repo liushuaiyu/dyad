@@ -1,0 +1,84 @@
+# main.dyad ─ FastAPI 等价最小 API：用户资源（教程配套，语言教程 §6）
+#
+# 对照 FastAPI：类型注解 → 参数装配（路径参数 / query / JSON body）、
+# Result Err → 错误响应、must 契约 → 422 校验、框架自动 404/405。
+# 运行：dyad run main.dyad    （阻塞服务 http://127.0.0.1:8080，interp 后端）
+use std.json
+
+use std.log
+
+## 错误枚举命名 Status：无载荷变体按内建映射转状态码（NotFound→404）；
+## 带 Int 载荷的变体直接作为自定义状态码（Code(418)→418）
+enum Status:
+    NotFound
+    Code(Int)
+
+impl Status:
+    ## handler 返回 Err 时框架调用 status() 接管状态码（不实现则 500）
+    fn status(self) -> Status:
+        return self
+
+## 跨错误类型转换：json.parse 等内建的 String 错误经 ? 收敛为 Status（§3.4 From）
+impl From[String] for Status:
+    fn from(e: String) -> Status:
+        return Status.Code(400)
+
+struct User:
+    id: Int
+    name: String must len(1..=50)
+
+## JSON body 形参：带 must 的 struct → 框架装配 + 校验（失败 → 422，指名字段）
+struct NewUser:
+    name: String must len(1..=50)
+    age: Int must range(0..=150)
+
+## 共享可变状态：Server 构造注入，handler 的「剩余唯一形参」自动接收
+struct Store:
+    users: Mutex[List[User]]
+
+## 健康检查：Map 返回 → json.stringify → 200（Map 字面量：v0 用 json.parse 构造）
+fn health() -> Result[Map[String, String], Status]:
+    let m = json.parse("{{\"ok\": \"true\", \"name\": \"tutorial-api\"}}")?
+    return Ok(m)
+
+## 列表：默认值形参 → query（?limit=2，缺省 2）；query 非整数 → 422
+fn list_users(state: Store, limit: Int = 2) -> Result[List[User], Status]:
+    let g = state.users.lock()
+    defer g.unlock() # guard 释放：函数返回（含 Err）时 LIFO 执行
+    let mut out: List[User] = []
+    for u in g.v:
+        if out.len() < limit:
+            out.push(u)
+    return Ok(out)
+
+## 详情：:id 路径参数按名绑定 + 类型转换（/users/abc → 400）；查无 → 404
+fn get_user(state: Store, id: Int) -> Result[User, Status]:
+    let g = state.users.lock()
+    defer g.unlock()
+    for u in g.v:
+        if u.id == id:
+            return Ok(u)
+    return Err(Status.NotFound)
+
+## 创建：NewUser 是带 must 的 struct 形参 → JSON body（校验失败 → 422）
+## 单线程顺序处理（v1 决策）：id 自增无竞态——响应序 = 请求序
+fn create_user(state: Store, u: NewUser) -> Result[User, Status]:
+    let g = state.users.lock()
+    defer g.unlock()
+    let user = User(id: g.v.len() + 1, name: u.name)
+    g.v.push(user)
+    return Ok(user)
+
+## 自定义状态码：Code(418) 载荷直接作为 HTTP 状态码
+fn teapot() -> Result[None, Status]:
+    return Err(Status.Code(418))
+
+fn main():
+    let s = Server(addr: ":8080", state: Store(users: Mutex([User(id: 1, name: "Ada"), User(id: 2, name: "Grace")])))
+    s.get("/health", health)
+    s.get("/users", list_users)
+    s.get("/users/:id", get_user)
+    s.post("/users", create_user)
+    s.get("/teapot", teapot)
+    log.info("listening on http://127.0.0.1:8080")
+    s.run() # 阻塞服务（生产 run() -> Never）

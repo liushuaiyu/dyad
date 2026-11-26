@@ -15,7 +15,8 @@ use std::rc::Rc;
 use dyad_compiler::{CodeObj, CompiledProgram, Const, Instr};
 use dyad_interp::{
     apply_binop, display, http_client_request, num_cmp, status_code_variant, unwrap_err,
-    wildcard_match, Flow, HttpResponseState, RunOutcome, Value, VmClosureVal,
+    wildcard_match, ChannelState, Flow, HttpResponseState, MutexHolder, RunOutcome, Value,
+    VmClosureVal,
 };
 use dyad_syntax::ast::{BinOp, Constraint, Expr, StrPart};
 use dyad_syntax::dyi::DyiRegistry;
@@ -45,6 +46,9 @@ enum FrameOut {
 enum TaskState {
     /// 尚未运行或未跑完（frames/stack 保留现场）
     Pending,
+    /// 在 Channel 阻塞点停车（示例 4 / 决策 #12）：现场保留（ip 未越过当前指令），
+    /// 被唤醒（通道变更 / 所 join 任务完成）后置回 Pending 重跑当前指令
+    Blocked,
     /// 任务体已返回（持有返回值）
     Done(Value),
     /// 被取消（join_timeout 超时 → 取消传播）
@@ -58,6 +62,14 @@ struct GreenTask {
     stack: Vec<Value>,
     frames: Vec<VFrame>,
     state: TaskState,
+    /// 停车等待本任务完成的 select 任务 id（join 臂停车登记；任务收尾时唤醒）
+    waiters: Vec<usize>,
+    /// 任务树观测（决策 #15）：spawn(f, name: "…") 记录的显示名；None → task#<id>
+    name: Option<String>,
+    /// 父任务 id（None = main 直接 spawn）
+    parent: Option<usize>,
+    /// 阻塞原因观测标注（"channel" / "mutex" / "select"），停车时设置
+    blocked_on: Option<String>,
 }
 
 /// join_timeout 的步数时钟：1ms ≈ 1000 条指令（协作式配额，docs/字节码指令集_v0.md §6）
@@ -77,6 +89,11 @@ pub struct Vm {
     tasks: Vec<GreenTask>,
     /// 当前执行的步数配额（None = 不限）；耗尽 → FrameOut::Yielded
     budget: Option<u64>,
+    /// 当前执行上下文：None = main（不可停车）；Some(id) = 绿色线程任务
+    /// （Channel 阻塞点可停车，示例 4 / 决策 #12）
+    cur_task: Option<usize>,
+    /// 任务命名槽位（决策 #15）：SpawnName 指令写入，下一个 spawn_task 消费
+    pending_spawn_name: Option<String>,
     /// 日志副本（log.info/warn/error 三路共用，供测试断言）
     pub logs: Vec<String>,
     /// FFI：use py 导入的模块句柄（别名 → PyHandle，决策 #16）
@@ -93,6 +110,8 @@ impl Vm {
             frames: Vec::new(),
             tasks: Vec::new(),
             budget: None,
+            cur_task: None,
+            pending_spawn_name: None,
             logs: Vec::new(),
             py_modules: HashMap::new(),
             dyi: Rc::new(DyiRegistry::default()),
@@ -107,6 +126,8 @@ impl Vm {
             frames: Vec::new(),
             tasks: Vec::new(),
             budget: None,
+            cur_task: None,
+            pending_spawn_name: None,
             logs: Vec::new(),
             py_modules: HashMap::new(),
             dyi,
@@ -275,17 +296,21 @@ impl Vm {
                     )));
                 }
                 Some(TaskState::Panicked(_)) => {} // Exit 中断：错误随 Exit 传播
-                Some(TaskState::Pending) => match self.schedule_join(id, None)? {
-                    Some(v) => {
-                        if v.is_err_side() {
-                            return Err(Flow::Panic(format!(
-                                "spawn 的任务在作用域退出前未 join，且返回错误：{}",
-                                display(&v)
-                            )));
+                Some(TaskState::Pending) | Some(TaskState::Blocked) => {
+                    // Blocked（示例 4 / 决策 #12）：作用域收尾跑完阻塞任务——
+                    // 自旋推进（其他任务可能解除其阻塞）；无任务可跑 → 死锁 Panic
+                    match self.schedule_join(id, None)? {
+                        Some(v) => {
+                            if v.is_err_side() {
+                                return Err(Flow::Panic(format!(
+                                    "spawn 的任务在作用域退出前未 join，且返回错误：{}",
+                                    display(&v)
+                                )));
+                            }
                         }
+                        None => unreachable!("budget=None 不会超时"),
                     }
-                    None => unreachable!("budget=None 不会超时"),
-                },
+                }
                 _ => {}
             }
         }
@@ -635,12 +660,121 @@ impl Vm {
     pub fn spawn_task(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Flow> {
         let frame = self.build_task_frame(callee, args)?;
         let id = self.tasks.len();
+        // 决策 #15：任务元数据——命名槽位消费 + 父任务记录（观测只读）
+        let name = self.pending_spawn_name.take();
+        let parent = self.cur_task;
         self.tasks.push(GreenTask {
             stack: Vec::new(),
             frames: vec![frame],
             state: TaskState::Pending,
+            waiters: Vec::new(),
+            name,
+            parent,
+            blocked_on: None,
         });
         Ok(Value::Task(Box::new(Value::Int(id as i64))))
+    }
+
+    /// SpawnName 指令落点（决策 #15）：栈顶 String 写入命名槽位
+    pub fn set_spawn_name_value(&mut self, v: Value) -> Result<(), Flow> {
+        match v {
+            Value::Str(s) => {
+                self.pending_spawn_name = Some(s);
+                Ok(())
+            }
+            other => Err(Flow::Panic(format!(
+                "spawn 的 name 实参须为 String，得到 {}",
+                display(&other)
+            ))),
+        }
+    }
+
+    /// 任务状态观测（决策 #15）：task.status() → TaskStatus 内建枚举值
+    fn task_status_value(&self, id: i64) -> Result<Value, Flow> {
+        let t = self
+            .tasks
+            .get(id as usize)
+            .ok_or_else(|| Flow::Panic(format!("VM 内部错误：任务不存在（id={id}）")))?;
+        let variant = match t.state {
+            TaskState::Pending => "Running",
+            TaskState::Blocked => "Blocked",
+            TaskState::Done(_) => "Done",
+            TaskState::Cancelled => "Cancelled",
+            TaskState::Panicked(_) => "Failed",
+        };
+        Ok(Value::EnumVariant {
+            enum_name: "TaskStatus".into(),
+            variant: variant.into(),
+            payload: vec![],
+        })
+    }
+
+    /// 任务树文本渲染（决策 #15）：concurrent.dump()。
+    /// main 为根；子任务按创建序缩进树形；状态含阻塞原因标注（Blocked: channel 等）。
+    fn dump_tasks(&self) -> Value {
+        fn status_text(t: &GreenTask) -> String {
+            match &t.state {
+                TaskState::Pending => "Running".into(),
+                TaskState::Blocked => match &t.blocked_on {
+                    Some(r) => format!("Blocked: {r}"),
+                    None => "Blocked".into(),
+                },
+                TaskState::Done(_) => "Done".into(),
+                TaskState::Cancelled => "Cancelled".into(),
+                TaskState::Panicked(_) => "Failed".into(),
+            }
+        }
+        fn display_name(t: &GreenTask, id: usize) -> String {
+            match &t.name {
+                Some(n) => n.clone(),
+                None => format!("task#{id}"),
+            }
+        }
+        fn render(
+            tasks: &[GreenTask],
+            children: &HashMap<usize, Vec<usize>>,
+            id: usize,
+            prefix: &str,
+            out: &mut String,
+        ) {
+            let kids = children.get(&id).cloned().unwrap_or_default();
+            for (k, &c) in kids.iter().enumerate() {
+                let last = k == kids.len() - 1;
+                let glyph = if last { "└─ " } else { "├─ " };
+                let t = &tasks[c];
+                out.push_str(&format!(
+                    "{prefix}{glyph}{} ({})\n",
+                    display_name(t, c),
+                    status_text(t)
+                ));
+                let child_prefix = format!("{prefix}{}", if last { "   " } else { "│  " });
+                render(tasks, children, c, &child_prefix, out);
+            }
+        }
+
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut roots: Vec<usize> = Vec::new();
+        for (id, t) in self.tasks.iter().enumerate() {
+            match t.parent {
+                // main（非任务上下文）spawn 的任务 parent=None → 顶层子节点
+                None => roots.push(id),
+                Some(p) => children.entry(p).or_default().push(id),
+            }
+        }
+        let mut out = String::from("main (Running)\n");
+        for (k, &r) in roots.iter().enumerate() {
+            let last = k == roots.len() - 1;
+            let glyph = if last { "└─ " } else { "├─ " };
+            let t = &self.tasks[r];
+            out.push_str(&format!(
+                "{glyph}{} ({})\n",
+                display_name(t, r),
+                status_text(t)
+            ));
+            let child_prefix = if last { "   " } else { "│  " };
+            render(&self.tasks, &children, r, child_prefix, &mut out);
+        }
+        Value::Str(out)
     }
 
     /// 跑任务 id 至多 slice_budget 步；返回是否完成。
@@ -657,7 +791,9 @@ impl Vm {
         let f = std::mem::replace(&mut self.frames, tframes);
         let saved_budget = self.budget;
         self.budget = Some(slice_budget);
+        self.cur_task = Some(id);
         let r = self.exec_frames(0);
+        self.cur_task = None;
         self.budget = saved_budget;
         let nstack = std::mem::replace(&mut self.stack, s);
         let nframes = std::mem::replace(&mut self.frames, f);
@@ -670,15 +806,37 @@ impl Vm {
         match r {
             Ok(FrameOut::Value(v)) | Ok(FrameOut::ErrVal(v)) => {
                 t.state = TaskState::Done(v);
+                let waiters = std::mem::take(&mut t.waiters);
+                for wid in waiters {
+                    if let Some(w) = self.tasks.get_mut(wid) {
+                        if matches!(w.state, TaskState::Blocked) {
+                            w.state = TaskState::Pending;
+                        }
+                    }
+                }
                 Ok(true)
             }
             Ok(FrameOut::Yielded) => Ok(false),
+            Err(Flow::Blocked) => {
+                // Channel 阻塞点停车（示例 4 / 决策 #12）：现场完整保留
+                // （栈已复原、ip 未越过当前指令），等待登记方唤醒后重跑当前指令
+                t.state = TaskState::Blocked;
+                Ok(false)
+            }
             Err(Flow::Panic(msg)) => {
                 // 任务体 Panic：ip 已越过出错指令、栈失衡，现场不可恢复——
                 // 清空并记录 Panicked；错误向上传播（join 点收到同一错误）
                 t.state = TaskState::Panicked(msg.clone());
                 t.frames.clear();
                 t.stack.clear();
+                let waiters = std::mem::take(&mut t.waiters);
+                for wid in waiters {
+                    if let Some(w) = self.tasks.get_mut(wid) {
+                        if matches!(w.state, TaskState::Blocked) {
+                            w.state = TaskState::Pending;
+                        }
+                    }
+                }
                 Err(Flow::Panic(msg))
             }
             Err(e) => {
@@ -696,22 +854,39 @@ impl Vm {
     /// join 结果：任务体值是 Result 原样，否则包为 Ok
     pub fn schedule_join(&mut self, id: usize, budget: Option<u64>) -> Result<Option<Value>, Flow> {
         let mut remaining = budget;
-        while self
-            .tasks
-            .get(id)
-            .map(|t| matches!(t.state, TaskState::Pending))
-            .unwrap_or(false)
-        {
-            let slice = match remaining {
-                None => u64::MAX,
-                Some(0) => return Ok(None),
-                Some(r) => r,
-            };
-            let done = self.run_task_slice(id, slice)?;
-            if let Some(r) = &mut remaining {
-                *r = r.saturating_sub(slice);
+        loop {
+            let state = self
+                .tasks
+                .get(id)
+                .map(|t| t.state.clone())
+                .ok_or_else(|| Flow::Panic("VM 内部错误：任务不存在".into()))?;
+            match state {
+                TaskState::Pending => {
+                    let slice = match remaining {
+                        None => u64::MAX,
+                        Some(0) => return Ok(None),
+                        Some(r) => r,
+                    };
+                    self.run_task_slice(id, slice)?;
+                    if let Some(r) = &mut remaining {
+                        *r = r.saturating_sub(slice);
+                    }
+                }
+                TaskState::Blocked => {
+                    // 示例 4 / 决策 #12：任务停在 Channel 阻塞点——自旋运行其他任务
+                    // 推进（发送方可能就在其中）；无任务可跑 → 死锁；join_timeout
+                    // 的预算随自旋轮次消耗，避免永久阻塞永不 Elapsed
+                    if !self.spin_run_others()? {
+                        return Err(Flow::Panic(
+                            "join 死锁：任务阻塞在 Channel 上且无其他可运行任务".into(),
+                        ));
+                    }
+                    if let Some(r) = &mut remaining {
+                        *r = r.saturating_sub(Self::SELECT_SLICE_STEPS);
+                    }
+                }
+                _ => break,
             }
-            let _ = done;
         }
         let t = self
             .tasks
@@ -728,8 +903,140 @@ impl Vm {
             }
             TaskState::Cancelled => Ok(Some(Value::result_err(Value::join_cancelled()))),
             TaskState::Panicked(msg) => Err(Flow::Panic(msg.clone())),
-            TaskState::Pending => unreachable!("循环退出时任务必已完成"),
+            _ => unreachable!("循环退出时任务必已收尾"),
         }
+    }
+
+    /// select 自旋切片步数（阻塞等待时每个可运行任务一次的配额）
+    const SELECT_SLICE_STEPS: u64 = 10_000;
+
+    /// select 轮询（示例 4 / 决策 #12）：slots 为各臂接收者（Channel/Task）槽位，
+    /// 返回就绪臂序 k；无就绪且有 default → -1。无就绪无 default：
+    /// - main 上下文：自旋运行其他任务切片后重探（main 不可停车——没有调度方会唤醒它）；
+    ///   无任务可跑 → 死锁 Panic；
+    /// - 任务上下文：先自旋一轮；仍无进展且所有未就绪臂均为可停车臂
+    ///   （recv 臂 → 登记通道等待表；join 臂 → 登记任务等待表）→ 停车
+    ///   （Err(Flow::Blocked)，ip 未越过当前指令，唤醒后重跑 SelectPoll 重探）。
+    /// pub 桥接：native/wasm helper h_select_poll 复用（对齐 spawn 先例）
+    pub fn select_poll(&mut self, slots: &[u16], has_default: bool) -> Result<i64, Flow> {
+        let vals: Vec<Value> = slots
+            .iter()
+            .map(|s| {
+                self.frames
+                    .last()
+                    .unwrap()
+                    .locals
+                    .get(*s as usize)
+                    .cloned()
+                    .unwrap_or(Value::Unit)
+            })
+            .collect();
+        loop {
+            for (k, v) in vals.iter().enumerate() {
+                if self.op_ready(v)? {
+                    return Ok(k as i64);
+                }
+            }
+            if has_default {
+                return Ok(-1);
+            }
+            if self.spin_run_others()? {
+                continue;
+            }
+            if self.cur_task.is_none() {
+                return Err(Flow::Panic(
+                    "select 死锁：无就绪臂且无其他可运行任务（发送方/被 join 任务已全部退出？）"
+                        .into(),
+                ));
+            }
+            // 任务上下文停车：登记各未就绪臂的等待表，任一变更唤醒本任务重探
+            // （rendezvous recv 臂同时登记 recv_waiting，发送方据此握手交付）
+            let me = self.cur_task.unwrap();
+            for v in vals.iter() {
+                match v {
+                    Value::Channel(ch) => {
+                        let mut st = ch.borrow_mut();
+                        if !st.recv_ready() {
+                            st.waiting.push(me);
+                            if st.cap == 0 {
+                                st.recv_waiting += 1;
+                            }
+                        }
+                    }
+                    Value::Task(t) => {
+                        let id = match &**t {
+                            Value::Int(i) if *i >= 0 => *i as usize,
+                            _ => continue, // 即时 Task 恒就绪，不会走到停车
+                        };
+                        self.tasks[id].waiters.push(me);
+                    }
+                    _ => {}
+                }
+            }
+            self.park_rollback_ip();
+            let me = self.cur_task.unwrap();
+            self.tasks[me].blocked_on = Some("select".into());
+            return Err(Flow::Blocked);
+        }
+    }
+
+    /// 臂就绪性探测（不取值，正式取值在臂体重跑 op——协作式调度下刚探测过必成功）：
+    /// recv = 有缓冲值或已关闭；join = 任务已收尾（Done/Cancelled/Panicked，
+    /// 后两者 join 返回 Err(Cancelled)/Panic 传播）
+    fn op_ready(&self, v: &Value) -> Result<bool, Flow> {
+        match v {
+            Value::Channel(ch) => Ok(ch.borrow().recv_ready()),
+            Value::Task(t) => match &**t {
+                Value::Int(i) if *i >= 0 => Ok(matches!(
+                    self.tasks.get(*i as usize).map(|t| &t.state),
+                    Some(TaskState::Done(_) | TaskState::Cancelled | TaskState::Panicked(_))
+                )),
+                _ => Ok(true), // 即时 Task（非调度器任务）：结果已静态持有
+            },
+            other => Err(Flow::Panic(format!(
+                "select 臂接收者应为 Channel 或 Task，得到 {}",
+                display(other)
+            ))),
+        }
+    }
+
+    /// 自旋一轮：运行所有可运行任务各一切片（阻塞等待的推进手段）。
+    /// 返回是否有任务被运行。当前执行中任务的帧在 self 上（tasks[].frames 已被
+    /// run_task_slice 取走），自然跳过
+    fn spin_run_others(&mut self) -> Result<bool, Flow> {
+        let mut ran = false;
+        for id in 0..self.tasks.len() {
+            let runnable = self
+                .tasks
+                .get(id)
+                .map(|t| matches!(t.state, TaskState::Pending) && !t.frames.is_empty())
+                .unwrap_or(false);
+            if runnable {
+                self.run_task_slice(id, Self::SELECT_SLICE_STEPS)?;
+                ran = true;
+            }
+        }
+        Ok(ran)
+    }
+
+    /// 通道变更（send 入队 / recv 出队 / close）后唤醒停车在本通道上的任务。
+    /// 过度唤醒无害——被唤醒任务重探后若仍不满足会再次停车登记
+    fn wake_channel(&mut self, ch: &Rc<RefCell<ChannelState>>) {
+        let ids: Vec<usize> = ch.borrow_mut().waiting.drain(..).collect();
+        for wid in ids {
+            if let Some(w) = self.tasks.get_mut(wid) {
+                if matches!(w.state, TaskState::Blocked) {
+                    w.state = TaskState::Pending;
+                }
+            }
+        }
+    }
+
+    /// 停车前回退 ip：step 取指时已 +1，停车需重跑当前指令
+    /// （CallMethod / SelectPoll 均为单槽指令）
+    fn park_rollback_ip(&mut self) {
+        let f = self.frames.last_mut().unwrap();
+        f.ip = f.ip.saturating_sub(1);
     }
 
     // ── 指令分派 ──
@@ -990,7 +1297,10 @@ impl Vm {
                     // 非 Py 句柄接收者回落普通方法分派（对齐 interp Expr::Method 行为）
                     match self.call_method(recv, "as", Vec::new(), Vec::new())? {
                         MethodOut::Value(v) => self.stack.push(v),
-                        MethodOut::Frame(code, args) => self.push_fn_frame(code, args)?,
+                        MethodOut::Frame(idx, args) => self.push_fn_frame(
+                            Rc::new(self.prog.code_objects[idx as usize].clone()),
+                            args,
+                        )?,
                     }
                 }
             }
@@ -1089,6 +1399,16 @@ impl Vm {
                     Value::PyHandle(_) => {
                         let v = dyad_interp::py::get_attr(&recv, &n).map_err(Flow::Panic)?;
                         self.stack.push(v);
+                    }
+                    // MutexGuard.v（决策 #13）：guard 直取内值（引用类型共享底层）
+                    Value::MutexGuard(st) if n == "v" => {
+                        let v = st.borrow().value.clone();
+                        self.stack.push(v);
+                    }
+                    Value::MutexGuard(_) => {
+                        return Err(Flow::Panic(format!(
+                            "MutexGuard 无字段 {n}（仅 .v 直取内值）"
+                        )))
                     }
                     other => {
                         return Err(Flow::Panic(format!(
@@ -1231,7 +1551,10 @@ impl Vm {
                 } else {
                     match self.call_method(recv, &n, pos, named)? {
                         MethodOut::Value(v) => self.stack.push(v),
-                        MethodOut::Frame(code, args) => self.push_fn_frame(code, args)?,
+                        MethodOut::Frame(idx, args) => self.push_fn_frame(
+                            Rc::new(self.prog.code_objects[idx as usize].clone()),
+                            args,
+                        )?,
                     }
                 }
             }
@@ -1293,8 +1616,20 @@ impl Vm {
                 let h = self.spawn_task(callee, args)?;
                 self.stack.push(h);
             }
+            Instr::SpawnName => {
+                // 决策 #15：栈顶 String → 命名槽位（下一个 spawn_task 消费）
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                self.set_spawn_name_value(v)?;
+            }
             Instr::RegisterDefer(d) => {
                 self.frames.last_mut().unwrap().defers.push(d);
+            }
+
+            Instr::SelectPoll { slots, has_default } => {
+                // select 轮询（示例 4 / 决策 #12）：就绪臂序压栈，-1 = default；
+                // 无就绪且无 default → 自旋运行其他任务切片（协作式阻塞等待）
+                let k = self.select_poll(&slots, has_default)?;
+                self.stack.push(Value::Int(k));
             }
 
             Instr::MatchVariant {
@@ -1546,6 +1881,27 @@ impl Vm {
                     ))),
                 }
             }
+            "Channel" => {
+                // 决策 #12：Channel[T](cap) → Channel；cap=0 rendezvous / cap≥1 缓冲
+                need(1, args.len())?;
+                match &args[0] {
+                    Value::Int(n) if *n >= 0 => Ok(Some(Value::channel(*n))),
+                    Value::Int(_) => Err(Flow::Panic("Channel cap 不应为负数".into())),
+                    other => Err(Flow::Panic(format!(
+                        "Channel 参数 cap 应为 Int，得到 {}",
+                        display(other)
+                    ))),
+                }
+            }
+            "ChannelClosed" => {
+                need(0, args.len())?;
+                Ok(Some(Value::channel_closed()))
+            }
+            "Mutex" => {
+                // 决策 #13：Mutex[T](v) → Mutex（guard 模式，docs/标准库_v1.md §5.2）
+                need(1, args.len())?;
+                Ok(Some(Value::mutex(args[0].clone())))
+            }
             "Server" => {
                 // v1 决策（docs/标准库_v1.md §4）：http 仅 interp 后端——
                 // vm 单线程协作式调度下 accept 会阻塞整个调度器
@@ -1598,6 +1954,11 @@ impl Vm {
                     eprintln!("[{level}] {msg}");
                 }
                 Ok(Some(Value::Unit))
+            }
+            "concurrent.dump" => {
+                // 决策 #15：任务树文本渲染（观测只读，AI Agent 诊断入口）
+                need(0, args.len())?;
+                Ok(Some(self.dump_tasks()))
             }
             "env.required" => {
                 need(1, args.len())?;
@@ -1779,13 +2140,21 @@ impl Vm {
         &mut self,
         recv: Value,
         name: &str,
-        pos: Vec<Value>,
-        named: Vec<(String, Value)>,
+        mut pos: Vec<Value>,
+        mut named: Vec<(String, Value)>,
     ) -> Result<MethodOut, Flow> {
-        // 命名实参仅 impl 方法支持（按签名绑定）；内建方法一律位置实参
+        // 命名实参：impl 方法按签名绑定；内建方法按 std.dyi 契约形参名对位
+        // （复用 dyad_interp::rebind_builtin_named，对齐 interp）；无契约内建仍拒绝
         let impl_recv = matches!(recv, Value::Struct(..) | Value::EnumVariant { .. });
         if !named.is_empty() && !impl_recv {
-            return Err(Flow::Panic(format!("{name} 不支持命名实参")));
+            match dyad_interp::rebind_builtin_named(&recv, name, pos, &named) {
+                None => return Err(Flow::Panic(format!("{name} 不支持命名实参"))),
+                Some(Ok(p)) => {
+                    pos = p;
+                    named.clear();
+                }
+                Some(Err(msg)) => return Err(Flow::Panic(msg)),
+            }
         }
         match (&recv, name) {
             (Value::Str(s), "len") => Ok(MethodOut::Value(Value::Int(s.chars().count() as i64))),
@@ -1820,6 +2189,22 @@ impl Vm {
                     out.push(Value::List(Rc::new(RefCell::new(chunk.to_vec()))));
                 }
                 Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
+            }
+            (Value::Task(t), "status") => {
+                // 决策 #15：任务状态观测 → TaskStatus 内建枚举
+                // 调度器任务按真实状态映射；即时 Task（顺序语义包装值）恒 Done
+                let id_or = match &**t {
+                    Value::Int(i) if *i >= 0 => Some(*i),
+                    _ => None,
+                };
+                match id_or {
+                    Some(id) => Ok(MethodOut::Value(self.task_status_value(id)?)),
+                    None => Ok(MethodOut::Value(Value::EnumVariant {
+                        enum_name: "TaskStatus".into(),
+                        variant: "Done".into(),
+                        payload: vec![],
+                    })),
+                }
             }
             (Value::Task(t), "join") => {
                 // 调度器任务：跑到完成；即时 Task：结果直接呈现（顺序语义）
@@ -1864,6 +2249,15 @@ impl Vm {
                             Some(v) => Ok(MethodOut::Value(v)),
                             None => {
                                 self.tasks[id].state = TaskState::Cancelled;
+                                // 唤醒停车等本任务的 select（join 臂视收尾即就绪）
+                                let waiters = std::mem::take(&mut self.tasks[id].waiters);
+                                for wid in waiters {
+                                    if let Some(w) = self.tasks.get_mut(wid) {
+                                        if matches!(w.state, TaskState::Blocked) {
+                                            w.state = TaskState::Pending;
+                                        }
+                                    }
+                                }
                                 Ok(MethodOut::Value(Value::result_err(Value::join_elapsed())))
                             }
                         }
@@ -1883,6 +2277,181 @@ impl Vm {
             }
             (Value::Semaphore(_), "acquire") => Ok(MethodOut::Value(Value::Permit)),
             (Value::Permit, "release") => Ok(MethodOut::Value(Value::Unit)),
+            (Value::Channel(ch), "send") => {
+                // 决策 #12：vm 真实阻塞——缓冲满 / rendezvous 无等待接收方时：
+                // main 上下文自旋运行其他任务；任务上下文自旋一轮仍无进展 → 停车
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("send 需要 1 个参数（v）".into()));
+                }
+                let v = pos[0].clone();
+                loop {
+                    let sent = {
+                        let mut st = ch.borrow_mut();
+                        if st.closed {
+                            return Err(Flow::Panic(
+                                "向已关闭的 Channel 发送（close 后不可再 send）".into(),
+                            ));
+                        }
+                        if st.cap > 0 && st.buf.len() < st.cap {
+                            st.buf.push_back(v.clone());
+                            true
+                        } else if st.cap == 0 && st.recv_waiting > 0 && st.buf.is_empty() {
+                            // rendezvous 握手：接收方已登记等待，入队即交付
+                            st.buf.push_back(v.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if sent {
+                        self.wake_channel(&ch);
+                        return Ok(MethodOut::Value(Value::Unit));
+                    }
+                    if self.spin_run_others()? {
+                        continue;
+                    }
+                    if self.cur_task.is_none() {
+                        return Err(Flow::Panic(
+                            "Channel 发送死锁：缓冲已满且无其他可运行任务（接收方已全部退出？）"
+                                .into(),
+                        ));
+                    }
+                    // 停车：恢复栈（接收者+实参）+ 回退 ip → 登记等待表
+                    self.stack.push(Value::Channel(ch.clone()));
+                    self.stack.push(v.clone());
+                    self.park_rollback_ip();
+                    let me = self.cur_task.unwrap();
+                    self.tasks[me].blocked_on = Some("channel".into());
+                    ch.borrow_mut().waiting.push(me);
+                    return Err(Flow::Blocked);
+                }
+            }
+            (Value::Channel(ch), "recv") => {
+                // 决策 #12：空且未关闭 → 阻塞等待。rendezvous 在开始等待前登记
+                // recv_waiting（main 自旋与任务停车都要登记，发送方据此握手交付）；
+                // 任务上下文停车（Err(Flow::Blocked)），main 自旋至无任务可跑 → 死锁
+                let mut waiting = false;
+                loop {
+                    let out = {
+                        let mut st = ch.borrow_mut();
+                        if let Some(v) = st.buf.pop_front() {
+                            // cap=0 每个入队值都对应一次握手登记（发送方仅在
+                            // recv_waiting>0 时交付），取走即配对核销
+                            if st.cap == 0 {
+                                st.recv_waiting = st.recv_waiting.saturating_sub(1);
+                            }
+                            Some(Ok(MethodOut::Value(Value::result_ok(v))))
+                        } else if st.closed {
+                            if st.cap == 0 && waiting {
+                                st.recv_waiting = st.recv_waiting.saturating_sub(1);
+                            }
+                            Some(Ok(MethodOut::Value(Value::result_err(Value::channel_closed()))))
+                        } else {
+                            if st.cap == 0 && !waiting {
+                                st.recv_waiting += 1;
+                                waiting = true;
+                            }
+                            None
+                        }
+                    };
+                    if let Some(r) = out {
+                        self.wake_channel(&ch);
+                        return r;
+                    }
+                    if self.spin_run_others()? {
+                        continue;
+                    }
+                    if self.cur_task.is_none() {
+                        return Err(Flow::Panic(
+                            "Channel 接收死锁：通道为空且未关闭，无其他可运行任务（发送方已全部退出？）"
+                                .into(),
+                        ));
+                    }
+                    // 停车：恢复栈（接收者）+ 回退 ip → 登记等待表（唤醒后重跑 recv 指令）
+                    self.stack.push(Value::Channel(ch.clone()));
+                    self.park_rollback_ip();
+                    let me = self.cur_task.unwrap();
+                    self.tasks[me].blocked_on = Some("channel".into());
+                    ch.borrow_mut().waiting.push(me);
+                    return Err(Flow::Blocked);
+                }
+            }
+            (Value::Channel(ch), "close") => {
+                ch.borrow_mut().closed = true;
+                self.wake_channel(&ch);
+                Ok(MethodOut::Value(Value::Unit))
+            }
+            (Value::Mutex(st), "lock") => {
+                // 决策 #13：空闲即占用；自死锁 Panic；被他人持有 → main 自旋 /
+                // 任务停车（Err(Flow::Blocked)，unlock 唤醒后重跑 lock 指令重探）
+                if !pos.is_empty() || !named.is_empty() {
+                    return Err(Flow::Panic("lock 不接受实参".into()));
+                }
+                let me = self
+                    .cur_task
+                    .map(MutexHolder::Task)
+                    .unwrap_or(MutexHolder::Main);
+                loop {
+                    let acquired = {
+                        let mut s = st.borrow_mut();
+                        if s.holder.is_none() {
+                            s.holder = Some(me.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if acquired {
+                        return Ok(MethodOut::Value(Value::MutexGuard(st.clone())));
+                    }
+                    // 自死锁：持有者就是当前上下文（main 重复 lock / 同任务重复 lock）
+                    let self_dead = st.borrow().holder.as_ref() == Some(&me);
+                    if self_dead {
+                        return Err(Flow::Panic(
+                            "Mutex 重复加锁（自死锁）：锁已被持有且未释放".into(),
+                        ));
+                    }
+                    if self.spin_run_others()? {
+                        continue;
+                    }
+                    if self.cur_task.is_none() {
+                        return Err(Flow::Panic(
+                            "Mutex 加锁死锁：锁被其他任务持有且无其他可运行任务（持有方已阻塞？）"
+                                .into(),
+                        ));
+                    }
+                    // 停车：恢复接收者 + 回退 ip → 登记等待表（unlock 后重探）
+                    self.stack.push(Value::Mutex(st.clone()));
+                    self.park_rollback_ip();
+                    let me = self.cur_task.unwrap();
+                    self.tasks[me].blocked_on = Some("mutex".into());
+                    st.borrow_mut().waiting.push(me);
+                    return Err(Flow::Blocked);
+                }
+            }
+            (Value::MutexGuard(st), "unlock") => {
+                if !pos.is_empty() || !named.is_empty() {
+                    return Err(Flow::Panic("unlock 不接受实参".into()));
+                }
+                {
+                    let mut s = st.borrow_mut();
+                    if s.holder.is_none() {
+                        return Err(Flow::Panic("Mutex 未加锁：unlock 无可释放的锁".into()));
+                    }
+                    s.holder = None;
+                }
+                // 唤醒停车等待本锁的任务（对齐 wake_channel：过度唤醒无害，重探后
+                // 仍被持有会再次停车登记）
+                let ids: Vec<usize> = st.borrow_mut().waiting.drain(..).collect();
+                for wid in ids {
+                    if let Some(w) = self.tasks.get_mut(wid) {
+                        if matches!(w.state, TaskState::Blocked) {
+                            w.state = TaskState::Pending;
+                        }
+                    }
+                }
+                Ok(MethodOut::Value(Value::Unit))
+            }
             (Value::HttpServer(_), _) => {
                 // v1 决策（docs/标准库_v1.md §4）：http 仅 interp 后端
                 Err(Flow::Panic(
@@ -1912,8 +2481,7 @@ impl Vm {
             }
             _ => {
                 if let Some((idx, vals)) = self.resolve_impl_method(&recv, name, pos, named)? {
-                    let code = Rc::new(self.prog.code_objects[idx as usize].clone());
-                    Ok(MethodOut::Frame(code, vals))
+                    Ok(MethodOut::Frame(idx, vals))
                 } else {
                     Err(Flow::Panic(format!("{} 无方法 {name}", display(&recv))))
                 }
@@ -2386,8 +2954,9 @@ enum OrOut {
 #[derive(Debug)]
 pub enum MethodOut {
     Value(Value),
-    /// impl 方法：压帧执行（实参含首参 self）
-    Frame(Rc<CodeObj>, Vec<Value>),
+    /// impl 方法：code object 下标 + 含 self 的实参表，调用方压帧执行
+    /// （VM 走 push_fn_frame；native/wasm 走 call_buf → 生成码/wasm shim）
+    Frame(u32, Vec<Value>),
 }
 
 /// bind_call 结果：具名函数（code object 下标 + 已绑定实参）或闭包（code 下标 + 含捕获的完整槽位）

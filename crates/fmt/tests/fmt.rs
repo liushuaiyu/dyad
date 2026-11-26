@@ -107,6 +107,15 @@ fn closure_and_spawn() {
 }
 
 #[test]
+fn spawn_named_canonical_form() {
+    // 决策 #15：命名任务规范形 spawn(f, name: "…")；幂等
+    let out = assert_idempotent(
+        "fn main():\n    let t = spawn( worker(1) , name: \"producer\" )\n",
+    );
+    assert!(out.contains("spawn(worker(1), name: \"producer\")"), "{out}");
+}
+
+#[test]
 fn match_expr_arms_and_blocks() {
     let src = "\
 fn f(x: Int) -> Int:
@@ -293,4 +302,81 @@ fn fn_param_and_ret_musts() {
         out.contains("fn tag(s: String must len(1..=10), n: Int must range(0..)) -> String:"),
         "{out}"
     );
+}
+
+// ── 注释保留（lexer 旁路表） ────────────────────────────────
+
+#[test]
+fn comments_full_line_before_stmt() {
+    let src = "\
+fn f():
+    # 准备阶段
+    let x = 1
+    # 返回前说明
+    return x
+";
+    let out = assert_idempotent(src);
+    assert!(out.contains("    # 准备阶段\n    let x = 1"), "{out}");
+    assert!(out.contains("    # 返回前说明\n    return x"), "{out}");
+}
+
+#[test]
+fn comments_trailing_on_stmt() {
+    let src = "fn f():\n    let x = 1 # 行尾说明\n    return x\n";
+    let out = assert_idempotent(src);
+    assert!(out.contains("let x = 1 # 行尾说明"), "{out}");
+}
+
+#[test]
+fn comments_nested_block_indent() {
+    let src = "\
+fn f(a: Int) -> Int:
+    if a > 0:
+        # 正数分支
+        return a
+    # 兜底
+    return 0
+";
+    let out = assert_idempotent(src);
+    assert!(out.contains("        # 正数分支\n        return a"), "{out}");
+    assert!(out.contains("    # 兜底\n    return 0"), "{out}");
+}
+
+#[test]
+fn comments_file_header_and_tail() {
+    let src = "# 文件头说明\nfn f():\n    return 1\n# 文件尾说明\n";
+    let out = assert_idempotent(src);
+    assert!(out.starts_with("# 文件头说明\n"), "{out}");
+    assert!(out.contains("# 文件尾说明"), "{out}");
+}
+
+#[test]
+fn comments_between_items() {
+    let src = "fn a():\n    return 1\n# 计算 b\nfn b():\n    return 2\n";
+    let out = assert_idempotent(src);
+    assert!(
+        out.contains("# 计算 b\nfn b():"),
+        "注释应附着到下一个 item 前: {out}"
+    );
+}
+
+#[test]
+fn comments_inside_match_arms_order_kept() {
+    // match 臂内注释提升到语句边界（已知限制），但顺序保留且不丢失
+    let src = "\
+fn f(x: Int) -> Int:
+    return match x:
+        case 1 => 10 # 特例
+        case _ => 0
+";
+    let out = assert_idempotent(src);
+    assert!(out.contains("case 1 => 10"), "{out}");
+    assert!(out.contains("# 特例"), "注释丢失: {out}");
+}
+
+#[test]
+fn comments_no_comments_source_unchanged() {
+    // 无注释源码不受影响（回归保护）
+    let out = assert_idempotent("fn f():\n    return 1\n");
+    assert_eq!(out, "fn f():\n    return 1\n");
 }

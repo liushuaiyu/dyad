@@ -7,7 +7,8 @@
 # 泛型以类型变量书写（单大写字母 T/S/E/V/A/B/U，随调用点实例化）。
 # http server 仅 interp 后端（v1 决策，docs/标准库_v1.md §4 前言）；
 # http client 为有界阻塞调用，interp/vm 双后端共享实现（§4.4）；
-# concurrent 扩展（Channel/Mutex/select）挂决策 #12/#13/#15，不入本文件。
+# concurrent 扩展：Channel/select（示例 4 / 决策 #12）、Mutex（决策 #13）与
+# 任务树观测 API（#15）已落地（TaskStatus 枚举本体不入 dyi，同 Status 先例）。
 
 std module core:
     ## Result 构造器：另一参数由推断上下文确定
@@ -20,6 +21,12 @@ std module core:
     fn Elapsed() -> JoinError[E]
     fn Cancelled() -> JoinError[E]
     fn Semaphore(n: Int) -> Semaphore
+    ## Channel[T](示例 4 / 决策 #12)：cap=0 rendezvous / cap≥1 缓冲
+    fn Channel(cap: Int) -> Channel[T]
+    ## Channel.recv 关闭侧错误（裸空载荷变体）
+    fn ChannelClosed() -> ChannelClosed
+    ## Mutex[T]（决策 #13）：guard 模式——lock/unlock 成对，guard.v 直取内值
+    fn Mutex(v: T) -> Mutex[T]
     ## for-in 是主要用法；interp 单段内建恒等
     fn range(r: Range) -> Range
     ## 截断到短者
@@ -82,6 +89,11 @@ std module http:
     fn put(url: String, body: String) -> Result[Response, String]
     fn delete(url: String) -> Result[Response, String]
 
+std module concurrent:
+    ## 任务树文本渲染（决策 #15）：main 为根，子任务按创建序缩进树形，
+    ## 状态含阻塞原因标注（Blocked: channel / mutex / select）
+    fn dump() -> String
+
 std class Server:
     fn get(self, path: String, handler: Py) -> Unit
     fn post(self, path: String, handler: Py) -> Unit
@@ -111,6 +123,16 @@ std class List:
 std class Task:
     fn join(self) -> Result[T, JoinError[E]]
     fn join_timeout(self, d: Duration) -> Result[T, JoinError[E]]
+    ## 决策 #15：任务状态观测（Running/Blocked/Done/Failed/Cancelled）
+    fn status(self) -> TaskStatus
+
+std class Channel:
+    ## 缓冲满（cap≥1）或无接收者（cap=0）时阻塞等待；通道已关闭 → Panic
+    fn send(self, v: T) -> Unit
+    ## 阻塞等待；缓冲取尽后关闭 → Err(ChannelClosed)（绑定完整 Result）
+    fn recv(self) -> Result[T, ChannelClosed]
+    ## 关闭后 send → Panic；缓冲中已有值仍可 recv 取尽
+    fn close(self) -> Unit
 
 std class Semaphore:
     ## Permit 落地即占用；defer permit.release() 释放
@@ -118,3 +140,13 @@ std class Semaphore:
 
 std class Permit:
     fn release(self) -> Unit
+
+std class Mutex:
+    ## 决策 #13：空闲即占用；被其他任务持有 → 阻塞（vm 停车/interp 无竞争）；
+    ## 同上下文重复 lock → Panic（自死锁）
+    fn lock(self) -> MutexGuard[T]
+
+std class MutexGuard:
+    ## guard.v 直取内值：引用类型（List/Map/struct）共享底层可变，标量为复制快照；
+    ## guard 逃逸出锁区间为文档语义约束（v0.1 不做静态禁止）
+    fn unlock(self) -> Unit

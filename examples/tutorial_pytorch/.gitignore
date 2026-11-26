@@ -1,0 +1,5 @@
+# 生成产物（python3 prep.py 产出，不入库）
+tiny_bert.pt
+input.csv
+vocab.txt
+tiny_tok/

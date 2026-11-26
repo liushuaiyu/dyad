@@ -77,14 +77,6 @@ fn scratch_dump_bytecode() {
     }
     let sizes = dyad_native::lower::buf_sizes(&rc);
     eprintln!("buf_sizes: {sizes:?}");
-    let mut out = String::new();
-    for (i, c) in rc.code_objects.iter().enumerate() {
-        out.push_str(&format!("== code {i} {} n_locals={}\n", c.name, c.n_locals));
-        for (j, ins) in c.code.iter().enumerate() {
-            out.push_str(&format!("  {j:3} {ins:?}\n"));
-        }
-    }
-    std::fs::write("dump_bc.txt", &out).unwrap();
 }
 
 #[test]

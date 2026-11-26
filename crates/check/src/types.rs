@@ -67,6 +67,9 @@ pub fn tnever() -> TyRef {
 pub fn tpy() -> TyRef {
     Rc::new(Ty::Py)
 }
+pub fn tunknown() -> TyRef {
+    Rc::new(Ty::Unknown)
+}
 pub fn tuple_ty(ts: Vec<TyRef>) -> TyRef {
     Rc::new(Ty::Tuple(ts))
 }

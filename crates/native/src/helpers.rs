@@ -77,8 +77,15 @@ pub mod h {
     pub const RET_ERR_FN: usize = 41;
     pub const ABORT_FRAME: usize = 42;
     pub const REGISTER_DEFER: usize = 43;
+    pub const SELECT_POLL: usize = 44;
+    pub const SPAWN_NAME: usize = 45;
+    /// wasm 直调前置（仅 wasm emitter 使用；native 生成码不调用）：
+    /// 保存 (rt.ret, rt.cur_idx) 入 ret_stack → rt.ret 指向调用方栈上返回值落点
+    pub const DIRECT_PRE: usize = 46;
+    /// wasm 直调后置：从 ret_stack 恢复 (rt.ret, rt.cur_idx)
+    pub const DIRECT_POST: usize = 47;
 
-    pub const NAMES: [&str; 44] = [
+    pub const NAMES: [&str; 48] = [
         "h_binop",
         "h_neg",
         "h_jif",
@@ -123,6 +130,10 @@ pub mod h {
         "h_ret_err",
         "h_abort_frame",
         "h_register_defer",
+        "h_select_poll",
+        "h_spawn_name",
+        "h_direct_pre",
+        "h_direct_post",
     ];
 
     /// 5 参 helper（与实际签名逐一核对；其余 4 参或 3 参）
@@ -208,6 +219,10 @@ pub fn helper_addrs() -> Vec<usize> {
         h_ret_err as *const () as usize,
         h_abort_frame as *const () as usize,
         h_register_defer as *const () as usize,
+        h_select_poll as *const () as usize,
+        h_spawn_name as *const () as usize,
+        h_direct_pre as *const () as usize,
+        h_direct_post as *const () as usize,
     ]
 }
 
@@ -253,6 +268,9 @@ pub struct Rt {
     pub arena_off: usize,
     /// 返回值暂存（call_buf 复用；调用 LIFO 保证不被内层覆写后误读）
     pub ret_val: Box<Value>,
+    /// wasm 直调状态栈（(rt.ret, rt.cur_idx)；h_direct_pre 压入、h_direct_post
+    /// 恢复——与 call_buf 的 Rust 栈保存/恢复同一 LIFO 纪律，递归安全）
+    pub ret_stack: Vec<(*mut Value, u32)>,
 }
 
 /// Rt 前三个指针字段的 repr(C) 布局契约（lower.rs IR 按偏移直接访问），
@@ -292,6 +310,7 @@ impl Rt {
             arena_blk: 0,
             arena_off: 0,
             ret_val: Box::new(Value::Unit),
+            ret_stack: Vec::new(),
         }
     }
 }
@@ -749,7 +768,7 @@ pub unsafe extern "C" fn h_call_value(
 
 /// 方法调用（CallMethod）：栈序 [recv, pos…, named…]；Py 句柄 → py_call_method，
 /// 其余 → vm.call_method（List/Map/内建/impl 分派单一来源；impl 的 Dyad 方法体
-/// 经 vm.exec_frame_now 解释执行，第 3 步再评估 native 化）
+/// 经 call_buf → fptrs 执行——native 生成码直执行，wasm shim 重入 wasm）
 pub unsafe extern "C" fn h_call_method(
     rt: *mut Rt,
     fb: *mut Value,
@@ -791,8 +810,11 @@ pub unsafe extern "C" fn h_call_method(
         }
     }
     if nnames == 0 && kind == 2 && argc == 1 {
-        // List.map(VmClosure)：闭包体经 bind_call→call_buf 原生执行（调用密集型；
-        // 对齐 vm.call_method map：快照、invoke_now 值语义、Flow 传播）
+        // List.map(VmClosure)：闭包体经 call_buf 原生/wasm 执行（调用密集型；
+        // 对齐 vm.call_method map：快照、invoke_now 值语义、Flow 传播）。
+        // VmClosure 内联绑定（对齐 bind_call Closure 布局：locals =
+        // [captures..., params..., Unit...]，arity 检查同文案）——免逐 item 的
+        // bind_call 分派/Vec 开销；局部槽表一次性布局，逐 item 克隆交帧
         let recv_tag = unsafe { (fb as *const u64).byte_add(base as usize).read() };
         let arg_off = base + VSZ; // 栈序 [recv][pos][named]
         let arg_tag = unsafe { (fb as *const u64).byte_add(arg_off as usize).read() };
@@ -802,25 +824,31 @@ pub unsafe extern "C" fn h_call_method(
                     as *const Rc<std::cell::RefCell<Vec<Value>>>)
             };
             let items = l.borrow().clone();
-            let f = read_v(fb, arg_off);
+            let (code_idx, cap_n, np, nl, locals0) = match read_v(fb, arg_off) {
+                Value::VmClosure(c) => {
+                    let code = &rt.prog.code_objects[c.code_idx as usize];
+                    (
+                        c.code_idx,
+                        c.captures.len(),
+                        code.params.len(),
+                        code.n_locals as usize,
+                        c.captures.clone(),
+                    )
+                }
+                _ => unreachable!("tag 已核 VM_CLOSURE"),
+            };
+            if np != 1 {
+                return flow_panic(
+                    rt,
+                    format!("闭包参数个数不符：期望 {np}，实际 1"),
+                );
+            }
+            let mut locals = locals0;
+            locals.resize(nl, Value::Unit);
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                // 对齐 vm.invoke_now：bind → 原生帧执行；err 侧返回值原样入列
-                let bound = match (*rt.vm).bind_call(&f.clone(), vec![item], Vec::new()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return match e {
-                            Flow::Panic(m) => flow_panic(rt, m),
-                            Flow::Exit(c) => flow_exit(rt, c),
-                            _ => flow_panic(rt, "方法调用产生意外控制流".into()),
-                        }
-                    }
-                };
-                let (idx, args) = match bound {
-                    BoundCall::Fn(idx, args) => (idx, args),
-                    BoundCall::Closure(idx, locals) => (idx, locals),
-                };
-                match call_buf(rt, idx, args) {
+                locals[cap_n] = item;
+                match call_buf(rt, code_idx, locals.clone()) {
                     Ok(v) => out.push(v),
                     Err(Flow::Panic(m)) => return flow_panic(rt, m),
                     Err(Flow::Exit(c)) => return flow_exit(rt, c),
@@ -860,7 +888,7 @@ pub unsafe extern "C" fn h_call_method(
             write_slot(fb, base, v);
             base + VSZ
         }
-        Ok(MethodOut::Frame(code, args)) => match vm_exec_frame_now(rt, code, args) {
+        Ok(MethodOut::Frame(idx, args)) => match call_buf(rt, idx, args) {
             Ok(v) => {
                 write_slot(fb, base, v);
                 base + VSZ
@@ -878,16 +906,6 @@ pub unsafe extern "C" fn h_call_method(
         Err(Flow::Exit(c)) => flow_exit(rt, c),
         Err(_) => flow_panic(rt, "方法调用产生意外控制流".into()),
     }
-}
-
-/// 经 VM 解释执行一个 Dyad 方法帧（桥接 exec_frame_now）
-fn vm_exec_frame_now(
-    rt: &mut Rt,
-    code: std::rc::Rc<dyad_compiler::CodeObj>,
-    args: Vec<Value>,
-) -> Result<Value, Flow> {
-    let vm = unsafe { &mut *rt.vm };
-    vm.exec_frame_now(code, args)
 }
 
 /// MakeList：弹 argc 个 → 快照 List（VM step 同语义）
@@ -1460,6 +1478,33 @@ pub unsafe extern "C" fn h_spawn_call(rt: *mut Rt, fb: *mut Value, sp: i64, argc
     }
 }
 
+/// SpawnName（决策 #15）：栈顶 String → VM 任务命名槽位（下一个 spawn_task 消费）
+pub unsafe extern "C" fn h_spawn_name(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 {
+    let rt = &mut *rt;
+    let v = read_v(fb, sp - VSZ);
+    match (*rt.vm).set_spawn_name_value(v) {
+        Ok(()) => sp,
+        Err(e) => flow_propagate(rt, e),
+    }
+}
+
+/// SelectPoll（示例 4 / 决策 #12）：tid = tables 共享池下标，
+/// 行 = [各臂接收者槽位…, has_default 标记] → 探测就绪臂序（无就绪自旋运行
+/// 其他任务切片，对齐 vm step SelectPoll 语义）→ 压 Int(臂序)；-1 = default
+pub unsafe extern "C" fn h_select_poll(rt: *mut Rt, fb: *mut Value, sp: i64, tid: i64) -> i64 {
+    let rt = &mut *rt;
+    let row = rt.tables[tid as usize].clone();
+    let hd = *row.last().unwrap() != 0;
+    let sv: Vec<u16> = row[..row.len() - 1].iter().map(|&s| s as u16).collect();
+    match (*rt.vm).select_poll(&sv, hd) {
+        Ok(k) => {
+            write_slot(fb, sp, Value::Int(k));
+            sp + VSZ
+        }
+        Err(e) => flow_propagate(rt, e),
+    }
+}
+
 /// MatchVariant（分支协议）：读槽位；变体同名且载荷数 = n → 压载荷 →0 继续；
 /// 否则 →1 跳 fail（VM step 同语义）。packed=(n, name_c)
 pub unsafe extern "C" fn h_match_variant(
@@ -1564,7 +1609,7 @@ pub unsafe extern "C" fn h_as_py(rt: *mut Rt, fb: *mut Value, sp: i64, class_c: 
             write_slot(fb, base, v);
             base + VSZ
         }
-        Ok(MethodOut::Frame(code, args)) => match vm_exec_frame_now(rt, code, args) {
+        Ok(MethodOut::Frame(idx, args)) => match call_buf(rt, idx, args) {
             Ok(v) => {
                 write_slot(fb, base, v);
                 base + VSZ
@@ -1589,6 +1634,9 @@ fn flow_propagate(rt: &mut Rt, e: Flow) -> i64 {
         }
         Flow::Panic(m) => flow_panic(rt, m),
         Flow::Exit(c) => flow_exit(rt, c),
+        // Blocked 仅 vm 调度器内部产生（main 上下文的 select/阻塞走自旋而非停车），
+        // native 侧不可达；兜底按 Panic 处理
+        Flow::Blocked => flow_panic(rt, "VM 内部错误：native 侧收到 Blocked 控制流".into()),
     }
 }
 
@@ -1719,5 +1767,35 @@ pub unsafe extern "C" fn h_register_defer(rt: *mut Rt, fb: *mut Value, sp: i64, 
     let rt = &mut *rt;
     let _ = sp;
     rt.defer_stack.push((d as u32, fb as usize));
+    0
+}
+
+// ── wasm 直调协议（仅 wasm emitter emit；native 生成码不调用）──
+//
+// Call{code} 静态目标不再经 h_call → fptrs → shim → VM 解释，而由 wasm 侧直接
+// `call $dyad_fn_{code}`：调用方负责在线性内存帧栈 bump 被调帧 + 拷贝实参，
+// 本对 helper 只承接 host 侧状态（rt.ret / rt.cur_idx）的保存-恢复——wasm 无法
+// 计算 host 指针，rt.ret 必须由 helper 落点。
+
+/// 直调前置：保存 (rt.ret, rt.cur_idx) → rt.ret 指向调用方栈上返回值落点
+/// （fb + dst_off，线性内存内）→ rt.cur_idx = 被调 code object（h_ret 查
+/// ret musts / join_leftover / Question From 收敛用，对齐 call_buf）
+pub unsafe extern "C" fn h_direct_pre(rt: *mut Rt, fb: *mut Value, dst_off: i64, code_idx: i64) -> i64 {
+    let rt = &mut *rt;
+    rt.ret_stack.push((rt.ret, rt.cur_idx));
+    rt.ret = (fb as *mut u8).byte_add(dst_off as usize) as *mut Value;
+    rt.cur_idx = code_idx as u32;
+    0
+}
+
+/// 直调后置：恢复 (rt.ret, rt.cur_idx)。调用方在 `call $dyad_fn` 返回后、
+/// 任何状态分派前调用（Panic/Exit 传播路径同样要恢复，否则外层帧状态悬空）
+pub unsafe extern "C" fn h_direct_post(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 {
+    let rt = &mut *rt;
+    let _ = (fb, sp);
+    if let Some((ret, idx)) = rt.ret_stack.pop() {
+        rt.ret = ret;
+        rt.cur_idx = idx;
+    }
     0
 }

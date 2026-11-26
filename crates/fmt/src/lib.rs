@@ -12,36 +12,89 @@
 //! 即 fmt 两遍零 diff（tests 有五示例断言）。
 //!
 //! 已知限制（原型）：
-//! - `#` 行注释与空行不保留（lexer 不产出注释 token，AST 无处附着；
-//!   保留注释需要 lexer 旁路表，列为后续项）
+//! - `#` 行注释保留（lexer 旁路表：fmt 按语句/item 首行源行号插回，
+//!   全行注释按原缩进复原、行尾注释附回语句首行；match/select 臂内
+//!   注释提升到语句边界、块内空行仍不保留）
 //! - `##` 文档注释保留（附着在 item / struct 字段 / impl 函数上）
 //! - 闭包参数的类型标注不保留（parser 丢弃，AST 未记录）
 //! - 不做行宽折行
 
 use dyad_syntax::*;
 
-/// 源码 → 规范文本（解析失败返回错误）
+/// 源码 → 规范文本（解析失败返回错误；含注释保留）
 pub fn format_source(src: &str) -> Result<String, ParseError> {
     let prog = parse(src)?;
-    Ok(format_program(&prog))
+    let comments = match lex_tracked(src) {
+        Ok(t) => t.comments,
+        // 注释旁路失败（词法错误）不阻断 fmt——parse 已通过即输出无注释文本
+        Err(_) => Vec::new(),
+    };
+    Ok(format_program_with(&prog, comments))
 }
 
-/// AST → 规范文本
+/// AST → 规范文本（无注释）
 pub fn format_program(p: &Program) -> String {
-    let mut f = Fmt { out: String::new() };
+    format_program_with(p, Vec::new())
+}
+
+/// AST + 注释旁路表 → 规范文本
+pub fn format_program_with(p: &Program, comments: Vec<Comment>) -> String {
+    let mut f = Fmt {
+        out: String::new(),
+        comments,
+        ci: 0,
+        pending_trail: String::new(),
+    };
     let mut first = true;
     for item in &p.items {
         if !first {
             f.out.push('\n');
         }
         first = false;
+        let anchor = item_line(item);
+        f.flush_before(anchor, 0);
+        f.arm_trail(anchor);
         f.item(item);
+        f.pending_trail.clear();
     }
+    // 文件尾剩余注释
+    f.flush_before(usize::MAX, 0);
     f.out
+}
+
+/// item 首行源行号（注释插回锚点）
+fn item_line(item: &Item) -> usize {
+    match item {
+        Item::Use(u) => u.span.line,
+        Item::Struct(s) => s.span.line,
+        Item::Enum(e) => e.span.line,
+        Item::Impl(i) => i.span.line,
+        Item::Fn(f) => f.span.line,
+    }
+}
+
+/// 语句首行源行号（注释插回锚点）
+fn stmt_line(s: &Stmt) -> usize {
+    match s {
+        Stmt::Let { span, .. }
+        | Stmt::Guard { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::Select { span, .. } => span.line,
+        Stmt::Return(_, sp) | Stmt::Defer(_, sp) => sp.line,
+        Stmt::Expr(e, _) => e.span().line,
+    }
 }
 
 struct Fmt {
     out: String,
+    /// 注释旁路表（源码顺序）
+    comments: Vec<Comment>,
+    /// 下一条待插回注释的下标
+    ci: usize,
+    /// 待附着到下一个语句/item 首行行尾的注释文本（" # …" 或空）
+    pending_trail: String,
 }
 
 impl Fmt {
@@ -61,6 +114,60 @@ impl Fmt {
             self.out.push_str(p);
         }
         self.out.push('\n');
+    }
+
+    /// 输出一行并附着行尾注释
+    fn line_trail(&mut self, level: usize, s: &str, trail: &str) {
+        if trail.is_empty() {
+            self.line(level, s);
+            return;
+        }
+        let mut text = String::with_capacity(s.len() + trail.len());
+        match s.split_once('\n') {
+            Some((a, b)) => {
+                text.push_str(a);
+                text.push_str(trail);
+                text.push('\n');
+                text.push_str(b);
+            }
+            None => {
+                text.push_str(s);
+                text.push_str(trail);
+            }
+        }
+        self.line(level, &text);
+    }
+
+    /// 消费待附着的行尾注释（语句/item 首行输出统一走此入口）
+    fn head_line(&mut self, level: usize, s: &str) {
+        let trail = std::mem::take(&mut self.pending_trail);
+        self.line_trail(level, s, &trail);
+    }
+
+    /// 把源行号早于 anchor 的注释插回：全行注释按原缩进复原，
+    /// 多行语句内部错过的行尾注释按当前层级降级为独立注释行
+    fn flush_before(&mut self, anchor_line: usize, level: usize) {
+        while self.ci < self.comments.len() && self.comments[self.ci].line < anchor_line {
+            let c = &self.comments[self.ci];
+            let (text, indent, trailing) = (c.text.clone(), c.indent, c.trailing);
+            self.ci += 1;
+            if trailing {
+                self.line(level, &text);
+            } else {
+                self.line(indent / 4, &text);
+            }
+        }
+    }
+
+    /// 取 anchor 行的行尾注释挂到 pending（随下一个 head_line 附着）
+    fn arm_trail(&mut self, anchor_line: usize) {
+        self.pending_trail.clear();
+        if let Some(c) = self.comments.get(self.ci) {
+            if c.line == anchor_line && c.trailing {
+                self.pending_trail = format!(" {}", c.text);
+                self.ci += 1;
+            }
+        }
     }
 
     // ── 顶层声明 ────────────────────────────────────────────
@@ -90,12 +197,12 @@ impl Fmt {
         if let Some(a) = &u.alias {
             s.push_str(&format!(" as {a}"));
         }
-        self.line(0, &s);
+        self.head_line(0, &s);
     }
 
     fn struct_def(&mut self, s: &StructDef) {
         self.docs(0, &s.doc);
-        self.line(0, &format!("struct {}:", s.name));
+        self.head_line(0, &format!("struct {}:", s.name));
         for f in &s.fields {
             self.docs(1, &f.doc);
             let mut l = format!("{}: {}", f.name, ty(&f.ty));
@@ -110,7 +217,7 @@ impl Fmt {
         self.docs(0, &e.doc);
         let mut l = format!("enum {}{}", e.name, type_params(&e.type_params));
         l.push(':');
-        self.line(0, &l);
+        self.head_line(0, &l);
         for v in &e.variants {
             let payload = if v.payload.is_empty() {
                 String::new()
@@ -142,7 +249,7 @@ impl Fmt {
                 format!("impl From[{}] for {for_name}:", ty(from))
             }
         };
-        self.line(0, &head);
+        self.head_line(0, &head);
         for f in &i.fns {
             self.fn_def(f, 1);
         }
@@ -180,7 +287,7 @@ impl Fmt {
             l.push_str(&format!(" must {}", constraint(c)));
         }
         l.push(':');
-        self.line(level, &l);
+        self.head_line(level, &l);
         self.block(&f.body, level + 1);
     }
 
@@ -191,11 +298,25 @@ impl Fmt {
             self.stmt(s, level);
         }
         if let Some(t) = &b.tail {
-            self.line(level, &expr(t));
+            let anchor = t.span().line;
+            self.flush_before(anchor, level);
+            self.arm_trail(anchor);
+            let text = expr(t);
+            self.head_line(level, &text);
+            self.pending_trail.clear();
         }
     }
 
+    /// 语句渲染入口：先插回锚点行前的注释，行尾注释挂 pending
     fn stmt(&mut self, s: &Stmt, level: usize) {
+        let anchor = stmt_line(s);
+        self.flush_before(anchor, level);
+        self.arm_trail(anchor);
+        self.stmt_inner(s, level);
+        self.pending_trail.clear();
+    }
+
+    fn stmt_inner(&mut self, s: &Stmt, level: usize) {
         match s {
             Stmt::Let {
                 pat,
@@ -213,7 +334,7 @@ impl Fmt {
                     l.push_str(&format!(": {}", ty(t)));
                 }
                 l.push_str(&format!(" = {}", expr(value)));
-                self.line(level, &l);
+                self.head_line(level, &l);
             }
             Stmt::Guard {
                 pat,
@@ -226,7 +347,7 @@ impl Fmt {
                     l.push_str(&format!("let {} = ", pattern(p)));
                 }
                 l.push_str(&format!("{} else:", expr(e)));
-                self.line(level, &l);
+                self.head_line(level, &l);
                 self.block(else_body, level + 1);
             }
             Stmt::If {
@@ -235,7 +356,10 @@ impl Fmt {
             Stmt::For {
                 pat, iter, body, ..
             } => {
-                self.line(level, &format!("for {} in {}:", pattern(pat), expr(iter)));
+                self.head_line(
+                    level,
+                    &format!("for {} in {}:", pattern(pat), expr(iter)),
+                );
                 self.block(body, level + 1);
             }
             Stmt::Return(v, _) => {
@@ -243,18 +367,46 @@ impl Fmt {
                     None => "return".to_string(),
                     Some(e) => format!("return {}", expr(e)),
                 };
-                self.line(level, &l);
+                self.head_line(level, &l);
             }
-            Stmt::Defer(e, _) => self.line(level, &format!("defer {}", expr(e))),
+            Stmt::Defer(e, _) => self.head_line(level, &format!("defer {}", expr(e))),
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                self.line(
+                self.head_line(
                     level,
                     &format!("{} {} {}", expr(target), assign_op(op), expr(value)),
                 );
             }
-            Stmt::Expr(e, _) => self.line(level, &expr(e)),
+            Stmt::Expr(e, _) => self.head_line(level, &expr(e)),
+            Stmt::Select { arms, .. } => {
+                self.head_line(level, "select:");
+                for arm in arms {
+                    self.select_arm(arm, level + 1);
+                }
+            }
+        }
+    }
+
+    /// select 臂渲染（示例 4 / 决策 #12）
+    fn select_arm(&mut self, arm: &SelectArm, level: usize) {
+        let head = if arm.default_ {
+            "case _".to_string()
+        } else {
+            let op = expr(arm.op.as_ref().expect("非 default 臂必有 op"));
+            match &arm.bind {
+                Some(b) => format!("case {b} = {op}"),
+                None => format!("case {op}"),
+            }
+        };
+        match &arm.body {
+            MatchBody::Expr(e) => {
+                self.line(level, &format!("{head} => {}", expr(e)));
+            }
+            MatchBody::Block(b) => {
+                self.line(level, &format!("{head}:"));
+                self.block(b, level + 1);
+            }
         }
     }
 
@@ -267,7 +419,7 @@ impl Fmt {
         then: &Block,
         else_: Option<&ElseBranch>,
     ) {
-        self.line(level, &format!("{prefix}if {}:", expr(cond)));
+        self.head_line(level, &format!("{prefix}if {}:", expr(cond)));
         self.block(then, level + 1);
         match else_ {
             Some(ElseBranch::If(inner)) => {
@@ -536,7 +688,12 @@ fn expr(e: &Expr) -> String {
         } => {
             // 嵌套缩进由调用方 block/line 处理不了——match 是多行结构，
             // 这里渲染为带回车的多行文本交给 stmt 层逐行输出
-            let mut f = Fmt { out: String::new() };
+            let mut f = Fmt {
+                out: String::new(),
+                comments: Vec::new(),
+                ci: 0,
+                pending_trail: String::new(),
+            };
             f.line(0, &format!("match {}:", expr(scrutinee)));
             for arm in arms {
                 f.match_arm(arm, 1);
@@ -555,7 +712,11 @@ fn expr(e: &Expr) -> String {
             s.push('}');
             s
         }
-        Expr::Spawn { inner, .. } => format!("spawn {}", expr(inner)),
+        Expr::Spawn { inner, name, .. } => match name {
+            // 决策 #15：命名任务规范形 spawn(f, name: "…")
+            Some(n) => format!("spawn({}, name: {})", expr(inner), expr(n)),
+            None => format!("spawn {}", expr(inner)),
+        },
         Expr::Return { value, .. } => match value {
             None => "return".to_string(),
             Some(v) => format!("return {}", expr(v)),

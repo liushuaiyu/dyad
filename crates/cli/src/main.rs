@@ -89,6 +89,13 @@ fn json_envelope(
     )
 }
 
+/// 是否存在阻断级诊断（Error）；Warning/Hint（如 D0110 spawn 未 join）不阻断
+fn has_errors(diags: &[dyad_diagnostics::Diagnostic]) -> bool {
+    diags
+        .iter()
+        .any(|d| matches!(d.severity, dyad_diagnostics::Severity::Error))
+}
+
 fn run(args: &[String]) -> Result<u8, CliError> {
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     // --backend vm|interp|native|wasm（仅 run 生效，v0 默认 interp 保持行为不变）
@@ -226,7 +233,11 @@ fn run(args: &[String]) -> Result<u8, CliError> {
 
     // fmt 只依赖语法层：格式化不要求类型检查通过
     if cmd == "fmt" {
-        let formatted = dyad_fmt::format_program(&prog);
+        // 走 format_source 携带注释旁路表（format_program 不含注释，仅测试用）
+        let formatted = match dyad_fmt::format_source(&src) {
+            Ok(f) => f,
+            Err(e) => return Err(CliError::Diagnostics(e.to_diagnostic().render())),
+        };
         if check_only {
             if formatted == src {
                 println!("OK {path}: 已是规范格式");
@@ -258,12 +269,21 @@ fn run(args: &[String]) -> Result<u8, CliError> {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        return Err(CliError::Diagnostics(out));
+        if has_errors(&tdiags) {
+            return Err(CliError::Diagnostics(out));
+        }
+        // 仅提示级（如 D0110）：不阻断 check/run；JSON 由最终信封携带
+        if !json {
+            println!("{out}");
+        }
     }
 
     if cmd == "check" {
         if json {
-            println!("{}", json_envelope(true, path, Some(prog.items.len()), &[]));
+            println!(
+                "{}",
+                json_envelope(true, path, Some(prog.items.len()), &tdiags)
+            );
         } else {
             println!(
                 "OK {path}: 解析与类型检查通过（{} 个顶层声明）",
@@ -332,7 +352,11 @@ fn build_project(dir: &std::path::Path) -> Result<u8, CliError> {
             .map(|d| d.render())
             .collect::<Vec<_>>()
             .join("\n");
-        return Err(CliError::Diagnostics(out));
+        if has_errors(&tdiags) {
+            return Err(CliError::Diagnostics(out));
+        }
+        // 仅提示级：不阻断构建
+        println!("{out}");
     }
     let deps: Vec<String> = p
         .pkgs
@@ -363,10 +387,32 @@ fn build_wasm(dir: &std::path::Path) -> Result<u8, CliError> {
             .map(|d| d.render())
             .collect::<Vec<_>>()
             .join("\n");
-        return Err(CliError::Diagnostics(out));
+        if has_errors(&tdiags) {
+            return Err(CliError::Diagnostics(out));
+        }
+        // 仅提示级：不阻断 wasm 产出
+        println!("{out}");
     }
     let compiled = std::rc::Rc::new(dyad_compiler::compile(&p.program).map_err(CliError::Runtime)?);
     let n_fns = compiled.code_objects.len();
+    // .dyi 按目标过滤（决策 #10 拍板：警告仍产出）：wasm 产物的 py FFI 走
+    // PushPy/CallPy/AsPy host import（宿主侧 VM 承接），脱离 dyad 宿主不可
+    // 独立运行——提示而非阻断，对齐 hint 级诊断不拦 wasm 产出的口径
+    let py_uses: Vec<String> = p
+        .program
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            dyad_syntax::Item::Use(u) if u.is_py => Some(format!("use {}", u.path.join("."))),
+            _ => None,
+        })
+        .collect();
+    if !py_uses.is_empty() {
+        println!(
+            "警告：--target wasm 检测到 py 模块依赖（{}）——产物经 host import 依赖宿主 py 环境，不可独立运行",
+            py_uses.join("、")
+        );
+    }
     let emitted = dyad_wasm::emit_module(&compiled).map_err(CliError::Runtime)?;
     let stem = entry
         .file_stem()
@@ -417,13 +463,19 @@ fn run_project(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        return Err(CliError::Diagnostics(out));
+        if has_errors(&tdiags) {
+            return Err(CliError::Diagnostics(out));
+        }
+        // 仅提示级：不阻断 check/run；JSON 由最终信封携带
+        if !json {
+            println!("{out}");
+        }
     }
     if cmd == "check" {
         if json {
             println!(
                 "{}",
-                json_envelope(true, path, Some(p.program.items.len()), &[])
+                json_envelope(true, path, Some(p.program.items.len()), &tdiags)
             );
         } else {
             println!(

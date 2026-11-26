@@ -8,7 +8,8 @@
 //!   无真实并发与 Elapsed 路径
 //! - `exit()` 直接终止，帧内 defer 仍按 LIFO 执行
 //! - List/Map/Struct 内部可变：`push` 等作用于共享底层数据（Python 式）
-//! - 方法调用：impl 方法支持命名实参（按签名绑定）；内建方法仅位置实参
+//! - 方法调用：impl 方法按签名绑定命名实参；内建方法按 std.dyi 契约形参名
+//!   对位命名实参（rebind_builtin_named，vm 同规则）；无契约内建仅位置实参
 //!
 //! defer 语义（2026-11-20 修复，RFC-0005 坑 11）：函数体作用域手动管理，
 //! 边界求值时可访问体级绑定（对齐 VM/native 共享槽位）。残余限制：嵌套块
@@ -26,7 +27,9 @@ use std::rc::Rc;
 use dyad_syntax::ast::*;
 use dyad_syntax::Program;
 
-use crate::value::{display, ClosureVal, HttpResponseState, HttpServerState, Value};
+use crate::value::{
+    display, ClosureVal, HttpResponseState, HttpServerState, MutexHolder, Value,
+};
 
 /// 控制流信号（以 Result 的 Err 通道传播）
 pub enum Flow {
@@ -38,6 +41,9 @@ pub enum Flow {
     Exit(i32),
     /// 运行时错误（未知名、类型不符操作等）
     Panic(String),
+    /// 仅 vm 后端产生（示例 4 / 决策 #12）：绿色线程在 Channel 阻塞点停车，
+    /// 由调度器登记等待、被唤醒后重跑当前指令。interp 顺序语义不会产生此信号
+    Blocked,
 }
 
 type Eval = Result<Value, Flow>;
@@ -373,6 +379,7 @@ impl Interp {
             }
             Err(Flow::Return(v)) => Ok(RunOutcome::Done(v)),
             Err(Flow::Exit(code)) => Ok(RunOutcome::Exit(code)),
+            Err(Flow::Blocked) => unreachable!("interp 顺序语义不会产生 Blocked"),
             Err(Flow::Err(v)) => Ok(RunOutcome::Uncaught(unwrap_err(v))),
             Err(Flow::Panic(msg)) => Err(msg),
         }
@@ -459,6 +466,7 @@ impl Interp {
             Some(Flow::Return(v)) | Some(Flow::Err(v)) => Ok(SnippetOut::Value(v)),
             Some(Flow::Exit(code)) => Ok(SnippetOut::Exit(code)),
             Some(Flow::Panic(msg)) => Err(msg),
+            Some(Flow::Blocked) => unreachable!("interp 顺序语义不会产生 Blocked"),
         }
     }
 
@@ -506,6 +514,18 @@ impl Interp {
     }
 
     // ── 语句求值 ────────────────────────────────────────────
+
+    /// select 臂就绪判定（示例 4 / 决策 #12；只探测不取值，正式取值在臂体重跑 op）：
+    /// recv = 有缓冲值或已关闭；join = interp 顺序语义任务体已求值完成，恒就绪
+    fn select_ready(&mut self, op: &Expr) -> bool {
+        let Some((recv_expr, _)) = dyad_syntax::select_op_parts(op) else {
+            return true;
+        };
+        match self.eval_expr(&recv_expr) {
+            Ok(Value::Channel(ch)) => ch.borrow().recv_ready(),
+            _ => true, // 形态/类型问题由臂体正式求值报错
+        }
+    }
 
     fn eval_block(&mut self, b: &Block) -> Eval {
         self.frames.last_mut().unwrap().scopes.push(HashMap::new());
@@ -657,6 +677,44 @@ impl Interp {
             }
             Stmt::Defer(e, _) => {
                 self.frames.last_mut().unwrap().defers.push((**e).clone());
+                Ok(())
+            }
+            Stmt::Select { arms, .. } => {
+                // select（示例 4 / 决策 #12）：取首个就绪臂；无就绪走 default；
+                // 都没有 → Panic（interp 顺序语义不阻塞，等待语义由 vm 提供）
+                let mut picked: Option<usize> = None;
+                for (i, arm) in arms.iter().enumerate() {
+                    if arm.default_ {
+                        continue;
+                    }
+                    if self.select_ready(arm.op.as_ref().unwrap()) {
+                        picked = Some(i);
+                        break;
+                    }
+                }
+                let idx = picked.or_else(|| arms.iter().position(|a| a.default_));
+                let Some(idx) = idx else {
+                    return Err(Flow::Panic(
+                        "select：无就绪臂（interp 顺序语义不支持阻塞等待；\
+                         请加 `case _` 兜底臂，或使用 vm 后端）"
+                            .into(),
+                    ));
+                };
+                let arm = &arms[idx];
+                if let Some(op) = &arm.op {
+                    let v = self.eval_expr(op)?;
+                    if let Some(b) = &arm.bind {
+                        self.bind_names(vec![(b.clone(), v)]);
+                    }
+                }
+                match &arm.body {
+                    MatchBody::Expr(e) => {
+                        self.eval_expr(e)?;
+                    }
+                    MatchBody::Block(b) => {
+                        self.eval_block(b)?;
+                    }
+                }
                 Ok(())
             }
             Stmt::Assign {
@@ -1065,6 +1123,11 @@ impl Interp {
                         .get(name)
                         .cloned()
                         .ok_or_else(|| Flow::Panic(format!("无字段 {name}"))),
+                    // MutexGuard.v（决策 #13）：guard 直取内值（引用类型共享底层）
+                    Value::MutexGuard(st) if name == "v" => Ok(st.borrow().value.clone()),
+                    Value::MutexGuard(_) => Err(Flow::Panic(format!(
+                        "MutexGuard 无字段 {name}（仅 .v 直取内值）"
+                    ))),
                     _ => Err(Flow::Panic(format!(
                         "不能访问非 struct 值的字段：{}.{}",
                         display(&r),
@@ -1221,7 +1284,12 @@ impl Interp {
                     env,
                 })))
             }
-            Expr::Spawn { inner, .. } => {
+            Expr::Spawn { inner, name, .. } => {
+                // 决策 #15：命名实参求值（类型已在 check 层校验 String），观测用途
+                // interp 顺序语义无任务表，name 求值后丢弃
+                if let Some(n) = name {
+                    self.eval_expr(n)?;
+                }
                 // v0 顺序语义：立即求值任务体；spawn fn(){...} 直接调用该闭包
                 let v = match &**inner {
                     Expr::Closure { .. } => {
@@ -1273,6 +1341,13 @@ impl Interp {
                         .get(name)
                         .cloned()
                         .ok_or_else(|| Flow::Panic(format!("无字段 {name}")))?,
+                    // MutexGuard.v（决策 #13）：guard 直取内值（引用类型共享底层）
+                    Value::MutexGuard(st) if name == "v" => st.borrow().value.clone(),
+                    Value::MutexGuard(_) => {
+                        return Err(Flow::Panic(format!(
+                            "MutexGuard 无字段 {name}（仅 .v 直取内值）"
+                        )))
+                    }
                     // FFI：Py 句柄 getattr（transformers.AutoTokenizer 属性链）
                     Value::PyHandle(_) => crate::py::get_attr(&v, name).map_err(Flow::Panic)?,
                     _ => {
@@ -1429,6 +1504,27 @@ impl Interp {
                     };
                     return Ok(Value::Semaphore(n as i32));
                 }
+                "Channel" => {
+                    // 决策 #12：Channel[T](cap) → Channel；cap=0 rendezvous / cap≥1 缓冲
+                    require_args(name, &pos, &named, 1)?;
+                    let cap = match pos[0] {
+                        Value::Int(n) => n,
+                        _ => return Err(Flow::Panic("Channel 参数 cap 应为 Int".into())),
+                    };
+                    if cap < 0 {
+                        return Err(Flow::Panic("Channel cap 不应为负数".into()));
+                    }
+                    return Ok(Value::channel(cap));
+                }
+                "ChannelClosed" => {
+                    require_args(name, &pos, &named, 0)?;
+                    return Ok(Value::channel_closed());
+                }
+                "Mutex" => {
+                    // 决策 #13：Mutex[T](v) → Mutex（guard 模式，docs/标准库_v1.md §5.2）
+                    require_args(name, &pos, &named, 1)?;
+                    return Ok(Value::mutex(pos.remove(0)));
+                }
                 "Server" => {
                     // http server 构造（docs/标准库_v1.md §4.1）：Server(addr, state)，
                     // 支持命名实参（示例 1：Server(addr: ":8000", state: state)）
@@ -1563,6 +1659,12 @@ impl Interp {
                         });
                     }
                     return json_stringify(&pos[0]).map_err(Flow::Panic);
+                }
+                ("concurrent", "dump") => {
+                    // 决策 #15：任务树观测。interp 顺序语义无并发任务树（任务体
+                    // spawn 即刻完成，无任务表）——恒返回仅含 main 的单节点树
+                    require_args("concurrent.dump", &pos, &named, 0)?;
+                    return Ok(Value::Str("main (Running)\n".into()));
                 }
                 (
                     "fs",
@@ -1809,8 +1911,8 @@ impl Interp {
         &mut self,
         recv: Value,
         name: &str,
-        pos: Vec<Value>,
-        named: Vec<(String, Value)>,
+        mut pos: Vec<Value>,
+        mut named: Vec<(String, Value)>,
     ) -> Eval {
         // FFI：Py 句柄方法调用 → getattr(name) + call（kwargs 透传，决策 #26）；
         // throws 按 .dyi 方法池首个声明包装 Ok（对齐 checker Ty::Py 分派）
@@ -1830,10 +1932,18 @@ impl Interp {
                 .map(|r| if throws { Value::result_ok(r) } else { r })
                 .map_err(|e| Flow::Err(Value::result_err(e)));
         }
-        // 命名实参仅 impl 方法支持（按签名绑定）；内建方法一律位置实参
+        // 命名实参：impl 方法按签名绑定；内建方法按 std.dyi 契约形参名对位
+        // （rebind_builtin_named，vm 同规则）；无契约内建仍拒绝
         let impl_recv = matches!(recv, Value::Struct(..) | Value::EnumVariant { .. });
         if !named.is_empty() && !impl_recv {
-            return Err(Flow::Panic(format!("{name} 不支持命名实参")));
+            match rebind_builtin_named(&recv, name, pos, &named) {
+                None => return Err(Flow::Panic(format!("{name} 不支持命名实参"))),
+                Some(Ok(p)) => {
+                    pos = p;
+                    named.clear();
+                }
+                Some(Err(msg)) => return Err(Flow::Panic(msg)),
+            }
         }
         // 1) 内建方法
         match (&recv, name) {
@@ -1887,6 +1997,23 @@ impl Interp {
                     return Ok(Value::List(Rc::new(RefCell::new(chunks))));
                 }
             }
+            (Value::Task(_), "status") => {
+                // 决策 #15：顺序语义下任务体已完成——结果为 Err → Failed，其余 → Done
+                let v = match &recv {
+                    Value::Task(v) => (**v).clone(),
+                    _ => unreachable!(),
+                };
+                let is_err = matches!(
+                    &v,
+                    Value::EnumVariant { enum_name, variant, .. }
+                        if enum_name == "Result" && variant == "Err"
+                );
+                return Ok(Value::EnumVariant {
+                    enum_name: "TaskStatus".into(),
+                    variant: if is_err { "Failed" } else { "Done" }.into(),
+                    payload: vec![],
+                });
+            }
             (Value::Task(_), "join") | (Value::Task(_), "join_timeout") => {
                 // 顺序语义：任务体结果直接呈现；Result 原样返回，否则包为 Ok
                 let v = match &recv {
@@ -1902,6 +2029,77 @@ impl Interp {
                 return Ok(Value::Permit);
             }
             (Value::Permit, "release") => {
+                return Ok(Value::Unit);
+            }
+            (Value::Channel(ch), "send") => {
+                // 决策 #12：interp 顺序语义不阻塞——满/cap=0 握手直接 Panic 提示
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("send 需要 1 个参数（v）".into()));
+                }
+                let v = pos[0].clone();
+                let mut st = ch.borrow_mut();
+                if st.closed {
+                    return Err(Flow::Panic("向已关闭的 Channel 发送（close 后不可再 send）".into()));
+                }
+                if st.cap == 0 {
+                    return Err(Flow::Panic(
+                        "rendezvous Channel（cap=0）发送需并发调度，interp 顺序语义不支持阻塞；\
+                         请使用缓冲容量（cap≥1）或 vm 后端"
+                            .into(),
+                    ));
+                }
+                if st.buf.len() >= st.cap {
+                    return Err(Flow::Panic(format!(
+                        "Channel 已满（cap={}）：阻塞发送需并发调度，interp 顺序语义不支持；\
+                         请增大容量或使用 vm 后端",
+                        st.cap
+                    )));
+                }
+                st.buf.push_back(v);
+                return Ok(Value::Unit);
+            }
+            (Value::Channel(ch), "recv") => {
+                // 就绪路径：有值取值；关闭且取尽 → Err(ChannelClosed)
+                // 阻塞路径（空且未关闭）interp 报 Panic（vm 走自旋调度真实阻塞）
+                let mut st = ch.borrow_mut();
+                if let Some(v) = st.buf.pop_front() {
+                    return Ok(Value::result_ok(v));
+                }
+                if st.closed {
+                    return Ok(Value::result_err(Value::channel_closed()));
+                }
+                return Err(Flow::Panic(
+                    "Channel 为空：阻塞接收需并发调度，interp 顺序语义不支持；\
+                     请先 send 后 recv、加 `case _` 兜底臂，或使用 vm 后端"
+                        .into(),
+                ));
+            }
+            (Value::Channel(ch), "close") => {
+                ch.borrow_mut().closed = true;
+                return Ok(Value::Unit);
+            }
+            (Value::Mutex(st), "lock") => {
+                // 决策 #13：interp 顺序语义无竞争——空闲即占用；
+                // 已被持有（本上下文）→ 自死锁 Panic（文案与 vm 一致）
+                if !pos.is_empty() || !named.is_empty() {
+                    return Err(Flow::Panic("lock 不接受实参".into()));
+                }
+                let mut s = st.borrow_mut();
+                if s.holder.is_some() {
+                    return Err(Flow::Panic("Mutex 重复加锁（自死锁）：锁已被持有且未释放".into()));
+                }
+                s.holder = Some(MutexHolder::Main);
+                return Ok(Value::MutexGuard(st.clone()));
+            }
+            (Value::MutexGuard(st), "unlock") => {
+                if !pos.is_empty() || !named.is_empty() {
+                    return Err(Flow::Panic("unlock 不接受实参".into()));
+                }
+                let mut s = st.borrow_mut();
+                if s.holder.is_none() {
+                    return Err(Flow::Panic("Mutex 未加锁：unlock 无可释放的锁".into()));
+                }
+                s.holder = None;
                 return Ok(Value::Unit);
             }
             (Value::HttpServer(s), m @ ("get" | "post" | "put" | "delete")) => {
@@ -2189,10 +2387,13 @@ impl Interp {
         }
     }
 
-    /// handler 返回值 → HTTP 响应文本（json.stringify；不可序列化值——如裸 Status
-    /// 变体——收敛为 {"error": "<display>"}，不终止服务器）
+    /// handler 返回值 → HTTP 响应文本：struct → JSON 对象（字段按名称序，
+    /// FastAPI 等价体验：handler 直接返回 struct；不改 json.stringify 的 JsonValue 契约）；
+    /// 其余按 json_stringify，不可序列化值（如裸 Status 变体）收敛为 {"error": "<display>"}
     fn http_json_response(&mut self, code: u16, v: &Value) -> Eval {
-        let body = match json_stringify(v) {
+        let body = match struct_to_json_map(v)
+            .and_then(|j| json_stringify(&j))
+        {
             Ok(Value::Str(s)) => s,
             _ => json_error_body(&display(v)),
         };
@@ -3066,6 +3267,103 @@ fn quote_into(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+/// HTTP 响应值预处理：struct → Map（递归，含 List / Option / 字段内嵌套 struct），
+/// 其余值原样透传。pub 导出供 vm 复用（vm http server 未实现，暂 interp 专用）。
+/// 字段序：HashMap 无序 → 转 BTreeMap 后按字段名称序输出（诚实标注，非声明序）。
+pub fn struct_to_json_map(v: &Value) -> Result<Value, String> {
+    match v {
+        Value::Struct(_, fields) => {
+            let mut m = std::collections::BTreeMap::new();
+            for (k, val) in fields.borrow().iter() {
+                m.insert(k.clone(), struct_to_json_map(val)?);
+            }
+            Ok(Value::Map(Rc::new(RefCell::new(m))))
+        }
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.borrow().len());
+            for it in items.borrow().iter() {
+                out.push(struct_to_json_map(it)?);
+            }
+            Ok(Value::List(Rc::new(RefCell::new(out))))
+        }
+        Value::EnumVariant { enum_name, variant, payload } if enum_name == "Option" => {
+            Ok(Value::EnumVariant {
+                enum_name: enum_name.clone(),
+                variant: variant.clone(),
+                payload: payload
+                    .iter()
+                    .map(struct_to_json_map)
+                    .collect::<Result<_, _>>()?,
+            })
+        }
+        _ => Ok(v.clone()),
+    }
+}
+
+/// 接收者值 → std.dyi 契约类名（None = 无契约内建，如 Map：维持仅位置实参）
+fn std_class_of(v: &Value) -> Option<&'static str> {
+    match v {
+        Value::Str(_) => Some("String"),
+        Value::List(_) => Some("List"),
+        Value::Task(_) => Some("Task"),
+        Value::Channel(_) => Some("Channel"),
+        Value::Semaphore(_) => Some("Semaphore"),
+        Value::Permit => Some("Permit"),
+        Value::Mutex(_) => Some("Mutex"),
+        Value::MutexGuard(_) => Some("MutexGuard"),
+        Value::HttpServer(_) => Some("Server"),
+        Value::HttpResponse(_) => Some("Response"),
+        _ => None,
+    }
+}
+
+/// 内建方法命名实参 → 位置实参重绑定（按 std.dyi 契约形参名对位）。
+/// 返回 None = 接收者/方法无契约（调用方维持「{name} 不支持命名实参」）；
+/// Some(Ok(pos)) = 合并后的位置实参序列（按契约形参序，named 已消费）；
+/// Some(Err(msg)) = 对位错误（未知名 / 重复提供 / 个数不符）。
+/// VM 复用同一实现（dyad_interp::rebind_builtin_named），保证双后端语义一致。
+pub fn rebind_builtin_named(
+    recv: &Value,
+    name: &str,
+    pos: Vec<Value>,
+    named: &[(String, Value)],
+) -> Option<Result<Vec<Value>, String>> {
+    let cls = std_class_of(recv)?;
+    let f = dyad_syntax::dyi::DyiRegistry::stdlib().class_method(cls, name)?;
+    let names: Vec<&str> = f.params[f.params.len() - f.arity()..]
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    let n = names.len();
+    if pos.len() + named.len() != n {
+        return Some(Err(format!(
+            "{name} 实参个数不符：契约需 {n} 个（{}），得到 {} 位置 + {} 命名",
+            names.join(", "),
+            pos.len(),
+            named.len()
+        )));
+    }
+    let mut slots: Vec<Option<Value>> = (0..n).map(|_| None).collect();
+    for (i, v) in pos.into_iter().enumerate() {
+        slots[i] = Some(v);
+    }
+    for (k, v) in named {
+        match names.iter().position(|p| *p == k) {
+            None => {
+                return Some(Err(format!(
+                    "{name} 无命名实参 `{k}`（契约形参：{}）",
+                    names.join(", ")
+                )))
+            }
+            Some(idx) if slots[idx].is_some() => {
+                return Some(Err(format!("{name} 参数 `{k}` 重复提供")))
+            }
+            Some(idx) => slots[idx] = Some(v.clone()),
+        }
+    }
+    Some(Ok(slots.into_iter().map(|s| s.unwrap()).collect()))
 }
 
 /// csv.read：读 CSV 文件解析为行记录（首行表头 → List[Map[String,String]]）。

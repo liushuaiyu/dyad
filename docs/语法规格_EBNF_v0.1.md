@@ -28,22 +28,25 @@ DOC_COMMENT  = "##" 非换行字符* ;        文档注释，附着于紧随其�
                                             （仅允许空行间隔；进 LSP 与 AI 导出）
 ```
 
-### 1.3 保留字（22 个 + 保留命名空间）
+### 1.3 保留字（23 个 + 保留命名空间）
 
 ```
 keyword = "use" | "struct" | "must" | "enum" | "impl" | "fn" | "self"
         | "let" | "mut" | "guard" | "else" | "if" | "return" | "match"
-        | "case" | "in" | "and" | "or" | "as" | "defer" | "spawn" | "for" ;
+        | "case" | "in" | "and" | "or" | "as" | "defer" | "spawn" | "for"
+        | "select" ;
 ```
 
 > v0.1.1 修订：`for` 原漏列（§6 for_stmt 需要），补入。
+> v0.1.2 修订（示例 4 / 决策 #12）：补入 `select`（§10.8 select 语句，共 23 个）。
 
 | 附加保留 | 说明 |
 |----------|------|
 | `py` | `use` 路径首段保留命名空间，专指 Python FFI（决策 #16） |
 | `_` | 通配模式，不可作绑定名 |
 
-**标准预导入名**（非保留字，但同文件内不可遮蔽）：`Ok Err None true false Int Float Bool String Duration List Map Task JoinError Channel Semaphore Result Option` 及 `zip exit log env fs csv json`。
+**标准预导入名**（非保留字，但同文件内不可遮蔽）：`Ok Err None true false Int Float Bool String Duration List Map Task JoinError Channel Semaphore Mutex MutexGuard Result Option TaskStatus` 及 `zip exit log env fs csv json concurrent`。
+> v0.2 补入（决策 #13/#15）：`Mutex MutexGuard`（并发锁原语）、`TaskStatus`（任务状态内建枚举）、`concurrent`（任务树观测命名空间，`concurrent.dump()`）。
 
 ### 1.4 标识符
 
@@ -109,7 +112,10 @@ param      = "self"                        (* impl 方法首参，隐式类型 *
            | IDENT ":" type [ "must" constraint { "," constraint } ] [ "=" expr ] ;
            (* 参数 must 续接逗号仅按约束形态识别（Ident"(" 或 Ident"."），
               否则 ',' 视为参数分隔符；多约束与下一参数共存时建议换行或单约束 *)
-type_params= "[" IDENT { "," IDENT } "]" ; (* 泛型界（where/must bound）为待定项，v0.1 不解析 *)
+type_params= "[" IDENT { "," IDENT } "]" ; (* 泛型界（where/must bound）为待定项，v0.1 不解析；
+                                              决策 #9 定案（2026-11-23）：无界泛型是 v0.x 正式答案，
+                                              用户 fn/impl 方法 type_params 完全支持（调用点实例化），
+                                              界语法等 trait 系统出现再走 RFC *)
 ```
 
 **语义注记**：v0.1 不允许嵌套具名函数；模块级 `fn` 是唯一具名函数形式。
@@ -129,7 +135,14 @@ tuple_or_group = "(" type ")" | "(" type "," type { "," type } ")" [","] ;
 fn_type     = "fn" "(" [ type { "," type } ] ")" [ "->" type ] ;   (* fn() -> Result[T, E] *)
 ```
 
-内建泛型：`Result[T, E]`（错误处理）、`List[T]`、`Map[K, V]`、`Task[T, E]`、`JoinError[E]`、`Channel[T]`、`Semaphore`、`Mutex[T]`（API 待定）。
+内建泛型：`Result[T, E]`（错误处理）、`List[T]`、`Map[K, V]`、`Task[T, E]`、`JoinError[E]`、`Channel[T]`、`Semaphore`、`Mutex[T]`（决策 #13 定案：guard 模式）；用户 fn/impl 方法泛型参数无界（决策 #9 定案）。
+
+**Mutex 语义**（决策 #13，2026-11-23 定案）：
+- `Mutex(v) -> Mutex[T]` 构造；`m.lock() -> MutexGuard[T]`（guard 持有锁）；`g.v` 直取内值（只读快照字段，可变内值经引用类型底层共享）；`g.unlock()` 成对释放（推荐 `defer g.unlock()`）
+- 自死锁（同任务重复 lock）→ Panic「Mutex 重复加锁（自死锁）」；全局死锁（停车后无可运行任务）→ Panic「Mutex 加锁死锁」
+- vm/native（绿色线程）：lock 被占 → 任务停车进入 mutex waiting 表，unlock 唤醒；interp 顺序语义：lock 立即成功，双 lock 自死锁 Panic
+
+**TaskStatus 内建枚举**（决策 #15，2026-11-23 定案）：`Running Blocked Done Failed Cancelled` 五个无载荷变体，参与 match 穷尽性检查与变体模式/表达式；`task.status()` 查询任务状态，`concurrent.dump()` 返回任务树文本渲染（AI Agent 并发诊断主场景）。
 
 ---
 
@@ -154,7 +167,7 @@ literal_pat     = INT_LIT | FLOAT_LIT | STRING | "true" | "false" ;
 block       = ":" NEWLINE INDENT { stmt } DEDENT ;
 
 stmt        = let_stmt | guard_stmt | if_stmt | for_stmt | return_stmt
-            | defer_stmt | assign_stmt | expr_stmt ;
+            | defer_stmt | assign_stmt | select_stmt | expr_stmt ;
 
 let_stmt    = "let" [ "mut" ] pattern [ ":" type ] "=" expr ;
             (* mut 显式可变（决策 #21）；v0.1.1 修订：补充可选类型标注，
@@ -167,7 +180,20 @@ defer_stmt  = "defer" expr ;                            (* 作用域退出 LIFO 
 assign_stmt = lvalue ( "=" | "+=" | "-=" | "*=" | "/=" ) expr ;   (* 复合赋值仅数值类型（决策 #35） *)
 lvalue      = path ;                                     (* v0.1：仅具名绑定与字段链 *)
 expr_stmt   = expr ;
+select_stmt = "select" ":" NEWLINE INDENT { select_arm } DEDENT ;
+            (* 多路就绪等待（示例 4 / 决策 #12，规格修订 #10 转正保留字） *)
+select_arm  = "case" [ IDENT "=" ] recv_or_join "=>" expr
+            | "case" [ IDENT "=" ] recv_or_join ":" block
+            | "case" "_" ( "=>" expr | ":" block ) ;
+recv_or_join = channel_value "." ( "recv" | "join" ) "(" ")" ;
 ```
+
+**select 语义**（示例 4 / 决策 #12）：
+- 臂操作仅限**无实参** `ch.recv()` / `task.join()` 方法调用（其他形态诊断 D0113）；`send` 不可作为臂操作
+- 绑定臂 `case r = ch.recv()` 绑定**完整 Result**（`Result[T, ChannelClosed]` / `Result[T, JoinError[E]]`——显式错误原则，臂体用 match 解包）
+- 任一臂就绪即执行其臂体（Channel 缓冲有值或已关闭 / 所 join 任务已收尾）；多臂同时就绪按书写顺序取第一个
+- `case _` 兜底臂：无就绪臂时立即执行（单臂至多一个）
+- 后端语义差异：interp 顺序语义下无就绪臂且无 default → Panic（提示阻塞语义仅 vm）；vm/native（绿色线程）下各臂接收者停车等待，全空且无 default → 死锁 Panic
 
 **guard 语义**（编译期强制）：
 - `guard expr` → expr 必须为 `Bool`
@@ -197,9 +223,13 @@ expr_stmt   = expr ;
 
 ```
 expr        = spawn_expr | closure | match_expr | or_expr ;
-spawn_expr  = "spawn" ( call_tail | closure ) ;
+spawn_expr  = "spawn" ( call_tail | closure )
+            | "spawn" "(" arg { "," arg } ")" ;
               (* call_tail = 紧随的调用表达式：spawn run_one(cfg, sem, p)
-                 参数在 spawn 时求值；等价于 spawn fn() { run_one(cfg, sem, p) } *)
+                 参数在 spawn 时求值；等价于 spawn fn() { run_one(cfg, sem, p) }
+                 括号形式（决策 #15，2026-11-23）：首实参须为无名位置参数（任务体），
+                 其余仅允许命名实参 `name: <String>`（任务树观测命名）；诊断 D0008
+                 校验首实参带名 / 非 name 具名 / name 重复；name 求值后注册到任务树 *)
 
 or_expr     = and_expr { "or" and_expr } ;
 and_expr    = cmp_expr { "and" cmp_expr } ;
@@ -266,6 +296,8 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 | 路由装配 | `AppState` 注入 / `{name}` 路径参数同名同型 / 默认值 → query / must struct → body，全部编译期检查 | 示例 1 |
 | FFI | `.dyi` 声明 `throws` → 调用返回 Result；未声明类型 → 不透明 `Py` + `.as[T]()` 运行期下转 | 示例 2 |
 | 值语义 | List/Map/Struct/闭包/Task 为引用语义（共享可变，RC 计数）；基本类型值拷贝；闭包捕获为 Rc 克隆；引用环 v0.x 泄漏（已知限制），周期收集器 Phase 4 前评估 | RFC-0003（决策 #6） |
+| `Mutex` | guard 模式：lock 成对 unlock；自死锁/全局死锁 → Panic；重复 unlock → Panic | 决策 #13 |
+| 任务观测 | `task.status()` / `concurrent.dump()` 只读，不改变调度与 join 语义；spawn 命名 `spawn(f, name: "…")` 括号形态校验 D0008 | 决策 #15 |
 
 ---
 
@@ -273,7 +305,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 
 **永久禁止**（定位声明主张 #3）：宏、装饰器/属性语法、运算符重载、隐式类型转换、隐式控制流、`import *`、一行多语句。
 
-**暂缓未定**（出现即报"尚未支持"编译错误）：`while`、`Map`/`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句）、自定义 trait 定义、`not`/位运算、`select`、字符串格式化插值 `{x:.2f}`。
+**暂缓未定**（出现即报"尚未支持"编译错误）：`while`、`Map`/`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句——决策 #9 定案：无界泛型为 v0.x 正式答案，界语法等 trait 系统 RFC）、自定义 trait 定义、`not`/位运算、字符串格式化插值 `{x:.2f}`。
 
 ---
 
@@ -285,12 +317,12 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 4. `must` 约束 std 函数清单与自定义约束
 5. ~~`.dyi` 接口文件语法规格、stub 缓存与版本锁定~~ **已销号**：v0 语法定稿见《接口文件_dyi_v0.md》（stub 缓存与版本锁定延后到 v0.2）
 6. 大数组零拷贝（buffer protocol / DLPack）
-7. `Mutex[T]` 借用语义（v0.2，先 Channel）
-8. `Channel[T]` 与 `select`（示例 4）
+7. ~~`Mutex[T]` 借用语义（v0.2，先 Channel）~~ **已销号**（2026-11-23，决策 #13）：guard 模式定案——`Mutex(v)`/`lock()`→MutexGuard/`.v` 内值/`unlock()` 成对，自死锁与全局死锁均 Panic；语义见 §4 Mutex 语义，标准库契约见《标准库_v1.md》§5.2
+8. ~~`Channel[T]` 与 `select`（示例 4）~~ **已销号**（2026-11-23，决策 #12）：语法见 §6 select_stmt，标准库契约见《标准库_v1.md》§5.1
 9. 尾闭包糖
-10. 泛型界语法（`T must Comparable`）
+10. ~~泛型界语法（`T must Comparable`）~~ **已销号**（2026-11-23，决策 #9）：**无界定案**——无界泛型是 v0.x 正式答案（用户 fn/impl 方法 type_params 已完全支持，调用点实例化）；界语法等 trait 系统出现再走 RFC
 11. `Semaphore.acquire` 取消感知
-12. 任务树观测 API（AI Agent 并发诊断）
+12. ~~任务树观测 API（AI Agent 并发诊断）~~ **已销号**（2026-11-23，决策 #15）：最小诊断面定案——spawn 命名（§7.2 括号形式）、`task.status() -> TaskStatus` 内建枚举（§4）、`concurrent.dump()` 任务树文本渲染；标准库契约见《标准库_v1.md》§5.3
 13. 元组 vs 小 struct 的边界（>3 字段强制 struct？）
 
 ---
@@ -314,3 +346,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 | 7 | 新增 `use py.<模块> [as 别名]`（v0.1.2，FFI）：`.dyi` 接口文件语法见《接口文件_dyi_v0.md》，诊断码 D0111 | PyO3 FFI 落地（决策 #10 销号、#16~#19） |
 | 8 | §8 补「值语义」行：RC 引用语义定案（决策 #6，RFC-0003 方案 C） | Phase 3 内存管理路线定案，现有实现语义不变 |
 | 9 | 字符串转义语义定案（v0.2，2026-11-20）：`\"` → `"`、`\\` → `\`、`{{` → `{`、`}}` → `}`；空插值 `{}` 报 D0013 并提示转义写法；AST 存反转义后文本，`dyad fmt` 写回时重新转义 | 标准库 json 落地前置：源码内嵌 JSON 必需（原语义 `\"` 保留反斜杠且 `{` 必被当插值起点，无法表达字面花括号）；转义在 parser 层统一处理，interp/vm/compiler/wasm 四后端自动一致 |
+| 10 | §1.3 补入保留字 `select`（共 23 个）；§6 新增 select_stmt（多路就绪等待） | 示例 4 落地（决策 #12 销号）：Channel[T] 缓冲/rendezvous 双模式 + select（recv/join/default 臂），新诊断码 D0113 |
+| 11 | §7.2 spawn 新增括号形式 `spawn(expr, name: <String>)`（首实参无名位置参数，其余仅 name= 具名，D0008 校验）；§1.3 预导入名补入 `Mutex MutexGuard TaskStatus concurrent`；§4 新增 Mutex 语义与 TaskStatus 内建枚举；§8 补 Mutex/任务观测两行；§10 #7/#10/#12 销号 | 并发面 v0.2 收口（决策 #13/#15 销号）：Mutex guard 模式 + 任务树观测（AI Agent 并发诊断），SpawnName 指令四端接线 |
+| 12 | §3 type_params 注记决策 #9 定案：无界泛型为 v0.x 正式答案，用户 fn/impl 方法泛型完全支持（gen_scopes 作用域 + 调用点 instantiate） | 决策 #9 销号：checker 补齐用户 fn 泛型实例化地基，界语法推迟至 trait 系统 RFC |
+| 13 | 词法层新增 `#` 行注释旁路表（`lex_tracked()`，`##` 文档注释不变仍走 token 流）；fmt 按语句/item 首行锚点插回：全行注释原缩进复原、行尾注释附回首行；UseDecl/ImplDef 补 span 作 item 锚点。语义零变化——注释仍非语法成分 | Phase 2 遗留销号（fmt 注释保留）；诊断码表同期新增 Severity::Hint，D0110 spawn 未 join 提示落地 |

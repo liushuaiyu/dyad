@@ -1,0 +1,34 @@
+struct Work:
+    id: Int
+    tag: String
+
+## 生产者：逐条送入工作项，送完关闭通道
+fn produce(ch: Channel[Work], n: Int):
+    for i in 0..n:
+        ch.send(Work(id: i, tag: "w-{i}"))
+    ch.close()
+
+fn main():
+    let ch = Channel(8)
+    let t = spawn produce(ch, 3)
+    match t.join():
+        case Ok(_) => log.info("producer done")
+        case Err(e) => log.info("producer err: {e}")
+    let mut got = 0
+    for i in 0..3:
+        select:
+            case r = ch.recv():
+                match r:
+                    case Ok(w):
+                        got += 1
+                        log.info("got {w.id}: {w.tag}")
+                    case Err(_):
+                        log.info("closed early")
+            case _ => log.info("nothing ready")
+    log.info("consumed {got}")
+    select:
+        case r = ch.recv():
+            match r:
+                case Ok(w) => log.info("late {w.id}")
+                case Err(_) => log.info("channel closed")
+        case _ => log.info("nothing ready")

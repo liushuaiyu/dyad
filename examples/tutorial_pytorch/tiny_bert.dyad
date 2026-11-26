@@ -1,0 +1,89 @@
+# tiny_bert.dyad ─ 手把手教程：torch.load → tokenize → forward 全链路（真实 torch）
+# 前置：python3 prep.py（产出 tiny_bert.pt / tiny_tok/ / input.csv）
+# 运行：dyad run tiny_bert.dyad
+# 管线：CSV 输入 → AutoTokenizer 编码 → 极小 BERT forward → top-1 类别 + 置信度
+use std.fs
+
+use std.csv
+
+use std.log
+
+use py.torch as torch
+
+use py.transformers as transformers
+
+# ── 配置：类型即规约 ─────────────────────────────────────────
+struct Config:
+    model_path: String must fs.exists
+    tokenizer_dir: String must fs.exists
+    batch_size: Int must range(1..=256)
+
+struct Label:
+    text: String
+    id: Int must range(0..)
+    score: Float must range(0.0..=1.0)
+
+# ── 错误：自家错误收敛 + 包裹 Python 异常 ─────────────────────
+enum PipelineError:
+    BadData(String)
+    Py(PyError)
+
+# PyError 为运行时内建类型
+impl From[PyError] for PipelineError:
+    fn from(e: PyError) -> PipelineError:
+        return PipelineError.Py(e)
+
+impl PipelineError:
+    fn message(self) -> String:
+        return match self:
+            case BadData(m) => "bad data: {m}"
+            case Py(e) => "python: {e}"
+
+# ── FFI 调用层 ───────────────────────────────────────────────
+## tokenizer 编码。命名参数原样透传为 Python kwargs。
+fn tokenize(tok: Py, texts: List[String]) -> Result[(Tensor, Tensor), PipelineError]:
+    let enc = tok(texts, padding: true, truncation: true, return_tensors: "pt")?
+    guard let ids = enc["input_ids"].as[Tensor]() else: # Py 句柄显式下转
+        return Err(PipelineError.BadData("output 'input_ids' missing"))
+    guard let mask = enc["attention_mask"].as[Tensor]() else:
+        return Err(PipelineError.BadData("output 'attention_mask' missing"))
+    return Ok((ids, mask))
+
+## 推理一批。HF forward 返回 dict 形态输出，取 ["logits"]；argmax 走 tolist（List[Int]）；
+## 置信度逐行 max().item()（Float）。
+fn classify(model: Py, ids: Tensor, mask: Tensor) -> Result[(List[Int], List[Float]), PipelineError]:
+    let out = model(input_ids: ids, attention_mask: mask)? # forward
+    guard let logits = out["logits"].as[Tensor]() else:
+        return Err(PipelineError.BadData("output 'logits' missing"))
+    let probs = logits.softmax(dim: -1)?
+    let top = probs.argmax(dim: -1)?.cpu().tolist()? # List[Int]
+    let mut scores: List[Float] = []
+    for i in 0..top.len():
+        scores.push(probs[i].max()?.item()?) # 第 i 行最大概率
+    return Ok((top, scores))
+
+# ── 管线主体 ─────────────────────────────────────────────────
+fn run_pipeline(cfg: Config, input_path: String) -> Result[List[Label], PipelineError]:
+    let model = torch.load(cfg.model_path, map_location: "cpu", weights_only: false)?
+    model.eval()
+    let tok = transformers.AutoTokenizer.from_pretrained(cfg.tokenizer_dir)?
+    let rows = csv.read(input_path)? # List[Map[String, String]]，本地无 FFI
+    guard rows.len() > 0 else:
+        return Err(PipelineError.BadData("empty input: {input_path}"))
+    let mut out: List[Label] = []
+    for batch in rows.chunks(cfg.batch_size):
+        let mut texts: List[String] = []
+        for row in batch:
+            texts.push(row["text"])
+        let (ids, mask) = tokenize(tok, texts)? # 元组解构
+        let (top, scores) = classify(model, ids, mask)?
+        for i in 0..top.len():
+            out.push(Label(text: texts[i], id: top[i], score: scores[i]))
+    return Ok(out)
+
+fn main() -> Result[Int, PipelineError]:
+    let cfg = Config(model_path: "tiny_bert.pt", tokenizer_dir: "tiny_tok", batch_size: 2)
+    let labels = run_pipeline(cfg, "input.csv")?
+    for lb in labels:
+        log.info("\"{lb.text}\" → 类别 {lb.id}（置信度 {lb.score}）")
+    return Ok(labels.len())

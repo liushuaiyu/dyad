@@ -20,11 +20,11 @@
 //! （struct/enum/闭包/方法调用/列表/元组/range 迭代/字符串插值/字段访问/
 //! 下标/Cmp）。
 //!
-//! 调用混合模式：wasm 函数体内的 Call/CallIndirect/CallMethod 走 helper
-//! （h_call/h_call_value/h_call_method）→ call_buf 经 `rt.fptrs` 进入
-//! driver 注册的 shim → 被调函数（含递归/闭包）整体交 VM 解释执行
-//! （exec_frame_now）。被调帧由 VM 自管（defer/spawn/参数 must 语义零
-//! 分叉），线性内存无需调用栈区。
+//! 调用混合模式：Call 静态直调 wasm 化（`call $dyad_fn_{code}`，见 Call
+//! lowering）；CallIndirect（h_call_value）/CallMethod（h_call_method）走
+//! helper → call_buf 经 `rt.fptrs` 进入 driver 注册的 shim → **重入 wasm**
+//! （locals 整块拷进线性内存帧栈 → `$dyad_fn_{cur_idx}`，被调函数体全程 wasm
+//! 执行，附录 D ter）；内建仍交 VM 执行。被调帧 defer/参数 must 语义零分叉。
 //!
 //! 第 3 步桥接（defer/spawn/py FFI）：RegisterDefer → h_register_defer
 //! （rt.defer_stack，fb 地址标识帧归属）；正常返回路径 defer 展开已内联在
@@ -39,9 +39,9 @@
 use std::rc::Rc;
 
 use wasm_encoder::{
-    BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
-    Instruction as I, MemArg, MemArgTarget, MemorySection, MemoryType, Module, TypeSection,
-    ValType,
+    BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection,
+    ImportSection, Instruction as I, MemArg, MemArgTarget, MemorySection,
+    MemoryType, Module, TypeSection, ValType,
 };
 
 use dyad_compiler::{CodeObj, CompiledProgram, Const, Instr};
@@ -53,11 +53,51 @@ const CHUNKS: usize = VSZ as usize / 8;
 
 /// pc 局部下标（重入分发用；Function locals 见 emit_fn）
 const PC_LOCAL: u32 = 4;
+/// status 暂存局部（直调返回分派用）
+const ST_LOCAL: u32 = 5;
+/// 被调帧基址局部（直调帧栈 bump 用，i32）
+const FBC_LOCAL: u32 = 6;
+/// 帧栈指针写入值暂存局部（store_frame_sp 的 i32.store 需 address 先压、
+/// value 后压——值必须经 local 中转，见 store_frame_sp）
+const TMP_LOCAL: u32 = 7;
+
+/// 直调帧栈区大小（线性内存预分配，不得 growth——growth 会搬移数据区使
+/// RtState.mem_base 悬空）。4MB ÷ 典型帧百字节级 ≈ 数千层递归深度；越界由
+/// 溢出守卫转 Panic（文案常量池尾部追加），不静默 trap
+const ARENA_BYTES: u32 = 4 * 1024 * 1024;
+
+/// 直调帧栈指针槽位（线性内存镜像区末尾 8 字节，i32；wasm 与 host shim 直读写）
+const META_BYTES: u32 = 8;
+
+/// 读帧栈指针槽位（镜像区末尾 i32.load）
+fn load_frame_sp(f: &mut Function, meta_off: u32) {
+    f.instruction(&I::I32Const(meta_off as i32));
+    f.instruction(&I::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
+    }));
+}
+
+/// 写帧栈指针槽位（值在 val_local 中 → 镜像区末尾 i32.store。
+/// i32.store 弹栈序 = 先 value 后 address，故 address 常量必须先压、
+/// value 经 local 后压——直排栈会把 meta_off 当值、fsp 当地址）
+fn store_frame_sp(f: &mut Function, meta_off: u32, val_local: u32) {
+    f.instruction(&I::I32Const(meta_off as i32));
+    f.instruction(&I::LocalGet(val_local));
+    f.instruction(&I::I32Store(MemArg {
+        offset: 0,
+        align: 2,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
+    }));
+}
 
 // ── helper wasm 侧元数据 ──
 
 /// 第 2/3 步用到的 helper（下标即 h::* 常量；顺序 = import 注册序 = 模块函数下标序）
-const USED: [usize; 43] = [
+const USED: [usize; 46] = [
     // 第 1 步 8 个
     h::BINOP,
     h::NEG,
@@ -77,8 +117,9 @@ const USED: [usize; 43] = [
     h::MAKE_RANGE,
     h::ITER_MAKE,
     h::ITER_NEXT,
-    // 调用（call_buf → fptrs shim → VM 混合执行）
-    h::CALL,
+    // 调用（CallIndirect/CallMethod 经 call_buf → fptrs shim → 重入 wasm 执行
+    // 被调函数体，附录 D ter；Call 已直调 wasm 化，h_call 不再 emit——见 Call
+    // lowering）
     h::CALL_VALUE,
     h::CALL_METHOD,
     // 复合值
@@ -105,8 +146,14 @@ const USED: [usize; 43] = [
     h::AS_PY,
     h::SPAWN_SEQ,
     h::SPAWN_CALL,
+    h::SPAWN_NAME,
     h::REGISTER_DEFER,
+    h::SELECT_POLL,
     h::ABORT_FRAME,
+    // Phase 3 生态：Call 直调（静态已知 code object → `call $dyad_fn`，
+    // host 侧 rt.ret/cur_idx 状态经此对 helper 保存恢复）
+    h::DIRECT_PRE,
+    h::DIRECT_POST,
 ];
 
 /// helper 真实参数个数（含 rt）——与 helpers.rs 各 `extern "C" fn` 定义逐一核对；
@@ -132,8 +179,10 @@ fn real_args(idx: usize) -> usize {
         | h::PUSH_PY
         | h::AS_PY
         | h::SPAWN_CALL
+        | h::SELECT_POLL
         | h::REGISTER_DEFER
-        | h::ABORT_FRAME => 4,
+        | h::ABORT_FRAME
+        | h::DIRECT_PRE => 4, // (fb, sp/dst_off, op/c)
         h::NEG
         | h::RET_FN
         | h::RET_ERR_FN
@@ -142,7 +191,9 @@ fn real_args(idx: usize) -> usize {
         | h::AND_JUMP
         | h::INDEX_GET
         | h::INDEX_SET
-        | h::SPAWN_SEQ => 3,
+        | h::SPAWN_SEQ
+        | h::SPAWN_NAME
+        | h::DIRECT_POST => 3,
         h::CALL_BUILTIN
         | h::MATCH_BARE
         | h::CALL
@@ -163,6 +214,25 @@ fn real_args(idx: usize) -> usize {
 
 // ── 产物 ──
 
+/// emit 期模块级上下文（emit_fn/emit_instr 直调 lowering 所需的跨函数信息）
+struct ModCtx<'a> {
+    /// prog.consts（PushConst lowering 用；溢出文案只追加在 Value 池尾部，
+    /// 不改变 Const 索引）
+    consts: &'a [Const],
+    /// 全部 code object（直调目标元数据：params/n_locals）
+    objs: &'a [CodeObj],
+    /// buf_sizes（直调被调帧字节大小，与 native arena 同源）
+    sizes: &'a [usize],
+    /// 直调帧栈区末界（溢出守卫比较值）
+    arena_end: u32,
+    /// 溢出文案常量下标（Value 池尾部追加项）
+    ovf_c: u32,
+    /// helper import 数（内部函数下标 = n_imports + code_idx）
+    n_imports: u32,
+    /// 帧栈指针槽位偏移（镜像区末尾）
+    meta_off: u32,
+}
+
 pub struct Emitted {
     pub wasm: Vec<u8>,
     /// 常量池镜像字节（线性内存 0 号区，80B/条——helper 侧 rt.consts 不变）
@@ -177,6 +247,11 @@ pub struct Emitted {
     /// 共享池（Rt 装配用；CallIndirect/CallMethod/CallPy/MakeStruct/StrBuild/
     /// MakeClosure 的 fields/闭包 captures/named 表）
     pub tables: Vec<Vec<u32>>,
+    /// 直调帧栈区末界（shim 重入 wasm 的溢出守卫比较值；wasm 侧 Call lowering
+    /// 用 ctx.arena_end，host 侧 shim 用本字段）
+    pub arena_end: u32,
+    /// 帧栈指针槽位偏移（镜像区末尾；run 前复位与 shim 读写共用）
+    pub meta_off: u32,
 }
 
 /// Value 位镜像字节（80B 原样拷贝——wasm 侧只按 tag 解释，永不解引用指针）
@@ -219,7 +294,7 @@ fn const_bits(c: &Const) -> (i64, i64) {
 
 /// 全量 emit：所有 code object → wasm 函数（第 2 步范围）
 pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
-    let consts: Vec<Value> = prog
+    let mut consts: Vec<Value> = prog
         .consts
         .iter()
         .map(|c| match c {
@@ -234,6 +309,10 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
 
     // 共享池 + tids（对齐 lower.rs：CallIndirect/CallMethod/MakeStruct/
     // StrBuild/MakeClosure 的表，跨 code object 去重）
+    // 直调帧栈溢出文案：Value 池尾部追加（Const 索引不受影响；镜像与
+    // rt.consts 均含此项——PANIC_C 经 rt.consts_ptr 读取）
+    let ovf_c = consts.len() as u32;
+    consts.push(Value::Str("调用栈溢出：wasm 直调帧区耗尽（递归过深）".into()));
     let mut tables: Vec<Vec<u32>> = Vec::new();
     let mut tids: Vec<Vec<Option<u32>>> = prog
         .code_objects
@@ -255,6 +334,14 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
                 Instr::MakeClosure { captures, .. } => {
                     Some(captures.iter().map(|&s| s as u32).collect())
                 }
+                // select 轮询（示例 4 / 决策 #12）：行 = [各臂接收者槽位…, has_default 标记]
+                Instr::SelectPoll { slots, has_default } => Some(
+                    slots
+                        .iter()
+                        .map(|&s| s as u32)
+                        .chain(std::iter::once(u32::from(*has_default)))
+                        .collect(),
+                ),
                 _ => None,
             };
             if let Some(t) = t {
@@ -296,14 +383,20 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
         funcs.function(0);
     }
 
-    // 内存段：镜像区 + 主帧缓冲（页 = 64KB）。调用帧在 VM 侧（混合模式），
-    // 线性内存无需调用栈区
+    // 内存段：镜像区 + 主帧缓冲 + 直调帧栈区（页 = 64KB）。直调（渐进 Call
+    // wasm 化）的被调帧在线性内存帧栈 bump 分配（$frame_sp = 线性内存 0 号区
+    // 8B 槽位，wasm 与 host shim 两侧直读写——wasmtime Global API 每次 ~50ns
+    // 的 store 屏障开销会吞掉 shim 重入的收益，故内存映射），递归天然 LIFO
+    // 安全；内存一次性预分配不得 growth（growth 搬移数据区 → Rt.fb 换算悬
+    // 空）。帧栈越界由溢出守卫转 Panic（见 Call lowering）
     let mirror_bytes = consts.len() as u32 * VSZ as u32;
     let main_idx = prog.main.ok_or("缺少 main() 入口函数")?;
     let sizes = dyad_native::lower::buf_sizes(prog);
     let main_buf = sizes[main_idx as usize] as u32 * VSZ as u32;
-    let fb_off = mirror_bytes;
-    let pages = ((fb_off + main_buf + 65535) / 65536).max(1);
+    let fb_off = mirror_bytes + META_BYTES;
+    let arena_base = fb_off + main_buf;
+    let arena_end = arena_base + ARENA_BYTES;
+    let pages = ((arena_end + 65535) / 65536).max(1);
     let mut mems = MemorySection::new();
     mems.memory(MemoryType {
         minimum: pages as u64,
@@ -325,9 +418,18 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
     }
 
     // 代码段
+    let ctx = ModCtx {
+        consts: &prog.consts,
+        objs: &prog.code_objects,
+        sizes: &sizes,
+        arena_end,
+        ovf_c,
+        n_imports: USED.len() as u32,
+        meta_off: mirror_bytes,
+    };
     let mut code = CodeSection::new();
     for (ci, obj) in prog.code_objects.iter().enumerate() {
-        code.function(&emit_fn(obj, &prog.consts, &tids[ci])?);
+        code.function(&emit_fn(obj, &ctx, &tids[ci])?);
     }
 
     let mut module = Module::new();
@@ -348,6 +450,8 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
         used_helpers: USED.to_vec(),
         consts,
         tables,
+        arena_end,
+        meta_off: mirror_bytes,
     })
 }
 
@@ -450,6 +554,15 @@ fn abort_return(f: &mut Function, sp: u32, status: i32) {
     call_helper(f, Some(sp), hidx(h::ABORT_FRAME), &[0]); // mark 占位（helper 不读）
     f.instruction(&I::Drop); // 恒返 0
     f.instruction(&I::I32Const(status));
+    f.instruction(&I::Return);
+}
+
+/// 动态 status 版 abort_return（直调返回分派用：status 在局部 st 中，2=Exit /
+/// 3=Panic 由被调 wasm 体返回值决定）
+fn abort_return_dyn(f: &mut Function, sp: u32, st: u32) {
+    call_helper(f, Some(sp), hidx(h::ABORT_FRAME), &[0]); // mark 占位（helper 不读）
+    f.instruction(&I::Drop); // 恒返 0
+    f.instruction(&I::LocalGet(st));
     f.instruction(&I::Return);
 }
 
@@ -666,8 +779,8 @@ fn gen_branch(
 // ── 单函数 emit ──
 
 /// 单个 code object → wasm 函数体（loop 重入块法骨架 + 逐指令 lowering；
-/// locals: [sp: i64, res: i64, res2: i64, pc: i32]）
-fn emit_fn(obj: &CodeObj, consts: &[Const], tids: &[Option<u32>]) -> Result<Function, String> {
+/// locals: [sp: i64, res: i64, res2: i64, pc: i32, st: i32, fbc: i32]）
+fn emit_fn(obj: &CodeObj, ctx: &ModCtx, tids: &[Option<u32>]) -> Result<Function, String> {
     if !matches!(obj.code.last(), Some(Instr::Ret | Instr::RetErr)) {
         return Err("wasm：code object 末尾缺少 Ret".into());
     }
@@ -675,6 +788,7 @@ fn emit_fn(obj: &CodeObj, consts: &[Const], tids: &[Option<u32>]) -> Result<Func
         (1, ValType::I64),
         (2, ValType::I64),
         (1, ValType::I32),
+        (3, ValType::I32),
     ]);
     let sp: u32 = 1; // local 0 = fb（参数）；1 = sp；2 = res；3 = res2；4 = pc
     let res: u32 = 2;
@@ -735,7 +849,7 @@ fn emit_fn(obj: &CodeObj, consts: &[Const], tids: &[Option<u32>]) -> Result<Func
         let t_end = targets.get(w + 1).map_or(len, |&x| x as usize);
         for p in t_start..t_end {
             emit_instr(
-                &mut f, obj, consts, tids, p, sp, res, res2, nest, &targets, binop_idx,
+                &mut f, obj, ctx, tids, p, sp, res, res2, nest, &targets, binop_idx,
             )?;
         }
         if w + 1 < targets.len() {
@@ -759,7 +873,7 @@ fn emit_fn(obj: &CodeObj, consts: &[Const], tids: &[Option<u32>]) -> Result<Func
 fn emit_instr(
     f: &mut Function,
     obj: &CodeObj,
-    consts: &[Const],
+    ctx: &ModCtx,
     tids: &[Option<u32>],
     p: usize,
     sp: u32,
@@ -769,6 +883,7 @@ fn emit_instr(
     targets: &[u32],
     binop_idx: u32,
 ) -> Result<(), String> {
+    let consts = ctx.consts;
     let instr = &obj.code[p];
     let tid_of = |i: usize| -> Result<u32, String> {
         tids[i].ok_or_else(|| format!("指令下标 {i} 缺共享池表（内部错误）"))
@@ -967,10 +1082,100 @@ fn emit_instr(
             f.instruction(&I::End);
         }
         Instr::Call { code, argc } => {
-            // 直接调用：h_call 做 arity 校验（文案对齐 VM）→ call_buf →
-            // fptrs shim → 被调函数 VM 解释执行（混合模式）
-            call_helper(f, Some(sp), hidx(h::CALL), &[*code as i64, *argc as i64]);
+            // 直调（渐进 Call wasm 化，Phase 3 生态）：静态已知 code object →
+            // 线性内存帧栈 bump 被调帧 + memory.copy 实参 + `call $dyad_fn_{code}`，
+            // 跳过 h_call → fptrs → shim → VM 解释的 host 往返。host 侧状态
+            // (rt.ret/rt.cur_idx) 由 h_direct_pre/post 保存恢复（wasm 无法算
+            // host 指针）。arity 由 checker 保证（D0101，编译期拦截与 h_call
+            // 运行时校验同源），不再运行时校验
+            let ci = *code as usize;
+            let callee = &ctx.objs[ci];
+            let size = ctx.sizes[ci] as u32 * VSZ as u32; // 被调帧字节（nlocals+栈峰值）
+            let np = callee.params.len() as u32;
+            let nl = callee.n_locals as u32;
+            // block $cont { block $ovf { 溢出守卫（帧栈越界 → Panic 文案）
+            //   …正常直调序列…; br 1 } 溢出落点: PANIC_C+protocol }
+            f.instruction(&I::Block(BlockType::Empty)); // $cont
+            f.instruction(&I::Block(BlockType::Empty)); // $ovf
+            load_frame_sp(f, ctx.meta_off);
+            f.instruction(&I::I32Const(size as i32));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::I32Const(ctx.arena_end as i32));
+            f.instruction(&I::I32GtU);
+            f.instruction(&I::BrIf(0)); // $frame_sp+size > 末界 → 溢出落点
+            // 帧 bump：fbc = $frame_sp；$frame_sp += size（bump 先行，fbc 由
+            // 重读定位，递归各层帧天然 LIFO 不重叠）
+            load_frame_sp(f, ctx.meta_off);
+            f.instruction(&I::LocalSet(FBC_LOCAL));
+            load_frame_sp(f, ctx.meta_off);
+            f.instruction(&I::I32Const(size as i32));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalSet(TMP_LOCAL));
+            store_frame_sp(f, ctx.meta_off, TMP_LOCAL);
+            // 局部槽清零 [np..nl)（零字节 = Unit，对齐 driver 主帧清零/VM 压帧
+            // Unit 初始化；参数段 [0..argc) 由 memory.copy 覆盖）
+            if nl > np {
+                f.instruction(&I::LocalGet(FBC_LOCAL));
+                f.instruction(&I::I32Const(np as i32 * VSZ as i32));
+                f.instruction(&I::I32Add);
+                f.instruction(&I::I32Const(0));
+                f.instruction(&I::I32Const((nl - np) as i32 * VSZ as i32));
+                f.instruction(&I::MemoryFill(0));
+            }
+            // 实参整块拷贝：caller 栈 [sp-argc*VSZ, sp) → 被调帧 [0, argc*VSZ)
+            // （bulk memory，栈序 [dst, src, len]）
+            f.instruction(&I::LocalGet(FBC_LOCAL)); // dst
+            f.instruction(&I::LocalGet(0)); // src = fb + (sp - argc*VSZ)
+            f.instruction(&I::LocalGet(sp));
+            f.instruction(&I::I32WrapI64);
+            f.instruction(&I::I32Const(-((*argc as i32) * VSZ as i32)));
+            f.instruction(&I::I32Add); // sp - argc*VSZ
+            f.instruction(&I::I32Add); // fb + (sp - argc*VSZ)
+            f.instruction(&I::I32Const(*argc as i32 * VSZ as i32)); // len
+            f.instruction(&I::MemoryCopy {
+                src_mem: 0,
+                dst_mem: 0,
+            });
+            bump_sp(f, sp, -(*argc as i64 * VSZ));
+            // host 状态前置：rt.ret = fb + sp（弹参后栈顶 = 返回值落点，经 sp
+            // 参数传递）、rt.cur_idx = 被调 code（h_ret 查 ret musts / join /
+            // Question From 收敛用，对齐 call_buf）
+            call_helper(f, Some(sp), hidx(h::DIRECT_PRE), &[*code as i64]);
+            // 被调 wasm 体（协议同 main：i32 fb → i32 status；0/1 = 返回值已
+            // 写 *rt.ret 落点 / 2 = Exit / 3 = Panic）
+            f.instruction(&I::LocalGet(FBC_LOCAL));
+            f.instruction(&I::Call(ctx.n_imports + *code));
+            f.instruction(&I::LocalSet(ST_LOCAL));
+            // 帧回收 + host 状态恢复（status 分派前统一做——Panic/Exit 传播
+            // 路径同样需要外层帧的 rt.ret/cur_idx 完好）
+            load_frame_sp(f, ctx.meta_off);
+            f.instruction(&I::I32Const(size as i32));
+            f.instruction(&I::I32Sub);
+            f.instruction(&I::LocalSet(TMP_LOCAL));
+            store_frame_sp(f, ctx.meta_off, TMP_LOCAL);
+            call_helper(f, Some(sp), hidx(h::DIRECT_POST), &[]);
+            // status 分派：0/1 = 返回值已在 dst=Dyn(0) → sp+VSZ；2/3 = abort
+            // 收尾传播（动态 status 版 abort_return）
+            f.instruction(&I::Block(BlockType::Empty)); // $done
+            f.instruction(&I::Block(BlockType::Empty)); // $ab
+            f.instruction(&I::LocalGet(ST_LOCAL));
+            f.instruction(&I::I32Const(2));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::BrIf(0));
+            f.instruction(&I::LocalGet(ST_LOCAL));
+            f.instruction(&I::I32Const(3));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::BrIf(0));
+            bump_sp(f, sp, VSZ); // 0/1：返回值压栈（已在弹参后的栈顶位置）
+            f.instruction(&I::Br(1)); // 完成 → 跳出 $done
+            f.instruction(&I::End); // $ab 收口 → abort 落点
+            abort_return_dyn(f, sp, ST_LOCAL);
+            f.instruction(&I::End); // $done 收口 → 正常继续
+            f.instruction(&I::Br(1)); // 正常完成 → 跳出 $cont（跳过溢出落点）
+            f.instruction(&I::End); // $ovf 收口 → 溢出落点
+            call_helper(f, Some(sp), hidx(h::PANIC_C), &[ctx.ovf_c as i64]);
             protocol(f, sp, res);
+            f.instruction(&I::End); // $cont
         }
         Instr::CallIndirect { argc, .. } => {
             let tid = tid_of(p)?;
@@ -1128,18 +1333,20 @@ fn emit_instr(
             protocol(f, sp, res);
         }
         Instr::Ret | Instr::RetErr => {
-            let hc = if matches!(instr, Instr::Ret) {
-                h::RET_FN
-            } else {
-                h::RET_ERR_FN
-            };
-            call_helper(f, Some(sp), hidx(hc), &[]);
-            // res == 0 → status 0；否则（-2/-3，对齐 native blk_panic）→ abort 收尾 status 3
+            // 对齐 native lower.rs（Ret/RetErr 统一走 h_ret 读栈顶 fb[sp-VSZ]）：
+            // RetErr 返回 status 1（err 侧边界，call_buf/直调分派对 0/1 同为
+            // 值语义「返回值已写 *rt.ret」）。注意不能用 h_ret_err——它读
+            // *rt.ret（仅服务 protocol -1「helper 已写 *rt.ret」的 blk_err
+            // 收尾，见 protocol()），栈式帧里 *rt.ret 是调用方落点槽，读到
+            // 的是残留垃圾
+            let ret_status = if matches!(instr, Instr::Ret) { 0 } else { 1 };
+            call_helper(f, Some(sp), hidx(h::RET_FN), &[]);
+            // res == 0 → status 0/1；否则（-2/-3，对齐 native blk_panic）→ abort 收尾 status 3
             f.instruction(&I::LocalSet(res));
             f.instruction(&I::LocalGet(res));
             f.instruction(&I::I64Eqz);
             f.instruction(&I::If(BlockType::Empty));
-            f.instruction(&I::I32Const(0));
+            f.instruction(&I::I32Const(ret_status));
             f.instruction(&I::Return);
             f.instruction(&I::Else);
             abort_return(f, sp, 3);
@@ -1186,9 +1393,21 @@ fn emit_instr(
             call_helper(f, Some(sp), hidx(h::SPAWN_SEQ), &[]);
             protocol(f, sp, res);
         }
+        Instr::SpawnName => {
+            // 决策 #15：栈顶 String → VM 命名槽位（下一个 spawn 消费，sp 不变）
+            call_helper(f, Some(sp), hidx(h::SPAWN_NAME), &[]);
+            protocol(f, sp, res);
+        }
         Instr::SpawnCall { argc } => {
             // 栈 callee + argc 实参 → 绿色线程任务（参数 spawn 点求值 + 校验）
             call_helper(f, Some(sp), hidx(h::SPAWN_CALL), &[*argc as i64]);
+            protocol(f, sp, res);
+        }
+        Instr::SelectPoll { .. } => {
+            // 示例 4 / 决策 #12：tid = tables 共享池下标（行见 tables 构建）→
+            // 探测就绪臂序压栈（无就绪自旋运行其他任务，对齐 vm step 语义）
+            let tid = tid_of(p)?;
+            call_helper(f, Some(sp), hidx(h::SELECT_POLL), &[tid as i64]);
             protocol(f, sp, res);
         }
         Instr::RegisterDefer(d) => {

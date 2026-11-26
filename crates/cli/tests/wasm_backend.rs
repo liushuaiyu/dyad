@@ -222,6 +222,37 @@ fn build_target_wasm_produces_loadable_artifact() {
     assert!(w.0.contains("fib=8"), "out = {}", w.0);
 }
 
+/// .dyi 按目标过滤（决策 #10 拍板：警告仍产出）：build --target wasm 遇
+/// `use py.*` 产出 .wasm 但提示产物依赖宿主 py import
+#[test]
+fn build_target_wasm_py_use_warns_but_produces() {
+    let d = tmp_dir().join("proj_wasm_py_build");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("dyad.toml"),
+        "[package]\nname = \"pyproj\"\nversion = \"0.1.0\"\nentry = \"main.dyad\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("main.dyad"),
+        "use py.torch as torch\n\nfn main() -> Int:\n    log.info(\"no py call\")\n    return 0\n",
+    )
+    .unwrap();
+
+    let out = Command::new(EXE)
+        .args(["build", d.to_str().unwrap(), "--target", "wasm"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr = {stderr}");
+    assert!(stdout.contains("警告"), "应提示 py 依赖：{stdout}");
+    assert!(stdout.contains("use py.torch"), "警告应点名模块：{stdout}");
+    assert!(stdout.contains("wasm 模块已产出"), "警告不得阻断产出：{stdout}");
+    assert!(d.join("main.wasm").exists(), "产物缺失：{stdout}");
+}
+
 /// `--target` 非 wasm 值拒绝；无 dyad.toml 目录拒绝
 #[test]
 fn build_target_wasm_usage_errors() {

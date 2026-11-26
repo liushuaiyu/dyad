@@ -191,6 +191,7 @@ pub fn to_lsp_diags(diags: &[Diagnostic], src: &str) -> Vec<lsp::Diagnostic> {
             let severity = match d.severity {
                 dyad_diagnostics::Severity::Error => lsp::DiagnosticSeverity::ERROR,
                 dyad_diagnostics::Severity::Warning => lsp::DiagnosticSeverity::WARNING,
+                dyad_diagnostics::Severity::Hint => lsp::DiagnosticSeverity::HINT,
             };
             let mut message = d.message.clone();
             if !d.hint.is_empty() {

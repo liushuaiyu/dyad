@@ -417,9 +417,19 @@ fn method_named_args_bind_by_signature() {
         "struct P:\n    x: Int\n\nimpl P:\n    fn delta(self, dx: Int, dy: Int) -> Int:\n        return dx * 10 + dy\n\nfn main():\n    let p = P(x: 0)\n    log.info(\"{p.delta(dx: 1)}\")\n",
     );
     assert!(r.err().unwrap().contains("参数 dy 缺少实参"));
-    // 内建方法带命名实参 → 报错（不静默丢名）
-    let r = run("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n");
-    assert!(r.err().unwrap().contains("push 不支持命名实参"));
+    // 内建方法命名实参：按 std.dyi 契约形参名对位（push(v)，2026-11-25 落地）
+    let (out, _) = run("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n    return xs.len()\n")
+        .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "2"));
+    // 未知名拒绝（契约形参为 v）
+    let r = run("fn main():\n    let xs = [1]\n    xs.push(w: 2)\n");
+    assert!(r.err().unwrap().contains("push 无命名实参 `w`"));
+    // 位置 + 命名混用对内建同样成立（chunks(n)：map 返回闭包调用的 List）
+    let (_, logs) = run(
+        "fn main():\n    let xs = [1, 2, 3, 4]\n    let gs = xs.chunks(n: 2)\n    log.info(\"{gs.len()}\")\n",
+    )
+    .unwrap();
+    assert_eq!(logs, vec!["[info] 2"]);
 }
 
 #[test]

@@ -86,6 +86,10 @@ pub fn buf_sizes(prog: &CompiledProgram) -> Vec<usize> {
                     }
                     Instr::CallPy { argc, names, .. } => 1 - (*argc as i64 + names.len() as i64),
                     Instr::CallBuiltin { argc, .. } | Instr::SpawnCall { argc } => 1 - *argc as i64,
+                    // spawn 任务命名：弹 String 入命名槽位（净弹 1）
+                    Instr::SpawnName => -1,
+                    // select 轮询：不消费栈，压就绪臂序 Int
+                    Instr::SelectPoll { .. } => 1,
                     Instr::MakeStruct { fields, .. } => 1 - fields.len() as i64,
                     Instr::MakeVariant { argc, .. } => 1 - *argc as i64,
                     Instr::StrBuild { n_interp, .. } => 1 - *n_interp as i64,
@@ -209,6 +213,12 @@ pub fn compile_all(prog: &Rc<CompiledProgram>) -> Result<Compiled, String> {
                 Instr::MakeStruct { fields, .. } => fields.clone(),
                 Instr::StrBuild { lits, .. } => lits.clone(),
                 Instr::MakeClosure { captures, .. } => captures.iter().map(|&s| s as u32).collect(),
+                // select 轮询（示例 4 / 决策 #12）：行 = [各臂接收者槽位…, has_default 标记]
+                Instr::SelectPoll { slots, has_default } => slots
+                    .iter()
+                    .map(|&s| s as u32)
+                    .chain(std::iter::once(u32::from(*has_default)))
+                    .collect(),
                 _ => continue,
             };
             let tid = match tables.iter().position(|x| *x == t) {
@@ -924,9 +934,25 @@ fn lower_fn(
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
+            Instr::SpawnName => {
+                // 决策 #15：栈顶 String → VM 命名槽位（sp 不变，槽位弃置）
+                let call = b.ins().call(helpers[h::SPAWN_NAME], &[rt_v, fbp, spv]);
+                let res = b.inst_results(call)[0];
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
+            }
             Instr::SpawnCall { argc } => {
                 let ac = b.ins().iconst(types::I64, *argc as i64);
                 let call = b.ins().call(helpers[h::SPAWN_CALL], &[rt_v, fbp, spv, ac]);
+                let res = b.inst_results(call)[0];
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
+            }
+            Instr::SelectPoll { .. } => {
+                // 示例 4 / 决策 #12：tid = tables 共享池下标（行见 tables 构建）
+                let tid = tids[i].expect("tables 构建遗漏 SelectPoll");
+                let tv = b.ins().iconst(types::I64, tid as i64);
+                let call = b
+                    .ins()
+                    .call(helpers[h::SELECT_POLL], &[rt_v, fbp, spv, tv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }

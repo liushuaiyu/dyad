@@ -34,6 +34,8 @@ pub enum Item {
 #[derive(Debug, Clone)]
 pub struct UseDecl {
     pub doc: Vec<String>,
+    /// use 关键字起始位置（fmt 注释锚点用）
+    pub span: Span,
     pub is_py: bool,
     pub path: Vec<String>,
     pub alias: Option<String>,
@@ -87,6 +89,8 @@ pub struct Variant {
 #[derive(Debug, Clone)]
 pub struct ImplDef {
     pub doc: Vec<String>,
+    /// impl 关键字起始位置（fmt 注释锚点用）
+    pub span: Span,
     pub target: ImplTarget,
     pub fns: Vec<FnDef>,
 }
@@ -166,7 +170,57 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    /// select 语句（示例 4 / 决策 #12）：多路就绪等待，任一臂就绪即执行其臂体
+    Select {
+        arms: Vec<SelectArm>,
+        span: Span,
+    },
     Expr(Expr, Span),
+}
+
+/// select 臂操作分解（示例 4 / 决策 #12，规格 §10.8）：
+/// `ch.recv()` / `task.join()` → (接收者表达式, 方法名)。
+/// 兼容两种解析形态：`Method{recv,...}` 与 `Call{callee: Path[接收者…, 方法名]}`
+/// （裸路径接收者的方法调用解析为两段路径 Call，如 `a.recv()`）
+pub fn select_op_parts(op: &Expr) -> Option<(Expr, String)> {
+    match op {
+        Expr::Method { recv, name, .. } => Some(((**recv).clone(), name.clone())),
+        Expr::Call { callee, .. } => match &**callee {
+            Expr::Path { segs, .. } if segs.len() >= 2 => Some((
+                Expr::Path {
+                    segs: segs[..segs.len() - 1].to_vec(),
+                    span: op.span(),
+                },
+                segs.last().unwrap().clone(),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// select 臂操作的无实参校验（recv()/join() 均不携带实参与显式实例化）
+pub fn select_op_no_args(op: &Expr) -> bool {
+    match op {
+        Expr::Method { args, type_args, .. } => args.is_empty() && type_args.is_empty(),
+        Expr::Call { args, .. } => args.is_empty(),
+        _ => false,
+    }
+}
+
+/// select 臂（规格 §10.8 / 决策 #12）：
+/// `case r = ch.recv() => ...`（绑定完整 Result）/ `case ch.recv() => ...`（不绑定）
+/// / `case _ => ...`（default 兜底，无就绪臂时立即执行）
+#[derive(Debug, Clone)]
+pub struct SelectArm {
+    /// 绑定名（`case r = ...`）；None = 不绑定；default 臂恒 None
+    pub bind: Option<String>,
+    /// 就绪操作：Channel.recv() / Task.join() 方法调用（default 臂为占位 None）
+    pub op: Option<Expr>,
+    /// `case _ =>` 兜底臂
+    pub default_: bool,
+    pub body: MatchBody,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -306,9 +360,11 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
-    /// spawn 调用 / spawn 闭包
+    /// spawn 调用 / spawn 闭包 / spawn 命名任务（决策 #15）
     Spawn {
         inner: Box<Expr>,
+        /// 可选任务名：spawn(f, name: "producer")；仅观测用途，不传入任务体
+        name: Option<Box<Expr>>,
         span: Span,
     },
     /// match 表达式臂内的 return（规格修订 #4）

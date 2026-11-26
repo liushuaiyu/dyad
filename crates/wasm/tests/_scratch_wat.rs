@@ -50,10 +50,16 @@ fn dump_artifact() {
 #[test]
 fn dump_minimal() {
     for src in [
-        "fn main() -> Int:\n    let mut total = 0\n    for i in 0..3:\n        total = total + i\n    log.info(\"{total}\")\n    return total\n",
+        "fn make_adder(n: Int):\n    return fn(x) { x + n }\n\nfn main() -> Int:\n    let add5 = make_adder(5)\n    return add5(37)\n",
     ] {
         let prog = dyad_syntax::parse(src).expect("解析失败");
-        let compiled = dyad_compiler::compile(&prog).expect("编译失败");
+        let compiled = std::rc::Rc::new(dyad_compiler::compile(&prog).expect("编译失败"));
+        let sizes = dyad_native::lower::buf_sizes(&compiled);
+        println!(
+            "sizes = {sizes:?}  prog.consts={} mirror=+1  main={:?}",
+            compiled.consts.len(),
+            compiled.main
+        );
         println!("════ 字节码 ════");
         for (ci, code) in compiled.code_objects.iter().enumerate() {
             println!("── code[{ci}] {} n_locals={} params={:?} captures={:?}",
@@ -64,7 +70,7 @@ fn dump_minimal() {
         }
         println!("main = {:?}", compiled.main);
         let emitted =
-            dyad_wasm::emit_module(&std::rc::Rc::new(compiled)).expect("emit 失败");
+            dyad_wasm::emit_module(&compiled).expect("emit 失败");
         let mut result = String::new();
         wasmprinter::Config::new()
             .print_offsets(true)
@@ -77,5 +83,6 @@ fn dump_minimal() {
         if let Err(e) = wasmtime::Module::new(&engine, &emitted.wasm) {
             println!("── validate err: {e:#}");
         }
+        run_wasm(src);
     }
 }

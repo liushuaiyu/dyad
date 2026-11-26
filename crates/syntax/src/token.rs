@@ -43,6 +43,8 @@ pub enum Tk {
     Spawn,
     /// for（v0.1.1 修订：规格 §1.3 原漏列，§6 for_stmt 需要）
     For,
+    /// select（示例 4 / 决策 #12：多路就绪等待语句；规格 §12 修订 #10 转正）
+    Select,
 
     // ── 标识符 ──
     Ident,

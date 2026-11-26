@@ -36,9 +36,42 @@ impl std::fmt::Display for LexError {
 
 pub type LexResult = Result<Vec<Token>, LexError>;
 
+/// 行注释旁路表条目（fmt 注释保留用；`##` 文档注释走 token 流不在此表）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    /// `#` 所在行（1 起始）
+    pub line: usize,
+    /// `#` 所在列（1 起始）
+    pub col: usize,
+    /// 行首缩进宽度（全行注释 = `#` 前空格数；行尾注释 = 0）
+    pub indent: usize,
+    /// 行尾注释（跟在代码后）而非独立注释行
+    pub trailing: bool,
+    /// 原文（含 `#` 前缀，不含换行）
+    pub text: String,
+}
+
+/// 词法结果 + 注释旁路表
+pub struct LexTracked {
+    pub tokens: Vec<Token>,
+    /// 源码顺序排列的行注释（每行至多一条）
+    pub comments: Vec<Comment>,
+}
+
 /// 词法分析入口
 pub fn lex(src: &str) -> LexResult {
-    Lexer::new(src).run()
+    let mut lx = Lexer::new(src);
+    lx.run()
+}
+
+/// 词法分析入口（附带注释旁路表）
+pub fn lex_tracked(src: &str) -> Result<LexTracked, LexError> {
+    let mut lx = Lexer::new(src);
+    let tokens = lx.run()?;
+    Ok(LexTracked {
+        tokens,
+        comments: std::mem::take(&mut lx.comments),
+    })
 }
 
 /// handle_bol 的分类结果
@@ -61,6 +94,7 @@ struct Lexer<'a> {
     at_bol: bool,
     eof: bool,
     out: Vec<Token>,
+    comments: Vec<Comment>,
 }
 
 impl<'a> Lexer<'a> {
@@ -75,6 +109,7 @@ impl<'a> Lexer<'a> {
             at_bol: true,
             eof: false,
             out: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -134,7 +169,7 @@ impl<'a> Lexer<'a> {
 
     // ── 主循环 ──────────────────────────────────────────────
 
-    fn run(mut self) -> LexResult {
+    fn run(&mut self) -> LexResult {
         loop {
             if self.at_bol && self.depth == 0 {
                 match self.handle_bol()? {
@@ -149,7 +184,7 @@ impl<'a> Lexer<'a> {
             }
         }
         self.finish()?;
-        Ok(self.out)
+        Ok(std::mem::take(&mut self.out))
     }
 
     /// 行首处理：测量缩进 / 跳过空行与注释 / 发射 INDENT-DEDENT
@@ -196,6 +231,16 @@ impl<'a> Lexer<'a> {
                 if doc {
                     let text = self.text_from(s);
                     self.emit(Tk::DocComment, text, l, c);
+                } else {
+                    // 行注释旁路表（fmt 注释保留用）
+                    let text = format!("#{}", self.text_from(s));
+                    self.comments.push(Comment {
+                        line: l,
+                        col: c,
+                        indent: w,
+                        trailing: false,
+                        text,
+                    });
                 }
                 if self.peek().is_some() {
                     self.bump_newline();
@@ -261,12 +306,22 @@ impl<'a> Lexer<'a> {
 
             // 行中注释（文档注释只在行首由 handle_bol 处理）
             b'#' => {
+                let s = self.i;
                 while let Some(ch) = self.peek() {
                     if ch == b'\n' || ch == b'\r' {
                         break;
                     }
                     self.bump();
                 }
+                // 行尾注释旁路表（fmt 注释保留用）
+                let text = self.text_from(s);
+                self.comments.push(Comment {
+                    line: start.0,
+                    col: start.1,
+                    indent: 0,
+                    trailing: true,
+                    text,
+                });
             }
 
             b'"' => self.string(start)?,
@@ -486,6 +541,7 @@ fn keyword(t: &str) -> Option<Tk> {
         "defer" => Tk::Defer,
         "spawn" => Tk::Spawn,
         "for" => Tk::For,
+        "select" => Tk::Select,
         _ => return None,
     })
 }

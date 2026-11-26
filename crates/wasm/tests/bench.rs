@@ -9,9 +9,11 @@
 //!   logs 每轮清空
 //! - 编译延迟 = WasmBackend::new 全程（emit + wasmtime JIT，判据②硬门槛 <100ms）
 //! - **加速比为软指标（RFC-0005 §5 定案）：只实测记录进 RFC 附录，不作回退判据**——
-//!   wasm 主场景是浏览器/边缘部署，与 vm 的比较口径受 host import 边界往返成本
-//!   支配（Call 混合模式经 wasm_fn_shim→VM 解释），非 lowering 质量问题；
-//!   与 RFC-0004 附录 B map_closure 的架构边界同理。本测试不断言 ≥3x。
+//!   wasm 主场景是浏览器/边缘部署，Call 已直调 wasm 化、闭包（CallIndirect）/
+//!   方法（CallMethod）经 shim 重入 wasm（Phase 3 生态，RFC-0005 附录 D bis/D ter）：
+//!   被调函数体全程 wasm 执行，残余 host 边界为一次绑定/分派往返 + 内建调用，
+//!   与 vm 的比较口径仍受此支配，非 lowering 质量问题；与 RFC-0004 附录 B
+//!   map_closure 的架构边界同理。本测试不断言 ≥3x。
 //!
 //! 手动执行（release 才有意义）：
 //!   cargo test --release -p dyad-wasm --test bench -- --ignored --nocapture
@@ -153,7 +155,8 @@ fn bench_wasm_vs_vm() {
     }
 
     println!(
-        "\n口径（RFC-0005 §5 定案）：加速比为软指标——wasm 混合模式 Call 经 wasm_fn_shim→VM 解释，\
-比较口径受 host import 边界往返成本支配，只实测记录进 RFC 附录，不作回退判据；编译延迟 <100ms 为判据②硬门槛。"
+        "\n口径（RFC-0005 §5 定案）：加速比为软指标——Call 已直调 wasm 化（附录 D bis）、\
+闭包/方法经 shim 重入 wasm（附录 D ter），残余 host 边界为一次绑定/分派往返 + 内建调用，\
+只实测记录进 RFC 附录，不作回退判据；编译延迟 <100ms 为判据②硬门槛。"
     );
 }

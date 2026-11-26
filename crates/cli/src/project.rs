@@ -352,13 +352,20 @@ pub fn cmd_publish(dir_arg: &str) -> Result<(), String> {
     }
     let dyi = dyad_syntax::dyi::registry_for_source(&entry);
     let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
-    if !tdiags.is_empty() {
+    if tdiags
+        .iter()
+        .any(|d| matches!(d.severity, dyad_diagnostics::Severity::Error))
+    {
         let out = tdiags
             .iter()
             .map(|d| d.render())
             .collect::<Vec<_>>()
             .join("\n");
         return Err(format!("E_PUBLISH: 类型检查未通过：\n{out}"));
+    }
+    // 仅提示级（如 D0110）不阻断发布
+    for d in &tdiags {
+        println!("{}", d.render());
     }
     // path 依赖不随包发布 → 提示
     for dep in &manifest.deps {

@@ -361,6 +361,53 @@ fn task_join_once_ok() {
     assert!(diags.is_empty(), "{diags:?}");
 }
 
+// ── spawn 未 join 提示（D0110，提示级不阻断）────────────────
+
+#[test]
+fn spawn_unjoined_hint() {
+    let ds = check_full("fn f():\n    let t = spawn 1\n");
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "D0110");
+    assert_eq!(ds[0].severity, dyad_diagnostics::Severity::Hint);
+    assert_eq!((ds[0].line, ds[0].col), (2, 5));
+}
+
+#[test]
+fn spawn_joined_no_hint() {
+    let (diags, _, _) = check_src("fn f():\n    let t = spawn 1\n    let a = t.join()\n");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn spawn_join_timeout_no_hint() {
+    let (diags, _, _) = check_src("fn f():\n    let t = spawn 1\n    let a = t.join_timeout(30s)\n");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn spawn_escaped_no_hint() {
+    // 别名/传参/返回/观察 = 逃逸，不提示
+    let (diags, _, _) = check_src("fn f():\n    let t = spawn 1\n    let u = t\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) = check_src("fn f():\n    let t = spawn 1\n    let s = t.status()\n");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn spawn_bare_no_hint() {
+    // 不绑定变量的 spawn：fire-and-forget，由结构化并发收尾
+    let (diags, _, _) = check_src("fn f():\n    spawn 1\n");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn spawn_rebind_single_hint_at_last_bind() {
+    let ds = check_full("fn f():\n    let t = spawn 1\n    t = spawn 2\n");
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "D0110");
+    assert_eq!(ds[0].line, 3);
+}
+
 // ── 诊断位置（AST span）────────────────────────────────────
 
 #[test]

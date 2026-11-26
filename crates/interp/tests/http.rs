@@ -43,9 +43,18 @@ struct NewUser:
     name: String
     age: Int must range(0..=150)
 
+struct User:
+    id: Int
+    name: String
+
 fn health() -> Result[Map[String, Int], String]:
     let m = json.parse(\"{{\\\"ok\\\": 1}}\")?
     return Ok(m)
+
+## struct 响应序列化（2026-11-25，FastAPI 等价体验）：handler 直接返回 struct
+## → JSON 对象（字段按名称序，HashMap 无序 → BTreeMap 稳定序）
+fn find_user(state: Counter, id: Int) -> Result[User, String]:
+    return Ok(User(id: id, name: \"u{id}\"))
 
 fn get_user(state: Counter, id: Int, verbose: Bool = false) -> Result[String, String]:
     if verbose:
@@ -64,6 +73,7 @@ fn main():
     s.get(\"/users/:id\", get_user)
     s.get(\"/gone\", gone)
     s.post(\"/users\", create_user)
+    s.get(\"/find/:id\", find_user)
     s.run()
 ";
 
@@ -71,7 +81,7 @@ fn main():
 fn http_server_end_to_end() {
     let prog = dyad_syntax::parse(SRC).expect("解析失败");
     let mut it = dyad_interp::Interp::new(&prog);
-    it.http_request_limit = Some(8);
+    it.http_request_limit = Some(9);
     let port_slot: Arc<AtomicU16> = it.http_bound_port.clone();
     let (tx, rx) = std::sync::mpsc::channel();
 
@@ -114,6 +124,7 @@ fn http_server_end_to_end() {
         ))
         .unwrap(); // 7: must range 失败 → 422
         tx.send(http_req(port, "PUT", "/users/3", None)).unwrap(); // 8: 方法不匹配 → 405
+        tx.send(http_req(port, "GET", "/find/3", None)).unwrap(); // 9: struct 响应 → JSON 对象
     });
 
     let outcome = it.run().expect("interp 运行失败");
@@ -124,7 +135,7 @@ fn http_server_end_to_end() {
     );
 
     let mut r = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..9 {
         r.push(rx.recv().unwrap());
     }
     assert_eq!(r[0], (200, "{\"ok\":1}".to_string()), "r0={:?}", r[0]);
@@ -145,4 +156,11 @@ fn http_server_end_to_end() {
     );
     assert!(r[6].0 == 422 && r[6].1.contains("must"), "r6={:?}", r[6]);
     assert_eq!(r[7].0, 405, "r7={:?}", r[7]);
+    // 9: struct 直接作为 handler 返回值 → JSON 对象（字段名称序）
+    assert_eq!(
+        r[8],
+        (200, "{\"id\":3,\"name\":\"u3\"}".to_string()),
+        "r8={:?}",
+        r[8]
+    );
 }
