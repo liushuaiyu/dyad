@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 语言定位与设计决策
+    url: https://github.com/<org>/dyad/blob/master/语言定位声明.md
+    about: 语言为什么长这样——定位声明与决策记录
+  - name: RFC 流程
+    url: https://github.com/<org>/dyad/blob/master/docs/RFC流程.md
+    about: 语言核心语义演进（语法/类型/并发/内存）走 RFC，不走 issue

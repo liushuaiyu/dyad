@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dyad — 面向 AI 验证回路的静态类型语言</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d;
+    --text: #e6edf3; --dim: #8b949e; --accent: #f78166; --link: #58a6ff;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: var(--bg); color: var(--text); font: 16px/1.7 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 0 24px; }
+  header { padding: 72px 0 48px; border-bottom: 1px solid var(--border); }
+  h1 { font-size: 44px; letter-spacing: 1px; }
+  h1 .k { color: var(--accent); }
+  .tagline { margin-top: 12px; font-size: 18px; color: var(--dim); max-width: 640px; }
+  .tags { margin-top: 20px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .tag { font: 13px var(--mono); border: 1px solid var(--border); border-radius: 999px; padding: 4px 14px; color: var(--dim); }
+  section { padding: 44px 0; border-bottom: 1px solid var(--border); }
+  h2 { font-size: 22px; margin-bottom: 20px; }
+  h2::before { content: "## "; color: var(--accent); }
+  pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 18px 20px; overflow-x: auto; font: 13.5px/1.6 var(--mono); }
+  code { font-family: var(--mono); }
+  p code, li code { background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; font-size: 13px; }
+  .c { color: var(--dim); }
+  .kw { color: #ff7b72; } .ty { color: #ffa657; } .st { color: #a5d6ff; } .fn { color: #d2a8ff; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 18px; }
+  .card h3 { font-size: 15px; margin-bottom: 8px; }
+  .card p { font-size: 13.5px; color: var(--dim); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td { padding: 9px 12px; border-bottom: 1px solid var(--border); }
+  td:first-child { white-space: nowrap; }
+  footer { padding: 32px 0 60px; color: var(--dim); font-size: 13.5px; }
+  .warn { background: var(--panel); border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; padding: 12px 18px; font-size: 13.5px; color: var(--dim); margin-top: 16px; }
+</style>
+</head>
+<body>
+
+<header class="wrap">
+  <h1><span class="k">Dyad</span></h1>
+  <p class="tagline">面向 AI 验证回路（HTTP API / 推理编排 / 并发任务）的静态类型语言。语法贴 Python，类型贴 TypeScript，错误用 <code>Result[T, E]</code> + <code>?</code>，契约用 <code>must</code>，并发用结构化绿色线程。</p>
+  <div class="tags">
+    <span class="tag">Rust 宿主</span><span class="tag">4 后端 interp/vm/native/wasm</span>
+    <span class="tag">结构化诊断 JSON</span><span class="tag">must 前后置契约</span><span class="tag">PyO3 FFI</span>
+  </div>
+</header>
+
+<section class="wrap">
+  <h2>五分钟上手</h2>
+  <pre><span class="c">$ git clone &lt;repo-url&gt; dyad &amp;&amp; cd dyad</span>
+<span class="c">$ cargo install --path crates/cli</span>
+<span class="c">$ dyad new hello_app &amp;&amp; dyad run hello_app</span>
+[info] hello from dyad</pre>
+  <pre><span class="c"># basics.dyad —— let 不可变 / 插值 / for 唯一循环 / Result + ?</span>
+<span class="kw">fn</span> <span class="fn">main</span>() -&gt; <span class="ty">Result</span>[<span class="ty">Int</span>, <span class="ty">String</span>]:
+    <span class="kw">let</span> xs = [<span class="st">"a"</span>, <span class="st">"b"</span>, <span class="st">"c"</span>]
+    <span class="kw">for</span> (i, s) <span class="kw">in</span> <span class="fn">zip</span>(<span class="fn">range</span>(0..3), xs):
+        log.info(<span class="st">"{i}: {s}"</span>)
+    <span class="kw">return</span> <span class="ty">Ok</span>(xs.len())</pre>
+</section>
+
+<section class="wrap">
+  <h2>核心特性</h2>
+  <div class="grid">
+    <div class="card"><h3>结构化诊断 → AI Agent</h3><p>每个错误带稳定码 / 位置 / 修复建议，<code>dyad check --json</code> 输出稳定信封——机器可读的修复回路是一等公民（定位主张 #1）。</p></div>
+    <div class="card"><h3>must 前后置契约</h3><p>参数级前置（调用点校验）、返回级后置、struct 字段级约束——HTTP body 校验失败直接 422 并指名字段。</p></div>
+    <div class="card"><h3>结构化绿色线程</h3><p>spawn/join/select/Mutex/Channel；任务必须被 join 或显式遗留，取消只在挂起点注入，panic 沿 join 传播——由编译器与运行时共同强制。</p></div>
+    <div class="card"><h3>Python 生态直调</h3><p><code>use py.torch as torch</code> 经 pyo3 进程内桥接；<code>.dyi</code> 接口文件提供静态检查，异常沿 <code>?</code> 传播原文。</p></div>
+    <div class="card"><h3>四后端同源</h3><p>interp / vm / native / wasm 同一份源码行为逐字一致；<code>dyad build --target wasm</code> 产出 .wasm 交给 wasmtime 宿主。</p></div>
+    <div class="card"><h3>错误是显式值</h3><p>无 throw——<code>Result[T, E]</code> + <code>?</code> + match 穷尽检查 + From 跨错误收敛，控制流一目了然。</p></div>
+  </div>
+</section>
+
+<section class="wrap">
+  <h2>可跑示例</h2>
+  <table>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/tree/master/examples/tutorial_api">tutorial_api/</a></td><td>FastAPI 等价 HTTP 服务：路由 / 路径参数 / query / JSON body / state 注入（curl 13 场景实测）</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/tree/master/examples/tutorial_pytorch">tutorial_pytorch/</a></td><td>真实 PyTorch 推理全链路：torch.load → tokenize → forward（本地离线极小 BERT）</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/examples/demo_api.dyad">demo_api.dyad</a></td><td>HTTP API 形态语言 tour：guard / ? / match / 插值 / defer</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/examples/demo_batch.dyad">demo_batch.dyad</a></td><td>并发批量：spawn 闭包 + join + 容错</td></tr>
+  </table>
+</section>
+
+<section class="wrap">
+  <h2>文档</h2>
+  <table>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/语言教程_v0.md">语言教程 v0</a></td><td>安装 → REPL → 语言 tour → PyO3 FFI（PyTorch 手把手）→ HTTP API → 并发</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/语法规格_EBNF_v0.1.md">语法规格 EBNF</a></td><td>词法、产生式、优先级、语义约束、不支持清单</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/标准库_v1.md">标准库 v1</a></td><td>std.* 签名（契约源 crates/syntax/std.dyi）</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/诊断码表.md">诊断码表</a></td><td>D0001~D0113 逐码含义 + 修复建议（AI 修复回路依据）</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/接口文件_dyi_v0.md">接口文件 dyi v0</a></td><td>Python FFI 类型契约规格</td></tr>
+    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/CONTRIBUTING.md">CONTRIBUTING</a></td><td>贡献流程 + <a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/good_first_issues.md">good first issues</a></td></tr>
+  </table>
+</section>
+
+<footer class="wrap">
+  <p>Dyad v0 —— Phase 4 教程与度量阶段。已知边界诚实记录在案（<a href="https://github.com/&lt;org&gt;/dyad/blob/master/待办清单.md">待办清单</a>），记录在案的 v0 限制，不是未声明的坑。</p>
+  <p class="warn">Playground（浏览器内运行）尚未提供：当前 wasm 产物依赖 wasmtime 宿主，浏览器 JS 宿主在挂账评估中（RFC-0005 附录 D）——不上线占位假交互。</p>
+</footer>
+
+</body>
+</html>
