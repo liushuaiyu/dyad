@@ -64,11 +64,11 @@
 
 ## 工具链类
 
-### 10. CI 工作流
+### ~~10. CI 工作流~~ ✅ 已销号（2026-11-27 落地）
 
-- **落点**：`.github/workflows/ci.yml`（新建）
-- **任务**：PR 触发 `cargo fmt --check` + `cargo test --workspace` + `dyad fmt examples --check`（示例规范格式）
-- **验收**：CI 绿；CONTRIBUTING「提交规范」节挂上 CI 徽章
+- **落点**：`.github/workflows/ci.yml` ✅
+- **任务**：PR 触发 `cargo fmt --check` + `cargo test --workspace` + `dyad fmt examples --check`（示例规范格式）✅（dyad fmt 暂只支持单文件，CI 以循环遍历实现，目录支持留作后续 CLI 扩展）
+- **验收**：CI 绿；CONTRIBUTING「提交规范」节挂上 CI 徽章 ✅（徽章仓库地址为 `<org>` 占位，仓库公开时替换）
 
 ---
 

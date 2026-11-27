@@ -113,39 +113,42 @@ fn resolve_graph(
             ));
         }
         // 定位
-        let (loc, src_kind, hash): (crate::registry::DepLocation, &str, Option<String>) = match
-            source
-        {
-            DepSource::Path(p) => {
-                let root = base
-                    .join(p)
-                    .canonicalize()
-                    .map_err(|e| format!("E_MISSING: 路径依赖 {name} 不存在：{e}"))?;
-                let m = load_manifest(&root)?;
-                if m.name != name {
-                    return Err(format!(
-                        "E_MANIFEST: 路径依赖 {name} 的 dyad.toml 包名为 {}",
-                        m.name
-                    ));
+        let (loc, src_kind, hash): (crate::registry::DepLocation, &str, Option<String>) =
+            match source {
+                DepSource::Path(p) => {
+                    let root = base
+                        .join(p)
+                        .canonicalize()
+                        .map_err(|e| format!("E_MISSING: 路径依赖 {name} 不存在：{e}"))?;
+                    let m = load_manifest(&root)?;
+                    if m.name != name {
+                        return Err(format!(
+                            "E_MANIFEST: 路径依赖 {name} 的 dyad.toml 包名为 {}",
+                            m.name
+                        ));
+                    }
+                    (
+                        crate::registry::DepLocation { root, manifest: m },
+                        "path",
+                        None,
+                    )
                 }
-                (crate::registry::DepLocation { root, manifest: m }, "path", None)
-            }
-            DepSource::Git { .. } => {
-                let loc = crate::registry::locate_dep(name, source, base)?;
-                (loc, "git", None)
-            }
-            DepSource::Registry { req } => {
-                // 锁钉住的版本仍满足 req 且存在于 registry → 用钉住版本；否则取最高。
-                // 定位后哈希校验（sidecar 缺失放行，篡改 → E_HASH）
-                let (_ver, root, h) = locate_registry_verified(name, req, locked.get(name))?;
-                let m = load_manifest(&root)?;
-                (
-                    crate::registry::DepLocation { root, manifest: m },
-                    "registry",
-                    Some(h),
-                )
-            }
-        };
+                DepSource::Git { .. } => {
+                    let loc = crate::registry::locate_dep(name, source, base)?;
+                    (loc, "git", None)
+                }
+                DepSource::Registry { req } => {
+                    // 锁钉住的版本仍满足 req 且存在于 registry → 用钉住版本；否则取最高。
+                    // 定位后哈希校验（sidecar 缺失放行，篡改 → E_HASH）
+                    let (_ver, root, h) = locate_registry_verified(name, req, locked.get(name))?;
+                    let m = load_manifest(&root)?;
+                    (
+                        crate::registry::DepLocation { root, manifest: m },
+                        "registry",
+                        Some(h),
+                    )
+                }
+            };
         let ver = loc.manifest.version.clone();
         // 同名不同版本冲突（v0 不支持菱形多版本）
         if let Some(prev) = resolved.get(name) {

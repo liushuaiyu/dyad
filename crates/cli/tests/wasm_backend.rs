@@ -249,7 +249,10 @@ fn build_target_wasm_py_use_warns_but_produces() {
     assert!(out.status.success(), "stderr = {stderr}");
     assert!(stdout.contains("警告"), "应提示 py 依赖：{stdout}");
     assert!(stdout.contains("use py.torch"), "警告应点名模块：{stdout}");
-    assert!(stdout.contains("wasm 模块已产出"), "警告不得阻断产出：{stdout}");
+    assert!(
+        stdout.contains("wasm 模块已产出"),
+        "警告不得阻断产出：{stdout}"
+    );
     assert!(d.join("main.wasm").exists(), "产物缺失：{stdout}");
 }
 

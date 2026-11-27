@@ -415,10 +415,7 @@ impl Checker {
         self.def_method("Channel", "recv", 1, true, |_c, v| {
             fn_ty(
                 vec![named("Channel", vec![v[0].clone()])],
-                named(
-                    "Result",
-                    vec![v[0].clone(), named("ChannelClosed", vec![])],
-                ),
+                named("Result", vec![v[0].clone(), named("ChannelClosed", vec![])]),
             )
         });
         self.def_method("Channel", "close", 1, true, |_c, v| {
@@ -437,10 +434,7 @@ impl Checker {
             )
         });
         self.def_method("MutexGuard", "unlock", 1, true, |_c, v| {
-            fn_ty(
-                vec![named("MutexGuard", vec![v[0].clone()])],
-                tunit(),
-            )
+            fn_ty(vec![named("MutexGuard", vec![v[0].clone()])], tunit())
         });
 
         // 任务树观测（决策 #15，docs/标准库_v1.md §5.3）：TaskStatus 内建枚举
@@ -891,7 +885,10 @@ impl Checker {
             .collect();
         let ret = f.ret.as_ref().map_or_else(tunit, |t| self.conv_type(t));
         self.gen_scopes.pop();
-        Scheme { gens, ty: fn_ty(params, ret) }
+        Scheme {
+            gens,
+            ty: fn_ty(params, ret),
+        }
     }
 
     /// 建立泛型名作用域：每个 type_param 一个新变量；返回变量 id（供实例化）
@@ -1969,10 +1966,7 @@ impl Checker {
         // MutexGuard.v（决策 #13）：guard 直取内值（唯一合法字段）
         if let Ty::Named { name: n, args } = &*tr {
             if n == "MutexGuard" && name == "v" {
-                return args
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| self.fresh_var());
+                return args.first().cloned().unwrap_or_else(|| self.fresh_var());
             }
         }
         let field: Option<TyRef> = match &*tr {
@@ -2768,6 +2762,7 @@ impl Checker {
 
     fn infer_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> TyRef {
         match op {
+            // 决策 #4：or 仅 Bool 逻辑或；Option 回退改用 orelse
             BinOp::Or => {
                 let lt = self.infer_expr(lhs);
                 let ltr = self.resolve(&lt);
@@ -2779,13 +2774,39 @@ impl Checker {
                         }
                         tbool()
                     }
-                    // Option 回退默认值：opt or default → T
+                    Ty::Named { name, .. } if name == "Option" => {
+                        self.infer_expr(rhs);
+                        self.report(
+                            "D0101",
+                            "or 左侧应为 Bool，Option 回退请改用 orelse（决策 #4：or 与 Option 回退拆分）",
+                        );
+                        self.fresh_var()
+                    }
+                    _ => {
+                        self.infer_expr(rhs);
+                        self.fresh_var()
+                    }
+                }
+            }
+            // orelse：Option 回退默认值 `opt orelse default` → T
+            BinOp::OrElse => {
+                let lt = self.infer_expr(lhs);
+                let ltr = self.resolve(&lt);
+                match &*ltr {
                     Ty::Named { name, args } if name == "Option" && args.len() == 1 => {
                         let rt = self.infer_expr(rhs);
                         if let Err((a, _)) = self.sub.unify(&rt, &args[0]) {
-                            self.mismatch("or 默认值类型不匹配", &args[0], &a);
+                            self.mismatch("orelse 默认值类型不匹配", &args[0], &a);
                         }
                         args[0].clone()
+                    }
+                    Ty::Bool => {
+                        self.infer_expr(rhs);
+                        self.report(
+                            "D0101",
+                            "orelse 左侧应为 Option，布尔逻辑请改用 or（决策 #4：or 与 Option 回退拆分）",
+                        );
+                        self.fresh_var()
                     }
                     _ => {
                         self.infer_expr(rhs);

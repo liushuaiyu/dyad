@@ -13,7 +13,9 @@ pub enum DepSource {
         tag: Option<String>,
         req: Option<Req>,
     },
-    Registry { req: Req },
+    Registry {
+        req: Req,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -90,9 +92,10 @@ pub fn parse_manifest(src: &str) -> Result<Manifest, String> {
             } else if let Some(g) = git {
                 let tag = tag.map(|s| s.to_string());
                 let req = match req {
-                    Some(r) => Some(parse_req(r).map_err(|e| {
-                        format!("E_MANIFEST: 依赖 {name} 的版本要求：{e}")
-                    })?),
+                    Some(r) => Some(
+                        parse_req(r)
+                            .map_err(|e| format!("E_MANIFEST: 依赖 {name} 的版本要求：{e}"))?,
+                    ),
                     None => None,
                 };
                 DepSource::Git {
@@ -198,12 +201,14 @@ b = { git = "https://example.com/b.git", req = "0.2" }
             }
         );
         // tag/req 用在非 git 依赖 → E_MANIFEST
-        let bad = "[package]\nname=\"x\"\nversion=\"1.0\"\n[dependencies]\na={path=\"p\",tag=\"v1\"}\n";
+        let bad =
+            "[package]\nname=\"x\"\nversion=\"1.0\"\n[dependencies]\na={path=\"p\",tag=\"v1\"}\n";
         assert!(parse_manifest(bad).is_err());
         let bad2 = "[package]\nname=\"x\"\nversion=\"1.0\"\n[dependencies]\na={registry=\"0.1\",tag=\"v1\"}\n";
         assert!(parse_manifest(bad2).is_err());
         // req 语法非法 → E_MANIFEST
-        let bad3 = "[package]\nname=\"x\"\nversion=\"1.0\"\n[dependencies]\na={git=\"u\",req=\"x.y\"}\n";
+        let bad3 =
+            "[package]\nname=\"x\"\nversion=\"1.0\"\n[dependencies]\na={git=\"u\",req=\"x.y\"}\n";
         assert!(parse_manifest(bad3).is_err());
     }
 

@@ -2,7 +2,6 @@
 #
 # 覆盖点：enum + impl 方法、struct 字面量（命名参数）、guard、`?` 传播、
 # match 穷尽匹配、字符串插值、defer、for 迭代、log。
-
 enum ApiError:
     NotFound(Int)
     BadData(String)
@@ -36,4 +35,4 @@ fn main():
     for id in [1, 2, 3, -5]:
         match get_user(id):
             case Ok(msg) => log.info("ok: {msg}")
-            case Err(e)  => log.error("fail: {e.message()}")
+            case Err(e) => log.error("fail: {e.message()}")

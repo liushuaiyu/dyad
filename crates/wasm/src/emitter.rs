@@ -39,9 +39,9 @@
 use std::rc::Rc;
 
 use wasm_encoder::{
-    BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection,
-    ImportSection, Instruction as I, MemArg, MemArgTarget, MemorySection,
-    MemoryType, Module, TypeSection, ValType,
+    BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
+    Instruction as I, MemArg, MemArgTarget, MemorySection, MemoryType, Module, TypeSection,
+    ValType,
 };
 
 use dyad_compiler::{CodeObj, CompiledProgram, Const, Instr};
@@ -97,7 +97,7 @@ fn store_frame_sp(f: &mut Function, meta_off: u32, val_local: u32) {
 // ── helper wasm 侧元数据 ──
 
 /// 第 2/3 步用到的 helper（下标即 h::* 常量；顺序 = import 注册序 = 模块函数下标序）
-const USED: [usize; 46] = [
+const USED: [usize; 47] = [
     // 第 1 步 8 个
     h::BINOP,
     h::NEG,
@@ -110,6 +110,7 @@ const USED: [usize; 46] = [
     // 分支协议 helper（返回 (码<<48)|新sp：0=继续 1=跳 fail 2=跳 epi 3=Panic 4=Exit）
     h::JIF,
     h::OR_JUMP,
+    h::ORELSE_JUMP,
     h::AND_JUMP,
     h::QUESTION,
     h::GUARD,
@@ -188,6 +189,7 @@ fn real_args(idx: usize) -> usize {
         | h::RET_ERR_FN
         | h::ITER_MAKE
         | h::OR_JUMP
+        | h::ORELSE_JUMP
         | h::AND_JUMP
         | h::INDEX_GET
         | h::INDEX_SET
@@ -312,7 +314,9 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
     // 直调帧栈溢出文案：Value 池尾部追加（Const 索引不受影响；镜像与
     // rt.consts 均含此项——PANIC_C 经 rt.consts_ptr 读取）
     let ovf_c = consts.len() as u32;
-    consts.push(Value::Str("调用栈溢出：wasm 直调帧区耗尽（递归过深）".into()));
+    consts.push(Value::Str(
+        "调用栈溢出：wasm 直调帧区耗尽（递归过深）".into(),
+    ));
     let mut tables: Vec<Vec<u32>> = Vec::new();
     let mut tids: Vec<Vec<Option<u32>>> = prog
         .code_objects
@@ -799,7 +803,9 @@ fn emit_fn(obj: &CodeObj, ctx: &ModCtx, tids: &[Option<u32>]) -> Result<Function
     let mut targets: Vec<u32> = vec![0];
     for instr in &obj.code {
         let t = match instr {
-            Instr::Jump(t) | Instr::OrJump(t) | Instr::AndJump(t) => Some(*t),
+            Instr::Jump(t) | Instr::OrJump(t) | Instr::OrElseJump(t) | Instr::AndJump(t) => {
+                Some(*t)
+            }
             Instr::JumpIfFalse { target, .. } => Some(*target),
             Instr::Question { epilogue, .. } => Some(*epilogue),
             Instr::GuardPayload { fail, .. } => Some(*fail),
@@ -1012,6 +1018,21 @@ fn emit_instr(
                 Fail::Go(*t),
             );
         }
+        Instr::OrElseJump(t) => {
+            // 决策 #4：orelse Option 回退（Some→载荷跳 / None→弹出继续）
+            call_helper(f, Some(sp), hidx(h::ORELSE_JUMP), &[]);
+            gen_branch(
+                f,
+                sp,
+                res,
+                res2,
+                nest,
+                p,
+                targets,
+                Fail::Go(*t),
+                Fail::Go(*t),
+            );
+        }
         Instr::Question { err_slot, epilogue } => {
             call_helper(f, Some(sp), hidx(h::QUESTION), &[*err_slot as i64]);
             gen_branch(
@@ -1103,8 +1124,8 @@ fn emit_instr(
             f.instruction(&I::I32Const(ctx.arena_end as i32));
             f.instruction(&I::I32GtU);
             f.instruction(&I::BrIf(0)); // $frame_sp+size > 末界 → 溢出落点
-            // 帧 bump：fbc = $frame_sp；$frame_sp += size（bump 先行，fbc 由
-            // 重读定位，递归各层帧天然 LIFO 不重叠）
+                                        // 帧 bump：fbc = $frame_sp；$frame_sp += size（bump 先行，fbc 由
+                                        // 重读定位，递归各层帧天然 LIFO 不重叠）
             load_frame_sp(f, ctx.meta_off);
             f.instruction(&I::LocalSet(FBC_LOCAL));
             load_frame_sp(f, ctx.meta_off);

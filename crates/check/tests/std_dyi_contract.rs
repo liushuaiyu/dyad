@@ -170,7 +170,9 @@ fn stdlib_signatures_are_queryable() {
     // Channel（示例 4 / 决策 #12，docs/标准库_v1.md §5.1）
     assert_eq!(d("core", "Channel").ret.display(), "Channel[T]");
     assert_eq!(d("core", "ChannelClosed").ret.display(), "ChannelClosed");
-    let send = reg.class_method("Channel", "send").expect("Channel.send 应可查询");
+    let send = reg
+        .class_method("Channel", "send")
+        .expect("Channel.send 应可查询");
     assert!(send.has_self());
     assert_eq!(send.ret.display(), "Unit");
     let recv = reg

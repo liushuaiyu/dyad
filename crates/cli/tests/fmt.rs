@@ -47,6 +47,12 @@ fn code(o: &Output) -> i32 {
 fn fmt_check_passes_on_canonical_file() {
     // 先 fmt 写回，再 --check 应通过
     let path = temp_copy("demo_api.dyad", "dyad_fmt_check_ok.dyad");
+    // 仓库示例已被 fmt 规范化（CI 收口后）；尾部追加一个空行使其偏离规范
+    //（fmt 不保留块内空行），确保「写回」分支真实发生，测试不再依赖仓库示例状态
+    {
+        let src = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{src}\n")).unwrap();
+    }
     let o = dyad(&["fmt", &path]);
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(code(&o), 0, "stdout: {out}");

@@ -1,0 +1,42 @@
+# CI 工作流（good first issue #10，docs/good_first_issues.md）
+# 门禁与 CONTRIBUTING「提交规范」一致：rustfmt 规范 + 全量测试 + 示例规范格式
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    name: fmt + test + examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      # pyo3（auto-initialize，非 abi3）链接期需要 libpython
+      - name: 安装 Python 开发头文件
+        run: sudo apt-get update && sudo apt-get install -y python3-dev
+
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+      # dyad fmt 目前只接受单文件路径，循环遍历 examples
+      #（目录支持可后续扩展到 CLI，届时简化为 dyad fmt examples --check）
+      - name: dyad fmt examples --check
+        run: |
+          cargo build --bin dyad
+          fail=0
+          for f in examples/*.dyad; do
+            ./target/debug/dyad fmt "$f" --check || fail=1
+          done
+          exit $fail

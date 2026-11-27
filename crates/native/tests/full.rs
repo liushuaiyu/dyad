@@ -215,11 +215,11 @@ fn main():
 // ── or / and 短路（OrJump/AndJump）──
 
 #[test]
-fn option_or_and_bool_or() {
+fn option_orelse_and_bool_or() {
     let src = "\
 fn main():
-    log.info(\"{None or 5}\")
-    log.info(\"{Some(2) or 5}\")
+    log.info(\"{None orelse 5}\")
+    log.info(\"{Some(2) orelse 5}\")
     log.info(\"{true or false}\")
     log.info(\"{false or 9}\")
 ";

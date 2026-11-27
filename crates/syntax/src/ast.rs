@@ -202,7 +202,9 @@ pub fn select_op_parts(op: &Expr) -> Option<(Expr, String)> {
 /// select 臂操作的无实参校验（recv()/join() 均不携带实参与显式实例化）
 pub fn select_op_no_args(op: &Expr) -> bool {
     match op {
-        Expr::Method { args, type_args, .. } => args.is_empty() && type_args.is_empty(),
+        Expr::Method {
+            args, type_args, ..
+        } => args.is_empty() && type_args.is_empty(),
         Expr::Call { args, .. } => args.is_empty(),
         _ => false,
     }
@@ -418,6 +420,8 @@ pub enum StrPart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Or,
+    /// orelse（决策 #4）：Option 回退专用，`opt orelse default`
+    OrElse,
     And,
     Eq,
     Ne,

@@ -50,7 +50,9 @@ fn double_lock_self_deadlock_panic() {
 
 #[test]
 fn unlock_without_lock_panic() {
-    let r = interp_run("fn main():\n    let m = Mutex(1)\n    let g = m.lock()\n    g.unlock()\n    g.unlock()\n");
+    let r = interp_run(
+        "fn main():\n    let m = Mutex(1)\n    let g = m.lock()\n    g.unlock()\n    g.unlock()\n",
+    );
     let msg = r.expect_err("未加锁 unlock 应 Panic");
     assert!(msg.contains("未加锁"), "{msg}");
 }

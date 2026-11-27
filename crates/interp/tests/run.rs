@@ -144,9 +144,9 @@ fn struct_methods_and_field_mutation() {
 }
 
 #[test]
-fn option_or_fallback() {
+fn option_orelse_fallback() {
     let (out, _) = run(
-        "fn main() -> String:\n    let d = env.get(\"DYAD_NOPE_XYZ\") or \"cpu\"\n    return d\n",
+        "fn main() -> String:\n    let d = env.get(\"DYAD_NOPE_XYZ\") orelse \"cpu\"\n    return d\n",
     )
     .unwrap();
     assert!(matches!(out, Out::Done(s) if s == "cpu"));
@@ -418,8 +418,8 @@ fn method_named_args_bind_by_signature() {
     );
     assert!(r.err().unwrap().contains("参数 dy 缺少实参"));
     // 内建方法命名实参：按 std.dyi 契约形参名对位（push(v)，2026-11-25 落地）
-    let (out, _) = run("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n    return xs.len()\n")
-        .unwrap();
+    let (out, _) =
+        run("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n    return xs.len()\n").unwrap();
     assert!(matches!(out, Out::Done(s) if s == "2"));
     // 未知名拒绝（契约形参为 v）
     let r = run("fn main():\n    let xs = [1]\n    xs.push(w: 2)\n");
@@ -663,4 +663,20 @@ fn json_error_paths() {
     );
     let msg = r.err().unwrap();
     assert!(msg.contains("json.stringify 不支持 struct P"), "{msg}");
+}
+
+// ── or / orelse 拆分（决策 #4） ─────────────────────────────
+
+#[test]
+fn or_bool_shortcircuit() {
+    let (out, _) = run("fn main() -> Bool:\n    return (1 > 2) or (3 > 2)\n").unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "true"));
+}
+
+#[test]
+fn orelse_fallback() {
+    let (out, _) =
+        run("fn main() -> Int:\n    let a = Some(5) orelse 0\n    let b = None orelse 0\n    return a + b\n")
+            .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "5"));
 }

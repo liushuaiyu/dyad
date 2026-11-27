@@ -1157,10 +1157,27 @@ impl Vm {
             }
             Instr::OrJump(target) => {
                 let matched = match self.stack.last().expect("VM 内部错误：栈下溢") {
-                    // or 双语义（对齐 interp）：Bool true→true / Bool false→rhs；
-                    // Option Some→载荷 / None→rhs
+                    // or 短路布尔（决策 #4 后仅 Bool；Option 回退走 OrElseJump）
                     Value::Bool(true) => OrOut::KeepTrue,
                     Value::Bool(false) => OrOut::Fall,
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "or 左侧应为 Bool，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                match matched {
+                    OrOut::KeepTrue => self.jump(target),
+                    OrOut::Fall => {
+                        self.stack.pop();
+                    }
+                    OrOut::Some(_) => unreachable!("OrJump 不产生 Some 路径"),
+                }
+            }
+            Instr::OrElseJump(target) => {
+                let matched = match self.stack.last().expect("VM 内部错误：栈下溢") {
+                    // orelse（决策 #4）：Some → 载荷跳转；None → 弹出继续
                     Value::EnumVariant {
                         enum_name,
                         variant,
@@ -1174,13 +1191,12 @@ impl Vm {
                     }
                     other => {
                         return Err(Flow::Panic(format!(
-                            "or 左侧应为 Bool 或 Option，得到 {}",
+                            "orelse 左侧应为 Option，得到 {}",
                             display(other)
                         )))
                     }
                 };
                 match matched {
-                    OrOut::KeepTrue => self.jump(target),
                     OrOut::Some(p) => {
                         self.stack.pop();
                         self.stack.push(p);
@@ -1189,6 +1205,7 @@ impl Vm {
                     OrOut::Fall => {
                         self.stack.pop();
                     }
+                    OrOut::KeepTrue => unreachable!("OrElseJump 不产生 Bool 路径"),
                 }
             }
             Instr::AndJump(target) => {
@@ -2345,7 +2362,9 @@ impl Vm {
                             if st.cap == 0 && waiting {
                                 st.recv_waiting = st.recv_waiting.saturating_sub(1);
                             }
-                            Some(Ok(MethodOut::Value(Value::result_err(Value::channel_closed()))))
+                            Some(Ok(MethodOut::Value(Value::result_err(
+                                Value::channel_closed(),
+                            ))))
                         } else {
                             if st.cap == 0 && !waiting {
                                 st.recv_waiting += 1;

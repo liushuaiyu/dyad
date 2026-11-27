@@ -27,9 +27,7 @@ use std::rc::Rc;
 use dyad_syntax::ast::*;
 use dyad_syntax::Program;
 
-use crate::value::{
-    display, ClosureVal, HttpResponseState, HttpServerState, MutexHolder, Value,
-};
+use crate::value::{display, ClosureVal, HttpResponseState, HttpServerState, MutexHolder, Value};
 
 /// 控制流信号（以 Result 的 Err 通道传播）
 pub enum Flow {
@@ -1401,7 +1399,7 @@ impl Interp {
     }
 
     fn eval_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Eval {
-        // and/or 短路；or 兼容 Option 兜底（None → 右侧）
+        // and/or 短路；orelse 兜底 Option（决策 #4：None → 右侧）
         match op {
             BinOp::And => {
                 let l = self.eval_expr(lhs)?;
@@ -1419,6 +1417,15 @@ impl Interp {
                 match &l {
                     Value::Bool(false) => self.eval_expr(rhs),
                     Value::Bool(true) => Ok(Value::Bool(true)),
+                    _ => Err(Flow::Panic(format!(
+                        "or 左侧应为 Bool，得到 {}",
+                        display(&l)
+                    ))),
+                }
+            }
+            BinOp::OrElse => {
+                let l = self.eval_expr(lhs)?;
+                match &l {
                     Value::EnumVariant {
                         enum_name, variant, ..
                     } if enum_name == "Option" => {
@@ -1429,7 +1436,7 @@ impl Interp {
                         }
                     }
                     _ => Err(Flow::Panic(format!(
-                        "or 左侧应为 Bool 或 Option，得到 {}",
+                        "orelse 左侧应为 Option，得到 {}",
                         display(&l)
                     ))),
                 }
@@ -2039,7 +2046,9 @@ impl Interp {
                 let v = pos[0].clone();
                 let mut st = ch.borrow_mut();
                 if st.closed {
-                    return Err(Flow::Panic("向已关闭的 Channel 发送（close 后不可再 send）".into()));
+                    return Err(Flow::Panic(
+                        "向已关闭的 Channel 发送（close 后不可再 send）".into(),
+                    ));
                 }
                 if st.cap == 0 {
                     return Err(Flow::Panic(
@@ -2086,7 +2095,9 @@ impl Interp {
                 }
                 let mut s = st.borrow_mut();
                 if s.holder.is_some() {
-                    return Err(Flow::Panic("Mutex 重复加锁（自死锁）：锁已被持有且未释放".into()));
+                    return Err(Flow::Panic(
+                        "Mutex 重复加锁（自死锁）：锁已被持有且未释放".into(),
+                    ));
                 }
                 s.holder = Some(MutexHolder::Main);
                 return Ok(Value::MutexGuard(st.clone()));
@@ -2391,9 +2402,7 @@ impl Interp {
     /// FastAPI 等价体验：handler 直接返回 struct；不改 json.stringify 的 JsonValue 契约）；
     /// 其余按 json_stringify，不可序列化值（如裸 Status 变体）收敛为 {"error": "<display>"}
     fn http_json_response(&mut self, code: u16, v: &Value) -> Eval {
-        let body = match struct_to_json_map(v)
-            .and_then(|j| json_stringify(&j))
-        {
+        let body = match struct_to_json_map(v).and_then(|j| json_stringify(&j)) {
             Ok(Value::Str(s)) => s,
             _ => json_error_body(&display(v)),
         };
@@ -3288,16 +3297,18 @@ pub fn struct_to_json_map(v: &Value) -> Result<Value, String> {
             }
             Ok(Value::List(Rc::new(RefCell::new(out))))
         }
-        Value::EnumVariant { enum_name, variant, payload } if enum_name == "Option" => {
-            Ok(Value::EnumVariant {
-                enum_name: enum_name.clone(),
-                variant: variant.clone(),
-                payload: payload
-                    .iter()
-                    .map(struct_to_json_map)
-                    .collect::<Result<_, _>>()?,
-            })
-        }
+        Value::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+        } if enum_name == "Option" => Ok(Value::EnumVariant {
+            enum_name: enum_name.clone(),
+            variant: variant.clone(),
+            payload: payload
+                .iter()
+                .map(struct_to_json_map)
+                .collect::<Result<_, _>>()?,
+        }),
         _ => Ok(v.clone()),
     }
 }

@@ -43,7 +43,11 @@ fn lock_parks_until_holder_unlocks() {
     // 互斥保证顺序：main 先 +10，唤醒后任务再 +1
     assert_eq!(
         logs,
-        vec!["[info] main released", "[info] in lock: [0, 10, 1]", "[info] joined"]
+        vec![
+            "[info] main released",
+            "[info] in lock: [0, 10, 1]",
+            "[info] joined"
+        ]
     );
 }
 
@@ -114,7 +118,8 @@ fn lock_guard_v_unlock_parity() {
 
 #[test]
 fn unlock_without_lock_parity() {
-    let src = "fn main():\n    let m = Mutex(1)\n    let g = m.lock()\n    g.unlock()\n    g.unlock()\n";
+    let src =
+        "fn main():\n    let m = Mutex(1)\n    let g = m.lock()\n    g.unlock()\n    g.unlock()\n";
     let vm_err = vm_run(src).expect_err("应 Panic");
     let it_err = interp_run(src).expect_err("应 Panic");
     assert_eq!(vm_err, it_err);

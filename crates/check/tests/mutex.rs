@@ -10,19 +10,15 @@ use std::collections::HashMap;
 fn check_src(src: &str) -> (Vec<String>, HashMap<String, String>) {
     let prog = dyad_syntax::parse(src).expect("解析失败");
     let (diags, bindings, _) = check_detailed(&prog);
-    (
-        diags.iter().map(|d| d.code.to_string()).collect(),
-        bindings,
-    )
+    (diags.iter().map(|d| d.code.to_string()).collect(), bindings)
 }
 
 // ── 类型推断 ──
 
 #[test]
 fn mutex_lock_unlock_infer() {
-    let (diags, b) = check_src(
-        "fn f(m: Mutex[Int]):\n    let g = m.lock()\n    let x = g.v\n    g.unlock()\n",
-    );
+    let (diags, b) =
+        check_src("fn f(m: Mutex[Int]):\n    let g = m.lock()\n    let x = g.v\n    g.unlock()\n");
     assert!(diags.is_empty(), "{diags:?}");
     // guard 类型由接收者 Mutex[Int] 单化；guard.v 直取内值
     assert_eq!(b["f.g"], "MutexGuard[Int]");
@@ -64,7 +60,9 @@ fn mutex_unlock_arg_rejected() {
 #[test]
 fn mutex_guard_wrong_field() {
     // guard 上仅 .v 合法（完全已知类型收紧）
-    let (diags, _) = check_src("fn f(m: Mutex[Int]):\n    let g = m.lock()\n    let x = g.inner\n    g.unlock()\n");
+    let (diags, _) = check_src(
+        "fn f(m: Mutex[Int]):\n    let g = m.lock()\n    let x = g.inner\n    g.unlock()\n",
+    );
     assert_eq!(diags, vec!["D0101"]);
 }
 

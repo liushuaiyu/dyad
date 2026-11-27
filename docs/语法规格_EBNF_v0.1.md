@@ -28,17 +28,18 @@ DOC_COMMENT  = "##" 非换行字符* ;        文档注释，附着于紧随其�
                                             （仅允许空行间隔；进 LSP 与 AI 导出）
 ```
 
-### 1.3 保留字（23 个 + 保留命名空间）
+### 1.3 保留字（24 个 + 保留命名空间）
 
 ```
 keyword = "use" | "struct" | "must" | "enum" | "impl" | "fn" | "self"
         | "let" | "mut" | "guard" | "else" | "if" | "return" | "match"
-        | "case" | "in" | "and" | "or" | "as" | "defer" | "spawn" | "for"
+        | "case" | "in" | "and" | "or" | "orelse" | "as" | "defer" | "spawn" | "for"
         | "select" ;
 ```
 
 > v0.1.1 修订：`for` 原漏列（§6 for_stmt 需要），补入。
 > v0.1.2 修订（示例 4 / 决策 #12）：补入 `select`（§10.8 select 语句，共 23 个）。
+> v0.1.3 修订（决策 #4，2026-11-27）：补入 `orelse`（共 24 个，§7.1 级 1）。
 
 | 附加保留 | 说明 |
 |----------|------|
@@ -200,7 +201,7 @@ recv_or_join = channel_value "." ( "recv" | "join" ) "(" ")" ;
 - `guard let p = expr` → expr 必须为 `Option[T]`（决策：`?` 不作用于 Option）
 - else 块必须发散（以 `return` / `exit` 结束），否则编译错误
 
-**`?` 语义**：仅作用于 `Result[T, E]`；错误类型经 `From` 转换并入外围函数错误类型；无 `From` 则编译错误。**`?` 不作用于 `Option`**（用 `guard let` / `or`）。
+**`?` 语义**：仅作用于 `Result[T, E]`；错误类型经 `From` 转换并入外围函数错误类型；无 `From` 则编译错误。**`?` 不作用于 `Option`**（用 `guard let` / `orelse`）。
 
 ---
 
@@ -210,7 +211,7 @@ recv_or_join = channel_value "." ( "recv" | "join" ) "(" ")" ;
 
 | 级 | 运算符 | 说明 |
 |----|--------|------|
-| 1 | `or` | 双语义（决策 #23）：左操作数 `Bool` → 短路布尔；左操作数 `T?` → None 回退。混用即编译错 |
+| 1 | `or` / `orelse` | 决策 #4（2026-11-27）拆分：`or` 仅 Bool 短路布尔；`orelse` 仅 Option 回退（左 `T?` → None 取右侧 → `T`）。左操作数类型不符即编译错（Rust `||`/`unwrap_or`、Swift `||`/`??` 先例） |
 | 2 | `and` | 短路布尔 |
 | 3 | `== != < <= > >=` | 不可链式（`a < b < c` 禁止） |
 | 4 | `.. ..=` | 范围构造（值类型 `Range`） |
@@ -231,7 +232,7 @@ spawn_expr  = "spawn" ( call_tail | closure )
                  其余仅允许命名实参 `name: <String>`（任务树观测命名）；诊断 D0008
                  校验首实参带名 / 非 name 具名 / name 重复；name 求值后注册到任务树 *)
 
-or_expr     = and_expr { "or" and_expr } ;
+or_expr     = and_expr { ( "or" | "orelse" ) and_expr } ;   (* 同级左结合；or/orelse 混用合法但两侧类型决定各自合法性 *)
 and_expr    = cmp_expr { "and" cmp_expr } ;
 cmp_expr    = range_expr [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) range_expr ] ;
 range_expr  = add_expr [ ( ".." | "..=" ) add_expr ] ;
@@ -311,19 +312,19 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 
 ## 10. 遗留待定项索引（汇总自三个示例）
 
-1. 缩进 vs 大括号——唯一重大可反悔项，判据：Phase 1 错误恢复质量
-2. `guard let` vs 统一 `?` + From[Option]
-3. `or` 双语义是否拆分（Bool 布尔 / Option 回退 → 可能引入 `orelse`）
+1. ~~缩进 vs 大括号——唯一重大可反悔项，判据：Phase 1 错误恢复质量~~ **已销号**（2026-11-27，决策 #2）：**缩进定案**——块结构用缩进（INDENT/DEDENT 缩进栈，§1.1），`{ }` 仅用于闭包体与块表达式（其内抑制 NEWLINE）；判据达标：lexer/parser 错误恢复经 17 项错误用例（D0001~D0013 全码覆盖）验收，五示例零解析诊断
+2. ~~`guard let` vs 统一 `?` + From[Option]~~ **已销号**（2026-11-27，决策 #3）：**guard let 保留**——`guard let x = ... else:` 承担 Option/Result 窄化 + 早退（RFC-0001 后置条件复用其控制流），错误传播统一走 `?` + From（`?` 对 Option 语义 = None 早退）；不做 `?` 对 Option 的隐式 From[Option] 回退链，一种窄化一种写法（定位主张 #3 确定性优先）
+3. ~~`or` 双语义是否拆分（Bool 布尔 / Option 回退 → 可能引入 `orelse`）~~ **已销号**（2026-11-27，决策 #4）：**拆分定案**——`or` 仅 Bool 逻辑或，Option 回退引入 `orelse`（对齐定位主张 #3 一种语义一种写法；Rust `||`/`unwrap_or`、Swift `||`/`??` 先例）；**已实现**（2026-11-27）：保留字 `orelse`（§1.3，共 24 个）+ §7.1 级 1 双运算符 + checker 互指报错（D0101）+ interp/compiler/vm/native/wasm 四端接线（新指令 OrElseJump），用例迁移 infer/batch.dyad
 4. `must` 约束 std 函数清单与自定义约束
 5. ~~`.dyi` 接口文件语法规格、stub 缓存与版本锁定~~ **已销号**：v0 语法定稿见《接口文件_dyi_v0.md》（stub 缓存与版本锁定延后到 v0.2）
-6. 大数组零拷贝（buffer protocol / DLPack）
+6. ~~大数组零拷贝（buffer protocol / DLPack）~~ **已销号**（2026-11-27，决策 #11）：**推迟，issue 触发制挂账**——无真实用户数据不立项（对齐 RFC-0003 周期收集器先例）；当前场景瓶颈在 I/O 与 Python FFI，不在数组拷贝；触发条件 = 大数组拷贝开销的 issue 频率
 7. ~~`Mutex[T]` 借用语义（v0.2，先 Channel）~~ **已销号**（2026-11-23，决策 #13）：guard 模式定案——`Mutex(v)`/`lock()`→MutexGuard/`.v` 内值/`unlock()` 成对，自死锁与全局死锁均 Panic；语义见 §4 Mutex 语义，标准库契约见《标准库_v1.md》§5.2
 8. ~~`Channel[T]` 与 `select`（示例 4）~~ **已销号**（2026-11-23，决策 #12）：语法见 §6 select_stmt，标准库契约见《标准库_v1.md》§5.1
-9. 尾闭包糖
+9. ~~尾闭包糖~~ **已销号**（2026-11-27，决策 #8）：**不做**——闭包字面量传参已可表达一切，尾闭包是纯语法糖，违反「一种调用一种写法」（定位主张 #3）；v1 后若有 map/filter 链式可读性的真实 issue 再走 RFC
 10. ~~泛型界语法（`T must Comparable`）~~ **已销号**（2026-11-23，决策 #9）：**无界定案**——无界泛型是 v0.x 正式答案（用户 fn/impl 方法 type_params 已完全支持，调用点实例化）；界语法等 trait 系统出现再走 RFC
-11. `Semaphore.acquire` 取消感知
+11. ~~`Semaphore.acquire` 取消感知~~ **已销号**（2026-11-27，决策 #14）：**推迟，issue 触发制挂账**——并发面 v0.2 已收口（Channel/Mutex/任务树），无真实场景驱动；诚实边界：acquire 不可取消，任务被 Cancel 时阻塞点行为未定义（文档标注）
 12. ~~任务树观测 API（AI Agent 并发诊断）~~ **已销号**（2026-11-23，决策 #15）：最小诊断面定案——spawn 命名（§7.2 括号形式）、`task.status() -> TaskStatus` 内建枚举（§4）、`concurrent.dump()` 任务树文本渲染；标准库契约见《标准库_v1.md》§5.3
-13. 元组 vs 小 struct 的边界（>3 字段强制 struct？）
+13. ~~元组 vs 小 struct 的边界（>3 字段强制 struct？）~~ **已销号**（2026-11-27，决策 #7）：**不设限**——元组字段数无上限，文档约定 >3 字段建议 struct（风格指引非编译器强制，对齐定位声明决策规则：能拒绝 AI 代码的机制必须有正比收益理由；Go/Python 同款不设限先例）
 
 ---
 
@@ -350,3 +351,4 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 | 11 | §7.2 spawn 新增括号形式 `spawn(expr, name: <String>)`（首实参无名位置参数，其余仅 name= 具名，D0008 校验）；§1.3 预导入名补入 `Mutex MutexGuard TaskStatus concurrent`；§4 新增 Mutex 语义与 TaskStatus 内建枚举；§8 补 Mutex/任务观测两行；§10 #7/#10/#12 销号 | 并发面 v0.2 收口（决策 #13/#15 销号）：Mutex guard 模式 + 任务树观测（AI Agent 并发诊断），SpawnName 指令四端接线 |
 | 12 | §3 type_params 注记决策 #9 定案：无界泛型为 v0.x 正式答案，用户 fn/impl 方法泛型完全支持（gen_scopes 作用域 + 调用点 instantiate） | 决策 #9 销号：checker 补齐用户 fn 泛型实例化地基，界语法推迟至 trait 系统 RFC |
 | 13 | 词法层新增 `#` 行注释旁路表（`lex_tracked()`，`##` 文档注释不变仍走 token 流）；fmt 按语句/item 首行锚点插回：全行注释原缩进复原、行尾注释附回首行；UseDecl/ImplDef 补 span 作 item 锚点。语义零变化——注释仍非语法成分 | Phase 2 遗留销号（fmt 注释保留）；诊断码表同期新增 Severity::Hint，D0110 spawn 未 join 提示落地 |
+| 14 | 决策 #4 实现落地（2026-11-27）：§1.3 补入保留字 `orelse`（共 24 个）；§7.1 级 1 拆为 `or`（仅 Bool 短路）/ `orelse`（仅 Option 回退）；§7.2 or_expr 产生式同步；§6 `?` 注记改指 `orelse`。checker：Option 上用 `or` / Bool 上用 `orelse` 报 D0101 并互指正确写法；运行时拆指令 OrJump（Bool）/ OrElseJump（Option），interp/vm/native/wasm 四端同步 | 决策 #4 定案走实现：一种语义一种写法（定位主张 #3）；现有 Option 上 `or` 的用例与示例迁移至 `orelse` |

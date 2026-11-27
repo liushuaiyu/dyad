@@ -42,6 +42,8 @@ scripts/      基线测量、agent 演示、dyi 生成器
 
 ## 提交规范
 
+[![CI](https://github.com/`<org>`/dyad/actions/workflows/ci.yml/badge.svg)](https://github.com/`<org>`/dyad/actions/workflows/ci.yml)
+
 1. **测试先行**：新增语言能力必须带测试（check 正反例 + 各执行后端 parity 对照）；修复必须先有暴露 bug 的失败测试。
 2. **格式化**：`dyad fmt <你改的 .dyad 示例> --check` 必须通过；`cargo test --workspace` 全绿。
 3. **诊断码**：新增诊断必须进 [诊断码表](docs/诊断码表.md)（含义/典型触发/修复建议/稳定性约定），码号顺延不跳号；错误用例进 `crates/check/tests/` 或 `crates/syntax/tests/`。

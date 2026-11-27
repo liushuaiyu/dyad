@@ -229,9 +229,8 @@ pub fn cmd_add(project_dir: &Path, args: &[&str]) -> Result<(), String> {
             }
         }
     }
-    let (name, req) = pkg.ok_or(
-        "E_MANIFEST: 用法 dyad add <pkg>[@req] [--path DIR | --git URL [--tag TAG]]",
-    )?;
+    let (name, req) =
+        pkg.ok_or("E_MANIFEST: 用法 dyad add <pkg>[@req] [--path DIR | --git URL [--tag TAG]]")?;
     let hits = [path_dep.is_some(), git_dep.is_some()]
         .iter()
         .filter(|&&b| b)

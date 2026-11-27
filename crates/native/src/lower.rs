@@ -782,6 +782,21 @@ fn lower_fn(
                     blk_panic,
                 );
             }
+            Instr::OrElseJump(target) => {
+                // 分支协议：Some→载荷替换→1 跳 / None=弹出继续→0 / 3=Panic（决策 #4）
+                let call = b.ins().call(helpers[h::ORELSE_JUMP], &[rt_v, fbp, spv]);
+                let res = b.inst_results(call)[0];
+                gen_branch(
+                    &mut b,
+                    sp,
+                    res,
+                    next!(i),
+                    blocks[*target as usize],
+                    blocks[*target as usize],
+                    blk_exit,
+                    blk_panic,
+                );
+            }
             Instr::AndJump(target) => {
                 let call = b.ins().call(helpers[h::AND_JUMP], &[rt_v, fbp, spv]);
                 let res = b.inst_results(call)[0];
@@ -950,9 +965,7 @@ fn lower_fn(
                 // 示例 4 / 决策 #12：tid = tables 共享池下标（行见 tables 构建）
                 let tid = tids[i].expect("tables 构建遗漏 SelectPoll");
                 let tv = b.ins().iconst(types::I64, tid as i64);
-                let call = b
-                    .ins()
-                    .call(helpers[h::SELECT_POLL], &[rt_v, fbp, spv, tv]);
+                let call = b.ins().call(helpers[h::SELECT_POLL], &[rt_v, fbp, spv, tv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }

@@ -6,10 +6,7 @@ use std::collections::HashMap;
 fn check_src(src: &str) -> (Vec<String>, HashMap<String, String>) {
     let prog = dyad_syntax::parse(src).expect("解析失败");
     let (diags, bindings, _) = check_detailed(&prog);
-    (
-        diags.iter().map(|d| d.code.to_string()).collect(),
-        bindings,
-    )
+    (diags.iter().map(|d| d.code.to_string()).collect(), bindings)
 }
 
 // ── spawn 命名 ──

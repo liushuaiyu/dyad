@@ -151,8 +151,8 @@ fn guard_let_unwraps_option() {
 }
 
 #[test]
-fn option_or_fallback() {
-    let (diags, b, _) = check_src("fn f():\n    let d = env.get(\"X\") or \"cpu\"\n");
+fn option_orelse_fallback() {
+    let (diags, b, _) = check_src("fn f():\n    let d = env.get(\"X\") orelse \"cpu\"\n");
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["f.d"], "String");
 }
@@ -380,7 +380,8 @@ fn spawn_joined_no_hint() {
 
 #[test]
 fn spawn_join_timeout_no_hint() {
-    let (diags, _, _) = check_src("fn f():\n    let t = spawn 1\n    let a = t.join_timeout(30s)\n");
+    let (diags, _, _) =
+        check_src("fn f():\n    let t = spawn 1\n    let a = t.join_timeout(30s)\n");
     assert!(diags.is_empty(), "{diags:?}");
 }
 
@@ -858,4 +859,38 @@ fn http_client_status_pattern_mismatch() {
         "enum Status:\n    NotFound\n\nfn f(url: String) -> Result[Int, String]:\n    let r = http.get(url)?\n    let s = r.status()\n    let _ = s + 1\n    return Ok(1)\n",
     );
     assert!(diags.contains(&"D0101".to_string()), "{diags:?}");
+}
+
+// ── or / orelse 拆分（决策 #4） ─────────────────────────────
+
+#[test]
+fn or_bool_only_ok() {
+    let (diags, b, _) = check_src("fn f(flag: Bool):\n    let x = flag or true\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.x"], "Bool");
+}
+
+#[test]
+fn or_on_option_rejected() {
+    let (diags, _, _) = check_src("fn f(o: Int?):\n    let x = o or 1\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn orelse_fallback_ok() {
+    let (diags, b, _) = check_src("fn f(o: Int?):\n    let x = o orelse 1\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.x"], "Int");
+}
+
+#[test]
+fn orelse_default_type_mismatch() {
+    let (diags, _, _) = check_src("fn f(o: Int?):\n    let x = o orelse \"a\"\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn orelse_on_bool_rejected() {
+    let (diags, _, _) = check_src("fn f(flag: Bool):\n    let x = flag orelse true\n");
+    assert_eq!(diags, vec!["D0101"]);
 }

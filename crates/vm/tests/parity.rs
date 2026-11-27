@@ -231,11 +231,11 @@ fn main():
 }
 
 #[test]
-fn option_or_and_bool_or() {
+fn option_orelse_and_bool_or() {
     let src = "\
 fn main():
-    log.info(\"{None or 5}\")
-    log.info(\"{Some(2) or 5}\")
+    log.info(\"{None orelse 5}\")
+    log.info(\"{Some(2) orelse 5}\")
     log.info(\"{true or false}\")
     log.info(\"{false or 9}\")
 ";
@@ -685,7 +685,8 @@ fn method_named_args_missing_param_panics() {
 #[test]
 fn builtin_method_named_args_bind_by_contract() {
     // 内建方法命名实参按 std.dyi 契约形参名对位（push(v)，2026-11-25 落地，双后端一致）
-    let (out, logs) = parity("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n    log.info(\"{xs.len()}\")\n");
+    let (out, logs) =
+        parity("fn main():\n    let xs = [1]\n    xs.push(v: 2)\n    log.info(\"{xs.len()}\")\n");
     assert!(matches!(out, Out::Done(_)));
     assert_eq!(logs, vec!["[info] 2"]);
 }
@@ -821,4 +822,32 @@ fn json_error_parity() {
     let src = "fn main() -> String:\n    let r = match json.parse(\"{{bad\"):\n        case Ok(_) => \"ok\"\n        case Err(e) => e\n    return r\n";
     let (out, _) = parity(src);
     assert!(matches!(out, Out::Done(s) if s.starts_with("json.parse 失败")));
+}
+
+// ── or / orelse 拆分（决策 #4） ─────────────────────────────
+
+#[test]
+fn or_bool_parity() {
+    let (out, _) = parity("fn main() -> Bool:\n    return (1 > 2) or (3 > 2)\n");
+    assert!(matches!(out, Out::Done(s) if s == "true"));
+}
+
+#[test]
+fn orelse_parity() {
+    let src =
+        "fn main() -> Int:\n    let a = Some(5) orelse 0\n    let b = None orelse 0\n    return a + b\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "5"));
+}
+
+#[test]
+fn or_option_panic_parity() {
+    let msg = parity_panic("fn main() -> Int:\n    return Some(1) or 2\n");
+    assert!(msg.contains("or 左侧应为 Bool"), "{msg}");
+}
+
+#[test]
+fn orelse_bool_panic_parity() {
+    let msg = parity_panic("fn main() -> Bool:\n    return true orelse false\n");
+    assert!(msg.contains("orelse 左侧应为 Option"), "{msg}");
 }

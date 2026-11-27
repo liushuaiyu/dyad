@@ -126,8 +126,7 @@ unsafe extern "C" fn wasm_fn_shim(rt: *mut Rt, fb: *mut Value) -> i32 {
     }
     let caller_ptr = CALLER.with(|c| c.get());
     debug_assert_ne!(caller_ptr, 0, "shim 必须经 helper import 调用链进入");
-    let caller: &mut Caller<'static, RtState> =
-        &mut *(caller_ptr as *mut Caller<'static, RtState>);
+    let caller: &mut Caller<'static, RtState> = &mut *(caller_ptr as *mut Caller<'static, RtState>);
     let (mem_base, wasm_rt) = {
         let st = caller.data();
         (st.mem_base, st.wasm_rt)
@@ -259,7 +258,12 @@ impl WasmBackend {
                     let _ = linker.func_wrap(
                         "dyad",
                         name,
-                        move |caller: Caller<'_, RtState>, fb: i64, sp: i64, a: i64, b: i64| -> i64 {
+                        move |caller: Caller<'_, RtState>,
+                              fb: i64,
+                              sp: i64,
+                              a: i64,
+                              b: i64|
+                              -> i64 {
                             let f: H4 = unsafe { std::mem::transmute(fp) };
                             let (rt, fb) = host_parts(&caller, fb);
                             with_caller(&caller, || unsafe { f(rt, fb, sp, a, b) })
@@ -347,7 +351,11 @@ impl WasmBackend {
         // 末尾 8B
         let fsp_bytes = (self.fb_off + (size * 80) as u32) as i32;
         self.memory
-            .write(&mut self.store, self.meta_off as usize, &fsp_bytes.to_le_bytes())
+            .write(
+                &mut self.store,
+                self.meta_off as usize,
+                &fsp_bytes.to_le_bytes(),
+            )
             .map_err(|e| format!("帧栈指针复位失败：{e}"))?;
 
         let mut out = Value::Unit;
@@ -415,6 +423,7 @@ fn real_args_wasm(idx: usize) -> usize {
         | h::RET_ERR_FN
         | h::ITER_MAKE
         | h::OR_JUMP
+        | h::ORELSE_JUMP
         | h::AND_JUMP
         | h::INDEX_GET
         | h::INDEX_SET
@@ -433,7 +442,7 @@ fn real_args_wasm(idx: usize) -> usize {
         | h::ITER_NEXT
         | h::MAKE_CLOSURE
         | h::CALL_PY => 4, // (fb, sp, a, b)
-        h::DIRECT_PRE => 3, // (fb, dst_off, code_idx)
+        h::DIRECT_PRE => 3,  // (fb, dst_off, code_idx)
         h::DIRECT_POST => 2, // (fb, sp)
         _ => unreachable!("未用到的 helper：{}", idx),
     }

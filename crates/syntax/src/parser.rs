@@ -827,6 +827,7 @@ impl Parser {
             }
             let (op, prec): (BinOp, u8) = match k {
                 Tk::Or => (BinOp::Or, 1),
+                Tk::OrElse => (BinOp::OrElse, 1),
                 Tk::And => (BinOp::And, 2),
                 Tk::EqEq => (BinOp::Eq, 3),
                 Tk::Ne => (BinOp::Ne, 3),
@@ -1104,12 +1105,10 @@ impl Parser {
                                 }
                                 named = Some(a.value.clone());
                             }
-                            _ => {
-                                return Err(self.err_code(
-                                    "D0008",
-                                    "spawn 只接受任务表达式与可选 name 实参：spawn(f, name: \"...\")",
-                                ))
-                            }
+                            _ => return Err(self.err_code(
+                                "D0008",
+                                "spawn 只接受任务表达式与可选 name 实参：spawn(f, name: \"...\")",
+                            )),
                         }
                     }
                     return Ok(Expr::Spawn {
@@ -1496,6 +1495,33 @@ mod tests {
         let toks = lex("fn f():\n    if a < b < c:\n        return 1\n").unwrap();
         let err = parse_tokens(toks).unwrap_err();
         assert!(err.msg.contains("不可链式"));
+    }
+
+    #[test]
+    fn orelse_same_level_as_or_left_assoc() {
+        // 决策 #4：orelse 与 or 同级（1）左结合 → (a orelse b) or c
+        let p = parse_ok("fn f():\n    let x = a orelse b or c\n");
+        let f = match &p.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        match &f.body.stmts[0] {
+            Stmt::Let {
+                value: Expr::Binary { op, lhs, rhs, .. },
+                ..
+            } => {
+                assert_eq!(*op, BinOp::Or);
+                assert!(matches!(
+                    lhs.as_ref(),
+                    Expr::Binary {
+                        op: BinOp::OrElse,
+                        ..
+                    }
+                ));
+                assert!(matches!(rhs.as_ref(), Expr::Path { .. }));
+            }
+            _ => panic!("应为二元表达式"),
+        }
     }
 
     #[test]

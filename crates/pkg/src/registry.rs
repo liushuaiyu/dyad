@@ -96,9 +96,7 @@ pub fn locate_dep(name: &str, source: &DepSource, base_dir: &Path) -> Result<Dep
             crate::hash::verify_registry_hash(name, &ver.to_string(), &root)?;
             Ok(DepLocation { root, manifest })
         }
-        DepSource::Git { url, tag, req } => {
-            locate_git_dep(name, url, tag.as_deref(), req.as_ref())
-        }
+        DepSource::Git { url, tag, req } => locate_git_dep(name, url, tag.as_deref(), req.as_ref()),
     }
 }
 
@@ -162,10 +160,8 @@ fn locate_git_dep(
             }
         }
         Some(
-            best.ok_or_else(|| {
-                format!("E_MISSING: git {url} 的 tags 中没有满足 {req:?} 的版本")
-            })?
-            .1,
+            best.ok_or_else(|| format!("E_MISSING: git {url} 的 tags 中没有满足 {req:?} 的版本"))?
+                .1,
         )
     } else {
         None
@@ -343,7 +339,11 @@ mod tests {
         git(&["init", "-q"]);
         git(&["config", "user.email", "test@dyad.local"]);
         git(&["config", "user.name", "dyad-test"]);
-        std::fs::write(dir.join("dyad.toml"), "[package]\nname = \"g\"\nversion = \"0.0.0\"\n").unwrap();
+        std::fs::write(
+            dir.join("dyad.toml"),
+            "[package]\nname = \"g\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("main.dyad"), "fn main():\n    return\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "base"]);

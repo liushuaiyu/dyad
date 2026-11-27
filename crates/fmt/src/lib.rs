@@ -356,10 +356,7 @@ impl Fmt {
             Stmt::For {
                 pat, iter, body, ..
             } => {
-                self.head_line(
-                    level,
-                    &format!("for {} in {}:", pattern(pat), expr(iter)),
-                );
+                self.head_line(level, &format!("for {} in {}:", pattern(pat), expr(iter)));
                 self.block(body, level + 1);
             }
             Stmt::Return(v, _) => {
@@ -562,7 +559,7 @@ fn prec(e: &Expr) -> u8 {
 
 fn op_prec(op: &BinOp) -> u8 {
     match op {
-        BinOp::Or => 1,
+        BinOp::Or | BinOp::OrElse => 1,
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
         BinOp::Add | BinOp::Sub => 5,
@@ -573,6 +570,7 @@ fn op_prec(op: &BinOp) -> u8 {
 fn op_str(op: &BinOp) -> &'static str {
     match op {
         BinOp::Or => "or",
+        BinOp::OrElse => "orelse",
         BinOp::And => "and",
         BinOp::Eq => "==",
         BinOp::Ne => "!=",

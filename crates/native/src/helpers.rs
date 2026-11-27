@@ -84,8 +84,10 @@ pub mod h {
     pub const DIRECT_PRE: usize = 46;
     /// wasm 直调后置：从 ret_stack 恢复 (rt.ret, rt.cur_idx)
     pub const DIRECT_POST: usize = 47;
+    /// orelse 短路回退（决策 #4；追加表尾避免重编号）
+    pub const ORELSE_JUMP: usize = 48;
 
-    pub const NAMES: [&str; 48] = [
+    pub const NAMES: [&str; 49] = [
         "h_binop",
         "h_neg",
         "h_jif",
@@ -134,6 +136,7 @@ pub mod h {
         "h_spawn_name",
         "h_direct_pre",
         "h_direct_post",
+        "h_orelse_jump",
     ];
 
     /// 5 参 helper（与实际签名逐一核对；其余 4 参或 3 参）
@@ -155,7 +158,7 @@ pub mod h {
     ];
 
     /// 3 参 helper（无额外操作数：rt, fb, sp）
-    pub const SIG3: [usize; 4] = [NEG, ITER_MAKE, OR_JUMP, AND_JUMP];
+    pub const SIG3: [usize; 5] = [NEG, ITER_MAKE, OR_JUMP, AND_JUMP, ORELSE_JUMP];
 }
 
 /// 两个 u32 打包进单个 i64（helper ABI 统一 i64，避免 6+ 参数签名扩散）
@@ -223,6 +226,7 @@ pub fn helper_addrs() -> Vec<usize> {
         h_spawn_name as *const () as usize,
         h_direct_pre as *const () as usize,
         h_direct_post as *const () as usize,
+        h_orelse_jump as *const () as usize,
     ]
 }
 
@@ -838,10 +842,7 @@ pub unsafe extern "C" fn h_call_method(
                 _ => unreachable!("tag 已核 VM_CLOSURE"),
             };
             if np != 1 {
-                return flow_panic(
-                    rt,
-                    format!("闭包参数个数不符：期望 {np}，实际 1"),
-                );
+                return flow_panic(rt, format!("闭包参数个数不符：期望 {np}，实际 1"));
             }
             let mut locals = locals0;
             locals.resize(nl, Value::Unit);
@@ -993,14 +994,24 @@ pub unsafe extern "C" fn h_push_py(rt: *mut Rt, fb: *mut Value, sp: i64, c: i64)
     }
 }
 
-/// OrJump（分支协议）：Bool(true)→1 跳（不弹）/ Some→载荷写入原槽 →1 跳 /
-/// Bool(false)|None→0 弹出继续 / 其他→3 Panic（VM step OrJump 同文案）
+/// OrJump（分支协议，决策 #4 后 or 仅 Bool）：Bool(true)→1 跳（不弹）/
+/// Bool(false)→0 弹出继续 / 其他→3 Panic（VM step 同文案）
 pub unsafe extern "C" fn h_or_jump(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 {
     let rt = &mut *rt;
     let v = read_v(fb, sp - VSZ);
     match v {
         Value::Bool(true) => br_pack(1, sp),
         Value::Bool(false) => br_pack(0, sp - VSZ),
+        other => flow_panic_br(rt, format!("or 左侧应为 Bool，得到 {}", display(&other))),
+    }
+}
+
+/// OrElseJump（分支协议，决策 #4：orelse Option 回退）：Some→载荷替换入位→1 跳 /
+/// None→0 弹出继续 / 其他→3 Panic（VM step 同文案）
+pub unsafe extern "C" fn h_orelse_jump(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 {
+    let rt = &mut *rt;
+    let v = read_v(fb, sp - VSZ);
+    match v {
         Value::EnumVariant {
             enum_name,
             variant,
@@ -1015,7 +1026,7 @@ pub unsafe extern "C" fn h_or_jump(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 
         }
         other => flow_panic_br(
             rt,
-            format!("or 左侧应为 Bool 或 Option，得到 {}", display(&other)),
+            format!("orelse 左侧应为 Option，得到 {}", display(&other)),
         ),
     }
 }
@@ -1780,7 +1791,12 @@ pub unsafe extern "C" fn h_register_defer(rt: *mut Rt, fb: *mut Value, sp: i64, 
 /// 直调前置：保存 (rt.ret, rt.cur_idx) → rt.ret 指向调用方栈上返回值落点
 /// （fb + dst_off，线性内存内）→ rt.cur_idx = 被调 code object（h_ret 查
 /// ret musts / join_leftover / Question From 收敛用，对齐 call_buf）
-pub unsafe extern "C" fn h_direct_pre(rt: *mut Rt, fb: *mut Value, dst_off: i64, code_idx: i64) -> i64 {
+pub unsafe extern "C" fn h_direct_pre(
+    rt: *mut Rt,
+    fb: *mut Value,
+    dst_off: i64,
+    code_idx: i64,
+) -> i64 {
     let rt = &mut *rt;
     rt.ret_stack.push((rt.ret, rt.cur_idx));
     rt.ret = (fb as *mut u8).byte_add(dst_off as usize) as *mut Value;

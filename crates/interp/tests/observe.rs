@@ -19,10 +19,8 @@ fn interp_run(src: &str) -> Result<(String, Vec<String>), String> {
 
 #[test]
 fn dump_is_main_only() {
-    let (_, logs) = interp_run(
-        "fn main():\n    let s = concurrent.dump()\n    log.info(s)\n",
-    )
-    .expect("interp 失败");
+    let (_, logs) = interp_run("fn main():\n    let s = concurrent.dump()\n    log.info(s)\n")
+        .expect("interp 失败");
     assert_eq!(logs, vec!["[info] main (Running)\n"]);
 }
 

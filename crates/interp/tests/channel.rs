@@ -52,9 +52,7 @@ fn close_drains_buffer_then_channel_closed() {
 
 #[test]
 fn send_after_close_panics() {
-    let r = run(
-        "fn main():\n    let ch = Channel(4)\n    ch.close()\n    ch.send(1)\n",
-    );
+    let r = run("fn main():\n    let ch = Channel(4)\n    ch.close()\n    ch.send(1)\n");
     let msg = r.expect_err("send 后 close 应 Panic");
     assert!(msg.contains("已关闭"), "{msg}");
 }
@@ -132,9 +130,7 @@ fn select_no_ready_no_default_panics() {
 #[test]
 fn channel_display_is_opaque() {
     // Channel 不泄露内部状态：显示为 <channel>
-    let (out, _logs) = run(
-        "fn main():\n    let ch = Channel(2)\n    log.info(\"{ch}\")\n",
-    )
-    .expect("运行失败");
+    let (out, _logs) =
+        run("fn main():\n    let ch = Channel(2)\n    log.info(\"{ch}\")\n").expect("运行失败");
     assert!(matches!(out, Out::Done(_)));
 }

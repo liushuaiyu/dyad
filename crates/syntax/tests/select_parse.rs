@@ -36,7 +36,11 @@ fn select_expression_and_default_arms() {
     assert_eq!(arms.len(), 2);
     assert_eq!(arms[0].0.as_deref(), Some("r"));
     assert!(!arms[0].1);
-    assert!(arms[0].2.as_deref().unwrap().contains("segs: [\"ch\", \"recv\"]"));
+    assert!(arms[0]
+        .2
+        .as_deref()
+        .unwrap()
+        .contains("segs: [\"ch\", \"recv\"]"));
     assert!(!arms[0].3);
     // default 臂：bind/op 均为 None，单行表达式体
     assert_eq!(arms[1].0, None);

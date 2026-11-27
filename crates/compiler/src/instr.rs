@@ -108,8 +108,10 @@ pub enum Instr {
         target: u32,
         guard: bool,
     },
-    /// 窥栈：Bool(true)/Option(Some) 保留跳转（Some 替换为载荷）；否则弹出继续
+    /// 窥栈：Bool(true) 保留跳转；Bool(false) 弹出继续；否则 Panic（决策 #4 后 or 仅 Bool）
     OrJump(u32),
+    /// 窥栈：Option(Some) 替换为载荷跳转；None 弹出继续；否则 Panic（决策 #4：orelse）
+    OrElseJump(u32),
     /// 窥栈：Bool(false) 保留跳转；Bool(true) 弹出继续；否则 Panic
     AndJump(u32),
     /// `?`：Ok/Some 弹壳压载荷；err 侧写入 err_slot 跳 epilogue；否则 Panic

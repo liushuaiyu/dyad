@@ -352,7 +352,11 @@ fn publish_flow_and_hash_sidecar() {
 
     // 消费：从 registry 依赖已发布的包（哈希校验通过）
     let app = tmp.join("app");
-    put_project(&app, "mylib = { registry = \"0.1\" }\n", APP_MAIN.replace("util", "mylib").as_str());
+    put_project(
+        &app,
+        "mylib = { registry = \"0.1\" }\n",
+        APP_MAIN.replace("util", "mylib").as_str(),
+    );
     let out = dyad()
         .env("DYAD_REGISTRY", &reg)
         .arg("run")

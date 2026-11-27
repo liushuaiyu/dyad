@@ -103,7 +103,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// 递归收集 dir 下全部文件（跳过 exclude 中的顶层条目名）
 fn collect_files(dir: &Path, exclude: &[&str], out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("E_HASH: 读取 {} 失败：{e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("E_HASH: 读取 {} 失败：{e}", dir.display()))?;
     for ent in entries.flatten() {
         let p = ent.path();
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -132,8 +133,8 @@ pub fn dir_hash(dir: &Path, exclude: &[&str]) -> Result<String, String> {
             .map_err(|_| format!("E_HASH: 路径 {} 不在 {} 下", f.display(), dir.display()))?;
         buf.extend_from_slice(rel.to_string_lossy().as_bytes());
         buf.push(0);
-        let content = std::fs::read(f)
-            .map_err(|e| format!("E_HASH: 读取 {} 失败：{e}", f.display()))?;
+        let content =
+            std::fs::read(f).map_err(|e| format!("E_HASH: 读取 {} 失败：{e}", f.display()))?;
         buf.extend_from_slice(&content);
         buf.push(0);
     }
@@ -143,11 +144,7 @@ pub fn dir_hash(dir: &Path, exclude: &[&str]) -> Result<String, String> {
 /// registry 包哈希校验：sidecar `<registry>/<name>/<ver>.sha256` 存在则与目录实际哈希比对，
 /// 不匹配 → E_HASH；sidecar 缺失（手工拷入的旧包）→ 跳过校验。
 /// 返回实际哈希（供锁文件记录 provenance）。
-pub fn verify_registry_hash(
-    name: &str,
-    ver: &str,
-    root: &Path,
-) -> Result<String, String> {
+pub fn verify_registry_hash(name: &str, ver: &str, root: &Path) -> Result<String, String> {
     let actual = dir_hash(root, &[".git", "dyad.lock"])?;
     let sidecar = root
         .parent()
@@ -197,7 +194,11 @@ mod tests {
         // 不变 → 同哈希
         assert_eq!(dir_hash(&d, &[".git"]).unwrap(), h1);
         // 内容变 → 哈希变
-        std::fs::write(d.join("sub").join("main.dyad"), "fn main():\n    return 1\n").unwrap();
+        std::fs::write(
+            d.join("sub").join("main.dyad"),
+            "fn main():\n    return 1\n",
+        )
+        .unwrap();
         let h2 = dir_hash(&d, &[".git"]).unwrap();
         assert_ne!(h1, h2);
         // 新文件 → 哈希变

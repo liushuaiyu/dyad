@@ -109,10 +109,12 @@ fn closure_and_spawn() {
 #[test]
 fn spawn_named_canonical_form() {
     // 决策 #15：命名任务规范形 spawn(f, name: "…")；幂等
-    let out = assert_idempotent(
-        "fn main():\n    let t = spawn( worker(1) , name: \"producer\" )\n",
+    let out =
+        assert_idempotent("fn main():\n    let t = spawn( worker(1) , name: \"producer\" )\n");
+    assert!(
+        out.contains("spawn(worker(1), name: \"producer\")"),
+        "{out}"
     );
-    assert!(out.contains("spawn(worker(1), name: \"producer\")"), "{out}");
 }
 
 #[test]
@@ -338,7 +340,10 @@ fn f(a: Int) -> Int:
     return 0
 ";
     let out = assert_idempotent(src);
-    assert!(out.contains("        # 正数分支\n        return a"), "{out}");
+    assert!(
+        out.contains("        # 正数分支\n        return a"),
+        "{out}"
+    );
     assert!(out.contains("    # 兜底\n    return 0"), "{out}");
 }
 
@@ -379,4 +384,10 @@ fn comments_no_comments_source_unchanged() {
     // 无注释源码不受影响（回归保护）
     let out = assert_idempotent("fn f():\n    return 1\n");
     assert_eq!(out, "fn f():\n    return 1\n");
+}
+
+#[test]
+fn orelse_operator_render() {
+    let out = assert_idempotent("fn f(o: Int?):\n    return o orelse 1\n");
+    assert!(out.contains("o orelse 1"), "{out}");
 }

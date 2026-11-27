@@ -516,7 +516,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// 保留字表（规格 §1.3，共 21 个）
+/// 保留字表（规格 §1.3，共 24 个）
 fn keyword(t: &str) -> Option<Tk> {
     Some(match t {
         "use" => Tk::Use,
@@ -537,6 +537,7 @@ fn keyword(t: &str) -> Option<Tk> {
         "in" => Tk::In,
         "and" => Tk::And,
         "or" => Tk::Or,
+        "orelse" => Tk::OrElse,
         "as" => Tk::As,
         "defer" => Tk::Defer,
         "spawn" => Tk::Spawn,

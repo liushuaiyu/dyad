@@ -38,6 +38,8 @@ pub enum Tk {
     In,
     And,
     Or,
+    /// orelse（决策 #4：Option 回退专用运算符，or 收窄为 Bool 逻辑或）
+    OrElse,
     As,
     Defer,
     Spawn,

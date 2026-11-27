@@ -105,7 +105,7 @@ fn run_pipeline(cfg: Config, input_path: String) -> Result[List[Label], Pipeline
 fn main():
     let cfg = Config(
         model_path: env.required("MODEL_PATH"),
-        device:     env.get("DEVICE") or "cpu",    # Option 回退默认值
+        device:     env.get("DEVICE") orelse "cpu",  # Option 回退默认值（决策 #4）
         batch_size: 64,
     )
 
@@ -160,7 +160,7 @@ py class torch.Tensor:
 | 20 | 资源释放 | `defer expr` 作用域退出执行 | 模型/文件句柄确定性释放，不等 GC——无 GC 停顿主张的资源管理配套 |
 | 21 | 可变性 | `let` 默认不可变，`let mut` 显式 | AI 生成代码的最常见错误源是意外共享可变状态，mut 是显式标记 |
 | 22 | 循环 | `for x in expr:` + 范围 `0..n` | 唯一的循环结构，无 while 之外的第三种（while 待示例 3 定） |
-| 23 | Option 回退 | `expr or 默认值` | `env.get(k) or "cpu"`；替代 Python `or`/`??` 的二义性，只作用于 Option |
+| 23 | Option 回退 | `expr orelse 默认值` | `env.get(k) orelse "cpu"`；决策 #4（2026-11-27）拆分：`or` 仅 Bool 逻辑或，Option 回退专用 `orelse`（对齐 Rust `unwrap_or`/Swift `??`） |
 | 24 | 元组 | `(A, B)` 类型 + `let (a, b) = ...` 解构 | 多返回值不用 out 参数/可变容器 |
 | 25 | match 臂 | `case P => expr` 单表达式；`case P:` + 缩进块 多语句 | 两种臂形式对应两种场景，可数、可教 |
 | 26 | kwargs 透传 | 命名参数直通 Python kwargs | FFI 调用写法与 Python 原版逐字对应，迁移成本最低 |

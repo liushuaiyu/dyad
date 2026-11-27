@@ -7,10 +7,7 @@ use std::collections::HashMap;
 fn check_src(src: &str) -> (Vec<String>, HashMap<String, String>) {
     let prog = dyad_syntax::parse(src).expect("解析失败");
     let (diags, bindings, _) = check_detailed(&prog);
-    (
-        diags.iter().map(|d| d.code.to_string()).collect(),
-        bindings,
-    )
+    (diags.iter().map(|d| d.code.to_string()).collect(), bindings)
 }
 
 // ── 类型驱动实例化 ──
@@ -92,8 +89,7 @@ fn impl_generic_method() {
 #[test]
 fn builtin_names_still_resolve_outside_gen_scope() {
     // 非泛型 fn 的类型名解析不受泛型作用域影响
-    let (diags, _) = check_src(
-        "fn f(x: Int) -> Int:\n    return x\n\nfn main():\n    let n = f(1)\n",
-    );
+    let (diags, _) =
+        check_src("fn f(x: Int) -> Int:\n    return x\n\nfn main():\n    let n = f(1)\n");
     assert!(diags.is_empty(), "{diags:?}");
 }

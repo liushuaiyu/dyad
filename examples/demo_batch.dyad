@@ -3,7 +3,6 @@
 # 覆盖点：spawn（调用糖 + 闭包两种写法）、join、zip、元组模式 for、
 # 闭包捕获不可变绑定、`+=`、guard + exit、log。
 # v0 解释器为顺序语义：spawn 立即求值任务体，join 直接呈现结果。
-
 enum JobError:
     Empty(String)
 
@@ -20,16 +19,13 @@ fn load_len(cfg: Config, path: String) -> Result[Int, JobError]:
 fn run_one(cfg: Config, path: String) -> Result[Int, JobError]:
     let t = spawn fn() { load_len(cfg, path) }
     match t.join():
-        case Ok(n)  => return Ok(n)
+        case Ok(n) => return Ok(n)
         case Err(e) => return Err(JobError.Empty("{e}"))
 
 fn main():
     let cfg = Config(tag: "batch")
     let files = ["a.txt", "", "c.txt", "d.txt"]
-
-    ## spawn 调用糖：参数在 spawn 时求值
     let tasks = files.map(fn(p) { spawn run_one(cfg, p) })
-
     let mut ok = 0
     let mut failed = 0
     for (path, t) in zip(files, tasks):
@@ -38,7 +34,6 @@ fn main():
                 ok += n
             case Err(e):
                 failed += 1
-
     log.info("{cfg.tag} done: {ok} bytes, {failed} failed")
     guard failed == 0 else:
         exit(1)

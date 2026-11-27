@@ -64,7 +64,7 @@ enum E:
 构造 E.Bad / E.Bad2(3)；方法 impl E:
     fn f(self) -> Int:
 【内建】log.info("x={x} {p.name}")（字符串插值）/ log.error(...)（到 stderr）；
-env.get("K") 返回 String?，可用 or 给默认值：env.get("K") or "cpu"；env.required("K") 返回 String；
+env.get("K") 返回 String?，可用 orelse 给默认值：env.get("K") orelse "cpu"；env.required("K") 返回 String；
 xs.len() / xs.push(v)；s.len()；
 spawn job() 返回 Task；t.join() 返回 Result[T, JoinError[E]]——单层 match 直接拿到任务返回值：
 match t.join():

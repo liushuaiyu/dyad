@@ -880,6 +880,12 @@ impl Compiler {
                         let end = fc.here();
                         fc.patch(j, end);
                     }
+                    BinOp::OrElse => {
+                        let j = fc.emit(Instr::OrElseJump(0));
+                        self.compile_expr(fc, rhs)?;
+                        let end = fc.here();
+                        fc.patch(j, end);
+                    }
                     BinOp::And => {
                         let j = fc.emit(Instr::AndJump(0));
                         self.compile_expr(fc, rhs)?;
@@ -899,7 +905,7 @@ impl Compiler {
                             BinOp::Sub => Instr::Sub,
                             BinOp::Mul => Instr::Mul,
                             BinOp::Div => Instr::Div,
-                            BinOp::Or | BinOp::And => unreachable!(),
+                            BinOp::Or | BinOp::OrElse | BinOp::And => unreachable!(),
                         };
                         fc.emit(instr);
                     }
@@ -941,40 +947,41 @@ impl Compiler {
                     fc.emit(Instr::SpawnName);
                 }
                 match &**inner {
-                // spawn fn(){...}：闭包值入栈，SpawnSeq 建任务（延迟执行）
-                Expr::Closure { .. } => {
-                    self.compile_expr(fc, inner)?;
-                    fc.emit(Instr::SpawnSeq);
-                }
-                // spawn f(a, b)：被调 + 实参入栈，SpawnCall 建任务（参数在 spawn 时求值）
-                // v0 限制：仅 1 段函数/局部值调用（方法调用走 Panic 提示）
-                Expr::Call { callee, args, .. } => {
-                    let spawnable = matches!(&**callee, Expr::Path { segs, .. } if segs.len() == 1);
-                    if !spawnable {
-                        let m = self.str_idx("spawn 暂不支持方法调用形式的任务体");
-                        fc.emit(Instr::Panic(m));
-                    } else {
-                        self.compile_expr(fc, callee)?;
-                        let mut argc = 0u16;
-                        for x in args {
-                            self.compile_expr(fc, &x.value)?;
-                            if x.name.is_some() {
-                                let m = self.str_idx("spawn 暂不支持命名实参");
-                                fc.emit(Instr::Panic(m));
-                            } else {
-                                argc += 1;
+                    // spawn fn(){...}：闭包值入栈，SpawnSeq 建任务（延迟执行）
+                    Expr::Closure { .. } => {
+                        self.compile_expr(fc, inner)?;
+                        fc.emit(Instr::SpawnSeq);
+                    }
+                    // spawn f(a, b)：被调 + 实参入栈，SpawnCall 建任务（参数在 spawn 时求值）
+                    // v0 限制：仅 1 段函数/局部值调用（方法调用走 Panic 提示）
+                    Expr::Call { callee, args, .. } => {
+                        let spawnable =
+                            matches!(&**callee, Expr::Path { segs, .. } if segs.len() == 1);
+                        if !spawnable {
+                            let m = self.str_idx("spawn 暂不支持方法调用形式的任务体");
+                            fc.emit(Instr::Panic(m));
+                        } else {
+                            self.compile_expr(fc, callee)?;
+                            let mut argc = 0u16;
+                            for x in args {
+                                self.compile_expr(fc, &x.value)?;
+                                if x.name.is_some() {
+                                    let m = self.str_idx("spawn 暂不支持命名实参");
+                                    fc.emit(Instr::Panic(m));
+                                } else {
+                                    argc += 1;
+                                }
                             }
+                            fc.emit(Instr::SpawnCall { argc });
                         }
-                        fc.emit(Instr::SpawnCall { argc });
+                    }
+                    // 其他表达式：spawn 时求值，结果包装为即时 Task
+                    _ => {
+                        self.compile_expr(fc, inner)?;
+                        fc.emit(Instr::SpawnSeq);
                     }
                 }
-                // 其他表达式：spawn 时求值，结果包装为即时 Task
-                _ => {
-                    self.compile_expr(fc, inner)?;
-                    fc.emit(Instr::SpawnSeq);
-                }
-                }
-            },
+            }
             Expr::Return { value, .. } => {
                 match value {
                     Some(x) => self.compile_expr(fc, x)?,
@@ -1641,7 +1648,7 @@ impl FnComp {
         match &mut self.code[at] {
             Instr::Jump(t) => *t = target,
             Instr::JumpIfFalse { target: t, .. } => *t = target,
-            Instr::OrJump(t) | Instr::AndJump(t) => *t = target,
+            Instr::OrJump(t) | Instr::OrElseJump(t) | Instr::AndJump(t) => *t = target,
             Instr::Question { epilogue: t, .. } => *t = target,
             Instr::GuardPayload { fail: t, .. } => *t = target,
             Instr::MatchVariant { fail: t, .. } => *t = target,
