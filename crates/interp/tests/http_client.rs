@@ -139,9 +139,10 @@ fn main():
 
 #[test]
 fn http_client_rejects_non_http_url() {
+    // 非 http/https scheme（ftp://）→ Err(String)；https:// 已支持（待办 #21）
     let src = "\
 fn main():
-    match http.get(\"https://example.com/x\"):
+    match http.get(\"ftp://example.com/x\"):
         case Ok(_) => log.info(\"ok\")
         case Err(e) => log.info(\"ERR {e}\")
 ";
@@ -150,5 +151,98 @@ fn main():
     let _ = it.run().expect("interp 运行失败");
     let logs = it.logs.clone();
     assert_eq!(logs.len(), 1, "logs={logs:?}");
-    assert!(logs[0].contains("仅支持 http://"), "logs={logs:?}");
+    assert!(logs[0].contains("仅支持 http:// 或 https://"), "logs={logs:?}");
+}
+
+#[test]
+fn http_client_headers_end_to_end() {
+    // 可选尾参 headers（待办 #21）：get/post 双形态；自定义 Content-Type 不被
+    // §4.4 默认 application/json 覆盖（Map 经 json.parse 构造——无字面量）
+    let (port, requests) = mock_server(vec![(200, "h"), (200, "p"), (200, "c")]);
+    let src = format!(
+        "\
+fn main() -> Result[String, String]:
+    let hs = json.parse(__HS__)?
+    match http.get(\"http://127.0.0.1:{port}/auth\", hs):
+        case Ok(r) => log.info(r.body())
+        case Err(e) => log.info(\"ERR {{e}}\")
+    let ps = json.parse(__PS__)?
+    match http.post(\"http://127.0.0.1:{port}/push\", \"{{{{}}}}\", ps):
+        case Ok(r) => log.info(r.body())
+        case Err(e) => log.info(\"ERR {{e}}\")
+    match http.get(\"http://127.0.0.1:{port}/plain\"):
+        case Ok(r) => log.info(r.body())
+        case Err(e) => log.info(\"ERR {{e}}\")
+    return Ok(\"done\")
+"
+    )
+    // format! 会消化一层 {{ 转义：JSON/花括号字面量经占位符注入（同 e2e 先例）
+    .replace(
+        "__HS__",
+        "\"{{\\\"X-Token\\\": \\\"abc\\\", \\\"Accept\\\": \\\"text/plain\\\"}}\"",
+    )
+    .replace("__PS__", "\"{{\\\"X-Trace\\\": \\\"t1\\\"}}\"");
+    let prog = dyad_syntax::parse(&src).expect("解析失败");
+    let mut it = dyad_interp::Interp::new(&prog);
+    let outcome = it.run().expect("interp 运行失败");
+    assert!(
+        matches!(outcome, dyad_interp::RunOutcome::Done(_)),
+        "{outcome:?}"
+    );
+    let logs = it.logs.clone();
+    assert_eq!(logs, vec!["[info] h", "[info] p", "[info] c"], "{logs:?}");
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "reqs={reqs:?}");
+    // get + headers：自定义头按 Map 字典序发出（Accept 在前）
+    assert!(reqs[0].contains("X-Token: abc"), "reqs={reqs:?}");
+    assert!(reqs[0].contains("Accept: text/plain"), "reqs={reqs:?}");
+    // post + headers：默认 Content-Type 仍在，自定义头追加
+    assert!(reqs[1].contains("X-Trace: t1"), "reqs={reqs:?}");
+    assert!(
+        reqs[1].contains("Content-Type: application/json"),
+        "reqs={reqs:?}"
+    );
+    // 无 headers 单参形态回归：请求头不含自定义项
+    assert!(!reqs[2].contains("X-Token"), "reqs={reqs:?}");
+}
+
+#[test]
+fn https_error_path() {
+    // https:// 走 ureq（rustls）：连接拒绝 → Err(String)（无需真网）
+    let refused = refused_port();
+    let src = format!("\
+fn main():
+    match http.get(\"https://127.0.0.1:{refused}/x\"):
+        case Ok(_) => log.info(\"ok\")
+        case Err(e) => log.info(\"ERR {{e}}\")
+");
+    let prog = dyad_syntax::parse(&src).expect("解析失败");
+    let mut it = dyad_interp::Interp::new(&prog);
+    let _ = it.run().expect("interp 运行失败");
+    let logs = it.logs.clone();
+    assert_eq!(logs.len(), 1, "logs={logs:?}");
+    assert!(logs[0].contains("https 请求失败"), "logs={logs:?}");
+}
+
+/// 真网 TLS 验证（#[ignore]，手动跑：cargo test -- --ignored）；
+/// 无外网/离线环境跳过
+#[test]
+#[ignore]
+fn https_real_network() {
+    let src = "\
+fn main():
+    match http.get(\"https://example.com/\"):
+        case Ok(r) => log.info(\"{r.status()} len={r.body().len()}\")
+        case Err(e) => log.info(\"ERR {e}\")
+";
+    let prog = dyad_syntax::parse(src).expect("解析失败");
+    let mut it = dyad_interp::Interp::new(&prog);
+    let _ = it.run().expect("interp 运行失败");
+    let logs = it.logs.clone();
+    assert_eq!(logs.len(), 1, "logs={logs:?}");
+    assert!(
+        logs[0].starts_with("[info] Ok len=") || logs[0].contains("ERR"),
+        "logs={logs:?}"
+    );
 }

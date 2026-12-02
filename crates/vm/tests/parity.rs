@@ -506,6 +506,128 @@ fn index_out_of_bounds_message() {
     parity_panic("fn main():\n    let xs = [1, 2]\n    log.info(\"{xs[5]}\")\n");
 }
 
+// ── Map.get（缺键 → None，docs/标准库_v1.md §1.3）──
+
+#[test]
+fn map_get_some_none_named_arg() {
+    // interp/vm 双后端：命中 → Some、缺键 → None；契约形参名 key 命名实参对位
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"k\": 1}}")?
+    match m.get("k"):
+        case Some(n) => log.info("k={n}")
+        case None => log.info("missing")
+    match m.get("nope"):
+        case Some(_) => log.info("bug")
+        case None => log.info("none")
+    match m.get(key: "k"):
+        case Some(n) => log.info("named={n}")
+        case None => log.info("named missing")
+    return Ok("done")
+"#;
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec!["[info] k=1", "[info] none", "[info] named=1"]
+    );
+}
+
+#[test]
+fn map_index_missing_key_panic_parity() {
+    let msg = parity_panic(
+        "fn main() -> Result[String, String]:\n    let m = json.parse(\"{{}}\")?\n    let x = m[\"nope\"]\n    return Ok(\"unreachable\")\n",
+    );
+    assert!(msg.contains("Map 无键 nope"), "{msg}");
+}
+
+// ── String 方法广度（待办 #22）──
+
+#[test]
+fn string_breadth_parity() {
+    // interp/vm 双后端逐字一致：contains/find（字符语义）/trim/split/replace
+    let src = r#"fn main():
+    let s = "hello, world"
+    let jp = "日本語テキスト find"
+    let d = "2026-12-02"
+    let c = s.contains("wor")
+    let r = d.replace("-", "/")
+    log.info("{c}")
+    log.info("  pad  ".trim())
+    let parts = "a,b,c".split(",")
+    log.info("{parts[0]}{parts[1]}{parts[2]}")
+    log.info("{parts.len()}")
+    log.info("{r}")
+    match jp.find("find"):
+        case Some(n) => log.info("{n}")
+        case None => log.info("none")
+    match "no-sep".find(","):
+        case Some(_) => log.info("bug")
+        case None => log.info("none")
+"#;
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] true",
+            "[info] pad",
+            "[info] abc",
+            "[info] 3",
+            "[info] 2026/12/02",
+            "[info] 8",
+            "[info] none",
+        ]
+    );
+}
+
+// ── 多 impl From 收敛（待办 #20：from_pool 按载荷类型遍历匹配）──
+
+#[test]
+fn multiple_impl_from_converges_each() {
+    // interp/vm 双后端：E1 → from-E1、E2 → from-E2（单槽覆盖 bug 下两者都走后声明项）
+    let src = r#"enum E1:
+    Fail(String)
+enum E2:
+    Net(Int)
+enum App:
+    Wrapped(String)
+
+impl From[E1] for App:
+    fn from(e: E1) -> App:
+        return App.Wrapped("from-E1")
+
+impl From[E2] for App:
+    fn from(e: E2) -> App:
+        return App.Wrapped("from-E2:{e}")
+
+fn src1() -> Result[Int, E1]:
+    return Err(E1.Fail("boom"))
+
+fn src2() -> Result[Int, E2]:
+    return Err(E2.Net(7))
+
+fn top1() -> Result[String, App]:
+    let a = src1()?
+    return Ok("done")
+
+fn top2() -> Result[String, App]:
+    let b = src2()?
+    return Ok("done")
+
+fn main() -> String:
+    let r1 = top1()
+    let r2 = top2()
+    return "{r1}|{r2}"
+"#;
+    let (out, logs) = parity(src);
+    assert!(logs.is_empty(), "{logs:?}");
+    match out {
+        Out::Done(s) => {
+            assert!(s.contains("from-E1"), "{s}");
+            assert!(s.contains("from-E2:Net(7)"), "{s}");
+        }
+        o => panic!("预期 Done，实际 {o:?}"),
+    }
+}
+
 #[test]
 fn list_map_closure_semantics() {
     let src = "\

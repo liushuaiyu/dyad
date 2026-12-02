@@ -74,6 +74,43 @@ fn d0111_undeclared_py_method_and_call() {
     );
 }
 
+/// D0114（待办 #18）：帧依赖 Python 内建的 FFI 调用提示级警告，每符号一次
+#[test]
+fn d0113_frame_dependent_builtin_hint() {
+    let prog = dyad_syntax::parse(
+        "use py.demo as demo\nfn f() -> Result[Int, PyError]:\n    let a = demo.eval(\"1+1\")?\n    let b = demo.eval(\"2+2\")?\n    return Ok(a + b)\n",
+    )
+    .unwrap();
+    let reg = registry(
+        "py module demo:\n    fn eval(code: String) -> Int    throws\n    fn load(path: String) -> Int    throws\n",
+    );
+    let (diags, _, _) = check_detailed_with_dyi(&prog, &reg);
+    let hints: Vec<_> = diags.iter().filter(|d| d.code == "D0114").collect();
+    assert_eq!(hints.len(), 1, "两次调用只提示一次：{:?}", codes(&diags));
+    assert_eq!(
+        hints[0].severity,
+        dyad_diagnostics::Severity::Hint,
+        "提示级不阻断"
+    );
+    // hint 不阻断：ok 判定只看 Error（D0114 之外零诊断）
+    assert!(
+        diags.iter().all(|d| d.code != "D0101" && d.code != "D0102"),
+        "{:?}",
+        codes(&diags)
+    );
+    // 非名单符号不报（demo.load）
+    let prog2 = dyad_syntax::parse(
+        "use py.demo as demo\nfn f() -> Result[Int, PyError]:\n    let n = demo.load(\"a\")?\n    return Ok(n)\n",
+    )
+    .unwrap();
+    let (diags2, _, _) = check_detailed_with_dyi(&prog2, &reg);
+    assert!(
+        diags2.iter().all(|d| d.code != "D0114"),
+        "{:?}",
+        codes(&diags2)
+    );
+}
+
 /// 实参校验：命名实参按名对位、类型不匹配 D0101、缺参 D0101
 #[test]
 fn dyi_arg_checking() {

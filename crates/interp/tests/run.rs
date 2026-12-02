@@ -667,6 +667,151 @@ fn json_error_paths() {
 
 // ── or / orelse 拆分（决策 #4） ─────────────────────────────
 
+// ── Map.get（缺键 → None；m[key] 索引缺键仍 Panic，docs/标准库_v1.md §1.3）──
+
+#[test]
+fn map_get_some_none() {
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"k\": 1, \"name\": \"Ada\"}}")?
+    match m.get("k"):
+        case Some(n) => log.info("k={n}")
+        case None => log.info("missing")
+    match m.get("nope"):
+        case Some(_) => log.info("bug")
+        case None => log.info("none")
+    return Ok("done")
+"#;
+    let (out, logs) = run(src).unwrap();
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+    assert_eq!(logs, vec!["[info] k=1", "[info] none"]);
+}
+
+#[test]
+fn map_get_named_arg() {
+    // std.dyi 契约形参名 key：命名实参按名对位（rebind_builtin_named）
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"k\": 7}}")?
+    match m.get(key: "k"):
+        case Some(n) => log.info("k={n}")
+        case None => log.info("missing")
+    return Ok("done")
+"#;
+    let (out, logs) = run(src).unwrap();
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+    assert_eq!(logs, vec!["[info] k=7"]);
+}
+
+#[test]
+fn map_index_missing_key_still_panics() {
+    // m[key] 裸索引缺键维持致命（确定性优先，不改裸值语义）
+    let r = run(
+        "fn main() -> Result[String, String]:\n    let m = json.parse(\"{{}}\")?\n    let x = m[\"nope\"]\n    return Ok(\"unreachable\")\n",
+    );
+    let msg = r.err().unwrap();
+    assert!(msg.contains("Map 无键 nope"), "{msg}");
+}
+
+// ── 多 impl From 收敛（待办 #20：from_pool 按载荷类型遍历匹配）──
+
+#[test]
+fn multiple_impl_from_converges_each() {
+    // 两个 impl From[X] for App 共存：E1 → from-E1、E2 → from-E2（旧 bug：单槽
+    // 后写覆盖，两者都走后声明的 from）
+    let src = r#"enum E1:
+    Fail(String)
+enum E2:
+    Net(Int)
+enum App:
+    Wrapped(String)
+
+impl From[E1] for App:
+    fn from(e: E1) -> App:
+        return App.Wrapped("from-E1")
+
+impl From[E2] for App:
+    fn from(e: E2) -> App:
+        return App.Wrapped("from-E2:{e}")
+
+fn src1() -> Result[Int, E1]:
+    return Err(E1.Fail("boom"))
+
+fn src2() -> Result[Int, E2]:
+    return Err(E2.Net(7))
+
+fn top1() -> Result[String, App]:
+    let a = src1()?
+    return Ok("done")
+
+fn top2() -> Result[String, App]:
+    let b = src2()?
+    return Ok("done")
+
+fn main() -> String:
+    let r1 = top1()
+    let r2 = top2()
+    return "{r1}|{r2}"
+"#;
+    let (out, logs) = run(src).unwrap();
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+    assert!(logs.is_empty(), "{logs:?}");
+    match out {
+        Out::Done(s) => {
+            assert!(s.contains("from-E1"), "{s}");
+            assert!(s.contains("from-E2:Net(7)"), "{s}");
+        }
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
+}
+
+// ── String 方法广度（待办 #22：contains/find/trim/split/replace）──
+
+#[test]
+fn string_breadth_end_to_end() {
+    // find 为字符语义（中文字符串 "好" 下标 2，同 len 字符计数）；find 未命中 → None
+    let src = r#"fn main():
+    let s = "hello, world"
+    let jp = "日本語テキスト find"
+    let d = "2026-12-02"
+    let c = s.contains("wor")
+    let r = d.replace("-", "/")
+    log.info("{c}")
+    log.info("  pad  ".trim())
+    let parts = "a,b,c".split(",")
+    log.info("{parts[0]}{parts[1]}{parts[2]}")
+    log.info("{parts.len()}")
+    log.info("{r}")
+    match jp.find("find"):
+        case Some(n) => log.info("{n}")
+        case None => log.info("none")
+    match "no-sep".find(","):
+        case Some(_) => log.info("bug")
+        case None => log.info("none")
+"#;
+    let (out, logs) = run(src).unwrap();
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+    assert_eq!(
+        logs,
+        vec![
+            "[info] true",
+            "[info] pad",
+            "[info] abc",
+            "[info] 3",
+            "[info] 2026/12/02",
+            "[info] 8",
+            "[info] none",
+        ]
+    );
+}
+
+#[test]
+fn string_breadth_empty_sep_panics() {
+    // split 空分隔符 / replace 空 from → Panic（程序员 bug）
+    let r = run("fn main():\n    let xs = \"a\".split(\"\")\n    return\n");
+    assert!(r.err().unwrap().contains("split 分隔符不能为空"));
+    let r = run("fn main():\n    let s = \"a\".replace(\"\", \"b\")\n    return\n");
+    assert!(r.err().unwrap().contains("replace 查找串不能为空"));
+}
+
 #[test]
 fn or_bool_shortcircuit() {
     let (out, _) = run("fn main() -> Bool:\n    return (1 > 2) or (3 > 2)\n").unwrap();

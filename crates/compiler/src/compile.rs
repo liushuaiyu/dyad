@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use dyad_syntax::ast::*;
 use dyad_syntax::Program;
 
-use crate::instr::{CodeObj, CompiledProgram, Const, Instr, ParamInfo};
+use crate::instr::{CodeObj, CompiledProgram, Const, FromConv, Instr, ParamInfo};
 
 /// 内建单段函数（对齐 interp eval_call_path 单段分支）
 const BUILTIN_SINGLE: [&str; 15] = [
@@ -65,6 +65,7 @@ pub fn compile(prog: &Program) -> Result<CompiledProgram, String> {
         code_objects: Vec::new(),
         fns: HashMap::new(),
         methods: HashMap::new(),
+        from_pool: HashMap::new(),
         structs: HashMap::new(),
         struct_musts: HashMap::new(),
         enums: HashMap::new(),
@@ -121,14 +122,19 @@ pub fn compile(prog: &Program) -> Result<CompiledProgram, String> {
                             pending.push((idx, f, true));
                         }
                     }
-                    // impl From[PyError] for E：from 注册到 methods[E]["from"]，
-                    // 供 `?` 传播的 From 收敛（决策 #19）；无 self 参数
+                    // impl From[PyError] for E：from 注册到 methods[E]["from"] 与
+                    // from_pool[E]（多 impl 共存，待办 #20）；无 self 参数
                     ImplTarget::From { for_name, .. } => {
                         let table = cx.methods.entry(for_name.clone()).or_default();
+                        let pool = cx.from_pool.entry(for_name.clone()).or_default();
                         for f in &imp.fns {
                             let idx = cx.code_objects.len() as u32;
                             cx.code_objects.push(Some(placeholder_obj(f, false)));
                             table.insert(f.name.clone(), idx);
+                            pool.push(FromConv {
+                                param: f.params.first().and_then(|p| type_last_name(&p.ty)),
+                                idx,
+                            });
                             pending.push((idx, f, false));
                         }
                     }
@@ -159,6 +165,7 @@ pub fn compile(prog: &Program) -> Result<CompiledProgram, String> {
         main,
         fns: cx.fns,
         methods: cx.methods,
+        from_pool: cx.from_pool,
         structs: cx.structs,
         struct_musts: cx.struct_musts,
         enums: cx.enums,
@@ -222,6 +229,7 @@ struct Compiler {
     code_objects: Vec<Option<CodeObj>>,
     fns: HashMap<String, u32>,
     methods: HashMap<String, HashMap<String, u32>>,
+    from_pool: HashMap<String, Vec<FromConv>>,
     structs: HashMap<String, Vec<String>>,
     struct_musts: HashMap<String, HashMap<String, Vec<Constraint>>>,
     enums: HashMap<String, Vec<(String, usize)>>,

@@ -894,3 +894,118 @@ fn orelse_on_bool_rejected() {
     let (diags, _, _) = check_src("fn f(flag: Bool):\n    let x = flag orelse true\n");
     assert_eq!(diags, vec!["D0101"]);
 }
+
+// ── Map.get（缺键 None 契约，docs/标准库_v1.md §1.3）──
+
+#[test]
+fn map_get_infer_option() {
+    let (diags, b, _) = check_src(
+        "fn f(m: Map[String, Int]):\n    let x = m.get(\"k\")\n    let y = x orelse 0\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    // 缺键语义：返回 Option[V]，orelse 兜底解包
+    assert_eq!(b["f.x"], "Option[Int]");
+    assert_eq!(b["f.y"], "Int");
+}
+
+#[test]
+fn map_get_named_arg_ok() {
+    let (diags, b, _) = check_src("fn f(m: Map[String, Int]):\n    let x = m.get(key: \"k\")\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.x"], "Option[Int]");
+}
+
+#[test]
+fn map_get_match_none_arm() {
+    // match 穷尽性：Some/None 双臂闭合（Option 内建枚举复用）
+    let (diags, _, _) = check_src(
+        "fn f(m: Map[String, Int]) -> Int:\n    return match m.get(\"k\"):\n        case Some(v) => v\n        case None => 0\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn map_get_wrong_key_type_rejected() {
+    let (diags, _, _) = check_src("fn f(m: Map[String, Int]):\n    let x = m.get(1)\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn map_get_wrong_arity_rejected() {
+    let (diags, _, _) = check_src("fn f(m: Map[String, Int]):\n    let x = m.get(\"k\", 2)\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+// ── 多 impl From 收敛（待办 #20：from_pool 遍历匹配，单槽覆盖修复）──
+
+#[test]
+fn multiple_impl_from_all_match() {
+    // 两个 impl From[X] for E 共存：各自的 ? 调用点都能找到对应转换（旧 bug：
+    // methods[E]["from"] 单槽后写覆盖，第一个 impl 的调用点误报「缺少 impl From」）
+    let (diags, _, _) = check_src(
+        "enum E1:\n    Fail\nenum E2:\n    Net\nenum App:\n    Wrapped(String)\n\nimpl From[E1] for App:\n    fn from(e: E1) -> App:\n        return App.Wrapped(\"e1\")\n\nimpl From[E2] for App:\n    fn from(e: E2) -> App:\n        return App.Wrapped(\"e2\")\n\nfn src1() -> Result[Int, E1]:\n    return Err(E1.Fail)\n\nfn src2() -> Result[Int, E2]:\n    return Err(E2.Net)\n\nfn top() -> Result[String, App]:\n    let a = src1()?\n    let b = src2()?\n    return Ok(\"done\")\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn multiple_impl_from_unrelated_type_rejected() {
+    // 第三个错误类型无 impl From → D0101（缺少 impl From）
+    let (diags, _, _) = check_src(
+        "enum E1:\n    Fail\nenum E3:\n    Bad\nenum App:\n    Wrapped(String)\n\nimpl From[E1] for App:\n    fn from(e: E1) -> App:\n        return App.Wrapped(\"e1\")\n\nfn src3() -> Result[Int, E3]:\n    return Err(E3.Bad)\n\nfn top() -> Result[String, App]:\n    let a = src3()?\n    return Ok(\"done\")\n",
+    );
+    assert!(diags.iter().any(|c| c == "D0101"));
+}
+
+// ── http client 可选尾参 headers（待办 #21：双形态按实参个数选形）──
+
+#[test]
+fn http_get_headers_overload_ok() {
+    // 单参（回归）与双参（headers: Map[String, String]）两形态均通过
+    let (diags, _, _) = check_src(
+        "fn f(m: Map[String, String]) -> Result[String, String]:\n    let a = http.get(\"http://x/\")?\n    let b = http.get(\"http://x/\", m)?\n    return Ok(a.body() + b.body())\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn http_post_headers_overload_ok() {
+    let (diags, _, _) = check_src(
+        "fn f(m: Map[String, String]) -> Result[String, String]:\n    let r = http.post(\"http://x/\", \"hi\", m)?\n    return Ok(r.body())\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn http_headers_wrong_type_rejected() {
+    // headers 非 Map[String, String] → D0101
+    let (diags, _, _) = check_src(
+        "fn f() -> Result[String, String]:\n    let r = http.get(\"http://x/\", \"token\")?\n    return Ok(r.body())\n",
+    );
+    assert!(diags.iter().any(|c| c == "D0101"));
+}
+
+// ── String 方法广度（待办 #22：contains/find/trim/split/replace）──
+
+#[test]
+fn string_breadth_infer_ok() {
+    // find 返回 Option[Int]（缺键 None 语义，与 Map.get 同风格）；split → List[String]
+    let (diags, b, _) = check_src(
+        "fn f(s: String) -> Int:\n    let i = s.find(\"a\") orelse 0\n    let parts = s.split(\",\")\n    if s.contains(\"x\"):\n        return i\n    if parts.len() == 0:\n        return -1\n    return s.trim().replace(\"a\", \"b\").len()\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.i"], "Int");
+    assert_eq!(b["f.parts"], "List[String]");
+}
+
+#[test]
+fn string_breadth_wrong_arg_type_rejected() {
+    let (diags, _, _) = check_src("fn f(s: String):\n    let x = s.split(3)\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn string_replace_arity_rejected() {
+    let (diags, _, _) = check_src("fn f(s: String):\n    let x = s.replace(\"a\")\n");
+    assert_eq!(diags, vec!["D0101"]);
+}

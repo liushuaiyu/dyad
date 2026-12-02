@@ -99,6 +99,22 @@ PYTHONPATH=<mock或真实包路径> python scripts/dyi_gen.py <模块名> \
 - `.dyi` 类命名实参 → 按签名绑定；非结构体接收者带命名实参 → 报错。
 - FFI 实参宽松（Py ↔ .dyi 类 compat）；未声明调用 → D0111。
 - `as[T]()` → `Option[Tensor]` 等（决策 #18）。
+- 模块函数名命中帧依赖内建名单 → D0114 提示级警告（每符号一次，见 §6.1）。
+
+### 6.1 FFI 无帧调用边界清单（D0114，2026-12-02）
+
+嵌入解释器（pyo3）直调**依赖调用者帧**的 Python 内建时，Python 侧没有 Dyad 调用者的帧，
+报 `SystemError: frame does not exist`。checker 对 `.dyi` 声明且模块函数名命中下表的调用点
+发提示级警告（不阻断；每符号一次），须在 Python helper 函数体内包装：
+
+| 内建 | 无帧直调行为 | 包装范式 |
+|---|---|---|
+| `eval` / `exec` / `compile` | 不带 globals 时从调用者帧取 locals/globals → SystemError | helper 函数体内调用（`py.calc(expr)` 内部 `eval(expr)`，见 tutorial_react/react_llm.py 的 calc） |
+| `input` | 无交互 stdin 上下文即失败；无帧叠加 | helper 内捕获或改传参 |
+| `locals` / `globals` / `vars` | 返回的是**调用者帧**的名字空间；跨 FFI 返回的是 helper 自己的帧，语义不符预期 | 明确传入所需数据，不在 FFI 边界取帧 |
+
+不在名单：`dir`、`breakpoint`（无帧安全或与 Dyad 运行时无关）。类实例方法（对象方法）
+不依赖调用者帧，不提示；`torch.eval` 等非 `py.` 模块前缀的同名符号不受影响。
 
 ## 7. 双后端一致性
 

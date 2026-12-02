@@ -581,6 +581,9 @@ impl DyiRegistry {
 
 /// 从 .dyad 源文件目录加载注册表（约定：.dyi 与源文件同目录）
 pub fn registry_for_source(src_path: &Path) -> DyiRegistry {
-    let dir = src_path.parent().unwrap_or(Path::new("."));
+    // 裸相对文件名（"a.dyad"）的 parent 是空串，read_dir("") 失败会静默
+    // 丢掉全部 .dyi——回退当前目录
+    let dir = src_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
     DyiRegistry::load_dir(dir).unwrap_or_default()
 }

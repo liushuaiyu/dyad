@@ -68,8 +68,10 @@ pub struct Checker {
     spawn_binds: Vec<(String, String, dyad_syntax::Span)>,
     /// D0110：绑定后以非 join 方式使用（别名/传参/返回/观察）→ 视为逃逸，不提示
     spawn_escaped: std::collections::HashSet<String>,
+    /// D0114：已提示过的帧依赖 FFI 符号（每符号一次，去重）
+    frame_dep_warned: std::collections::HashSet<String>,
     /// 具名函数与内建函数方案
-    fns: HashMap<String, Scheme>,
+    fns: HashMap<String, Vec<Scheme>>,
     /// struct 字段表
     structs: HashMap<String, Vec<(String, TyRef)>>,
     /// 用户声明的 enum 变体表（内建 Result/Option/JoinError 在模式匹配中特判）
@@ -83,6 +85,9 @@ pub struct Checker {
     methods: HashMap<String, HashMap<String, MethodSig>>,
     /// 方法名 → 签名候选（接收者未定时按方法名搜索，保持注册顺序）
     method_index: HashMap<String, Vec<Scheme>>,
+    /// From 收敛候选池（待办 #20）：E → impl From 的 from 方案池；
+    /// 多个 impl From[X] for E 共存（methods[E]["from"] 单槽会被后写覆盖）
+    from_pool: HashMap<String, Vec<Scheme>>,
     cur_ret: Option<TyRef>,
     cur_fn: String,
     /// 当前诊断位置：语句级 span，infer_expr 内被更内层的带 span 表达式覆盖
@@ -132,6 +137,7 @@ impl Checker {
             join_counts: HashMap::new(),
             spawn_binds: Vec::new(),
             spawn_escaped: std::collections::HashSet::new(),
+            frame_dep_warned: std::collections::HashSet::new(),
             fns: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
@@ -139,6 +145,7 @@ impl Checker {
             gen_scopes: Vec::new(),
             methods: HashMap::new(),
             method_index: HashMap::new(),
+            from_pool: HashMap::new(),
             cur_ret: None,
             cur_fn: String::new(),
             cur_span: ZERO_SPAN,
@@ -276,7 +283,12 @@ impl Checker {
         let gens: Vec<u32> = (0..n_gens).map(|_| self.new_var_id()).collect();
         let vars: Vec<TyRef> = gens.iter().map(|g| Rc::new(Ty::Var(*g))).collect();
         let ty = f(self, &vars);
-        self.fns.insert(name.into(), Scheme { gens, ty });
+        // 同名多形态并存（如 http.get 的可选尾参 headers）；用户 fn 重注册用
+        // insert 整表覆盖（REPL 重定义语义）
+        self.fns
+            .entry(name.into())
+            .or_default()
+            .push(Scheme { gens, ty });
     }
 
     fn def_method(
@@ -479,11 +491,19 @@ impl Checker {
         });
 
         // http client（docs/标准库_v1.md §4.4）：连接失败/DNS → Err(String)；
-        // 非 2xx 不是错误（status() 是数据）。Status 枚举本体由用户程序声明（§4.3）
+        // 非 2xx 不是错误（status() 是数据）。Status 枚举本体由用户程序声明（§4.3）。
+        // 可选尾参 headers（待办 #21）：Map[String, String]，双形态并存按实参
+        // 个数选形（fns 表 Vec 化）
         for m in ["http.get", "http.delete"] {
             self.def_fn(m, 0, |_c, _v| {
                 fn_ty(
                     vec![tstring()],
+                    named("Result", vec![named("Response", vec![]), tstring()]),
+                )
+            });
+            self.def_fn(m, 0, |_c, _v| {
+                fn_ty(
+                    vec![tstring(), named("Map", vec![tstring(), tstring()])],
                     named("Result", vec![named("Response", vec![]), tstring()]),
                 )
             });
@@ -492,6 +512,16 @@ impl Checker {
             self.def_fn(m, 0, |_c, _v| {
                 fn_ty(
                     vec![tstring(), tstring()],
+                    named("Result", vec![named("Response", vec![]), tstring()]),
+                )
+            });
+            self.def_fn(m, 0, |_c, _v| {
+                fn_ty(
+                    vec![
+                        tstring(),
+                        tstring(),
+                        named("Map", vec![tstring(), tstring()]),
+                    ],
                     named("Result", vec![named("Response", vec![]), tstring()]),
                 )
             });
@@ -517,6 +547,22 @@ impl Checker {
         self.def_method("String", "len", 0, true, |_c, _v| {
             fn_ty(vec![tstring()], tint())
         });
+        // String 方法广度（待办 #22，2026-12-02）：find 下标为字符语义（同 len）
+        self.def_method("String", "contains", 1, true, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], tbool())
+        });
+        self.def_method("String", "find", 1, true, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], named("Option", vec![tint()]))
+        });
+        self.def_method("String", "trim", 0, true, |_c, _v| {
+            fn_ty(vec![tstring()], tstring())
+        });
+        self.def_method("String", "split", 1, true, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], named("List", vec![tstring()]))
+        });
+        self.def_method("String", "replace", 2, true, |_c, _v| {
+            fn_ty(vec![tstring(), tstring(), tstring()], tstring())
+        });
         self.def_method("List", "len", 1, true, |_c, v| {
             fn_ty(vec![named("List", vec![v[0].clone()])], tint())
         });
@@ -539,6 +585,13 @@ impl Checker {
             fn_ty(
                 vec![named("List", vec![v[0].clone()]), tint()],
                 named("List", vec![named("List", vec![v[0].clone()])]),
+            )
+        });
+        // Map[K, V].get(k: K) -> Option[V]（缺键 None；m[key] 索引缺键仍 Panic）
+        self.def_method("Map", "get", 2, true, |_c, v| {
+            fn_ty(
+                vec![named("Map", vec![v[0].clone(), v[1].clone()]), v[0].clone()],
+                named("Option", vec![v[1].clone()]),
             )
         });
         self.def_method("Task", "join", 2, true, |_c, v| {
@@ -811,7 +864,8 @@ impl Checker {
                 Item::Fn(f) => {
                     self.cur_span = f.span;
                     let sch = self.fn_scheme(f, None);
-                    self.fns.insert(f.name.clone(), sch);
+                    // 用户 fn 重定义覆盖（REPL 语义）：整表 insert
+                    self.fns.insert(f.name.clone(), vec![sch]);
                     // http server 装配校验（D0112）需要形参名/类型/默认值（Ty 不保名）
                     self.fn_params.insert(
                         f.name.clone(),
@@ -911,9 +965,9 @@ impl Checker {
     }
 
     fn collect_impl(&mut self, im: &ImplDef) {
-        let target = match &im.target {
-            ImplTarget::Inherent { name, .. } => name.clone(),
-            ImplTarget::From { for_name, .. } => for_name.clone(),
+        let (target, is_from) = match &im.target {
+            ImplTarget::Inherent { name, .. } => (name.clone(), false),
+            ImplTarget::From { for_name, .. } => (for_name.clone(), true),
         };
         for f in &im.fns {
             let has_self = f.params.first().map_or(false, |p| p.self_);
@@ -921,10 +975,13 @@ impl Checker {
             self.methods.entry(target.clone()).or_default().insert(
                 f.name.clone(),
                 MethodSig {
-                    scheme: sch,
+                    scheme: sch.clone(),
                     has_self,
                 },
             );
+            if is_from {
+                self.from_pool.entry(target.clone()).or_default().push(sch);
+            }
         }
     }
 
@@ -2016,7 +2073,7 @@ impl Checker {
                 self.note_spawn_escape(name);
                 return t;
             }
-            let sch = self.fns.get(name).cloned();
+            let sch = self.fns.get(name).and_then(|l| self.pick_fn(l, None));
             if let Some(sch) = sch {
                 return self.instantiate(&sch);
             }
@@ -2146,7 +2203,10 @@ impl Checker {
                 }
             }
             // 具名函数 / 内建函数
-            let sch = self.fns.get(name).cloned();
+            let sch = self
+                .fns
+                .get(name)
+                .and_then(|l| self.pick_fn(l, Some(args.len())));
             if let Some(sch) = sch {
                 let sig = self.instantiate(&sch);
                 let parts = match &*sig {
@@ -2221,7 +2281,10 @@ impl Checker {
         }
         // 内建点分函数（log.info / env.get / fs.glob / csv.read / concurrent.dump）
         let dotted = segs.join(".");
-        let sch = self.fns.get(&dotted).cloned();
+        let sch = self
+            .fns
+            .get(&dotted)
+            .and_then(|l| self.pick_fn(l, Some(args.len())));
         if let Some(sch) = sch {
             let sig = self.instantiate(&sch);
             let parts = match &*sig {
@@ -2243,6 +2306,24 @@ impl Checker {
             None
         };
         self.infer_method_call(&recv, &name, args, recv_var)
+    }
+
+    /// 多形态内建按实参个数选形（fns 表 Vec 化，待办 #21）；单条直通；
+    /// 裸引用（无实参信息）取首个
+    fn pick_fn(&self, list: &[Scheme], nargs: Option<usize>) -> Option<Scheme> {
+        if list.len() == 1 {
+            return Some(list[0].clone());
+        }
+        match nargs {
+            None => list.first().cloned(),
+            Some(n) => list
+                .iter()
+                .find(|s| match &*self.resolve(&s.ty) {
+                    Ty::Fn { params, .. } => params.len() == n,
+                    _ => true,
+                })
+                .cloned(),
+        }
     }
 
     fn check_struct_lit(&mut self, sname: &str, fields: &[(String, TyRef)], args: &[Arg]) -> TyRef {
@@ -2546,6 +2627,7 @@ impl Checker {
     fn infer_py_module_call(&mut self, module: &str, fn_path: &[String], args: &[Arg]) -> TyRef {
         // 模块函数（含点分名 cuda.is_available）
         if let Some(df) = self.dyi.module_fn(module, fn_path).cloned() {
+            self.hint_frame_dep(&df.full);
             return self.call_dyi_fn(&df, args);
         }
         // 类级接口（classmethod / staticmethod）：AutoTokenizer.from_pretrained
@@ -2580,7 +2662,29 @@ impl Checker {
         tunknown()
     }
 
-    /// 检查 .dyi 函数调用：命名实参按名对位、位置实参按序对位、覆盖与类型校验
+    /// D0114（提示级，不阻断）：帧依赖 Python 内建的 .dyi 声明调用点，每符号一次。
+    /// 嵌入解释器（pyo3）直调报 SystemError: frame does not exist，须在 Python
+    /// helper 函数体内包装（如 tutorial_react/react_llm.py 的 calc 内部 eval）。
+    /// 仅 py 模块函数路径触发（infer_py_module_call）；类实例方法是对象方法，
+    /// 不依赖调用者帧，不在名单语义内
+    const FRAME_DEPENDENT_BUILTINS: [&'static str; 7] = [
+        "eval", "exec", "compile", "input", "locals", "globals", "vars",
+    ];
+
+    fn hint_frame_dep(&mut self, full: &str) {
+        let bare = full.rsplit('.').next().unwrap_or("");
+        if Self::FRAME_DEPENDENT_BUILTINS.contains(&bare)
+            && self.frame_dep_warned.insert(full.to_string())
+        {
+            self.report_hint(
+                "D0114",
+                format!(
+                    "FFI 无帧调用边界：{full} 依赖 Python 调用者帧，嵌入解释器直调报 SystemError: frame does not exist——须在 Python helper 函数体内包装（如 py.calc(expr) 内部 eval，见 tutorial_react/react_llm.py 的 calc）"
+                ),
+            );
+        }
+    }
+
     fn call_dyi_fn(&mut self, df: &dyad_syntax::dyi::DyiFn, args: &[Arg]) -> TyRef {
         let non_self: Vec<_> = df
             .params
@@ -2740,24 +2844,28 @@ impl Checker {
         }
     }
 
-    /// From 转换解析：impl From[E] for X 的 from(e: E) -> X
+    /// From 转换解析：impl From[E] for X 的 from(e: E) -> X；
+    /// 遍历 from_pool[X]（待办 #20：多 impl 共存，任一载荷类型单化成功即有转换）
     fn has_from(&mut self, err: &TyRef, re: &TyRef) -> bool {
         let rer = self.resolve(re);
         let name = match &*rer {
             Ty::Named { name, .. } => name.clone(),
             _ => return false,
         };
-        let sig = self
-            .methods
-            .get(&name)
-            .and_then(|m| m.get("from"))
-            .map(|m| m.scheme.clone());
-        let Some(sch) = sig else { return false };
-        let s = self.instantiate(&sch);
-        match &*s {
-            Ty::Fn { params, .. } if !params.is_empty() => self.sub.unify(err, &params[0]).is_ok(),
-            _ => false,
+        let Some(schemes) = self.from_pool.get(&name).cloned() else {
+            return false;
+        };
+        for sch in schemes {
+            let s = self.instantiate(&sch);
+            if let Ty::Fn { params, .. } = &*s {
+                if let Some(p) = params.first() {
+                    if self.sub.unify(err, p).is_ok() {
+                        return true;
+                    }
+                }
+            }
         }
+        false
     }
 
     fn infer_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> TyRef {

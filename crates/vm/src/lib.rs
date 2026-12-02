@@ -2042,17 +2042,20 @@ impl Vm {
             }
             "http.get" | "http.post" | "http.put" | "http.delete" => {
                 // 签名契约 docs/标准库_v1.md §4.4（复用 interp client helper，双后端一致）：
-                // 连接失败/DNS → Err(String)；非 2xx 不是错误（status() 是数据）
-                let arity = if path == "http.get" || path == "http.delete" {
-                    1
-                } else {
-                    2
-                };
-                need(arity, args.len())?;
+                // 连接失败/DNS → Err(String)；非 2xx 不是错误（status() 是数据）。
+                // 可选尾参 headers（待办 #21）：Map[String, String]，位置实参
+                let base = if path == "http.get" || path == "http.delete" { 1 } else { 2 };
+                if args.len() != base && args.len() != base + 1 {
+                    return Err(Flow::Panic(format!(
+                        "{path} 参数个数不符：期望 {base} 或 {}，实际 {}",
+                        base + 1,
+                        args.len()
+                    )));
+                }
                 let Value::Str(url) = &args[0] else {
                     return Err(Flow::Panic(format!("{path} url 参数应为 String")));
                 };
-                let body = if arity == 2 {
+                let body = if base == 2 {
                     match &args[1] {
                         Value::Str(s) => Some(s.as_str()),
                         _ => return Err(Flow::Panic(format!("{path} body 参数应为 String"))),
@@ -2060,8 +2063,30 @@ impl Vm {
                 } else {
                     None
                 };
+                let headers = match args.get(base) {
+                    Some(Value::Map(m)) => {
+                        let mut hs = Vec::with_capacity(m.borrow().len());
+                        for (k, v) in m.borrow().iter() {
+                            match v {
+                                Value::Str(s) => hs.push((k.clone(), s.clone())),
+                                _ => {
+                                    return Err(Flow::Panic(format!(
+                                        "{path} headers 值应为 String：{k}"
+                                    )))
+                                }
+                            }
+                        }
+                        hs
+                    }
+                    Some(_) => {
+                        return Err(Flow::Panic(format!(
+                            "{path} headers 参数应为 Map[String, String]"
+                        )))
+                    }
+                    None => Vec::new(),
+                };
                 let method = path.strip_prefix("http.").unwrap().to_uppercase();
-                Ok(Some(match http_client_request(&method, url, body) {
+                Ok(Some(match http_client_request(&method, url, body, &headers) {
                     Ok((status, resp_body)) => {
                         Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
                             status,
@@ -2175,6 +2200,73 @@ impl Vm {
         }
         match (&recv, name) {
             (Value::Str(s), "len") => Ok(MethodOut::Value(Value::Int(s.chars().count() as i64))),
+            // String 方法广度（待办 #22）：find 下标为字符语义（同 len）；
+            // split 空分隔符 / replace 空 from → Panic（程序员 bug）
+            (Value::Str(s), "contains") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("contains 需要 1 个参数".into()));
+                }
+                let Value::Str(sub) = &pos[0] else {
+                    return Err(Flow::Panic("contains 参数应为 String".into()));
+                };
+                Ok(MethodOut::Value(Value::Bool(s.contains(sub.as_str()))))
+            }
+            (Value::Str(s), "find") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("find 需要 1 个参数".into()));
+                }
+                let Value::Str(sub) = &pos[0] else {
+                    return Err(Flow::Panic("find 参数应为 String".into()));
+                };
+                let idx = s
+                    .find(sub.as_str())
+                    .map(|b| s[..b].chars().count() as i64);
+                Ok(MethodOut::Value(
+                    idx.map_or_else(Value::option_none, |i| Value::option_some(Value::Int(i))),
+                ))
+            }
+            (Value::Str(s), "trim") => {
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("trim 不需要参数".into()));
+                }
+                Ok(MethodOut::Value(Value::Str(s.trim().to_string())))
+            }
+            (Value::Str(s), "split") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("split 需要 1 个参数".into()));
+                }
+                let Value::Str(sep) = &pos[0] else {
+                    return Err(Flow::Panic("split 分隔符应为 String".into()));
+                };
+                if sep.is_empty() {
+                    return Err(Flow::Panic("split 分隔符不能为空".into()));
+                }
+                let parts: Vec<Value> = s
+                    .split(sep.as_str())
+                    .map(|p| Value::Str(p.to_string()))
+                    .collect();
+                Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(
+                    parts,
+                )))))
+            }
+            (Value::Str(s), "replace") => {
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("replace 需要 2 个参数".into()));
+                }
+                let Value::Str(from) = &pos[0] else {
+                    return Err(Flow::Panic("replace 第一参数应为 String".into()));
+                };
+                let Value::Str(to) = &pos[1] else {
+                    return Err(Flow::Panic("replace 第二参数应为 String".into()));
+                };
+                if from.is_empty() {
+                    return Err(Flow::Panic("replace 查找串不能为空".into()));
+                }
+                Ok(MethodOut::Value(Value::Str(s.replace(
+                    from.as_str(),
+                    to.as_str(),
+                ))))
+            }
             (Value::List(l), "len") => Ok(MethodOut::Value(Value::Int(l.borrow().len() as i64))),
             (Value::List(l), "push") => {
                 if pos.len() != 1 {
@@ -2206,6 +2298,31 @@ impl Vm {
                     out.push(Value::List(Rc::new(RefCell::new(chunk.to_vec()))));
                 }
                 Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
+            }
+            (Value::Map(_), "get") => {
+                // 缺键 → None（docs/标准库_v1.md §1.3）；m[key] 索引缺键仍 Panic
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("get 需要 1 个参数".into()));
+                }
+                let k = match &pos[0] {
+                    Value::Str(k) => k.clone(),
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "Map.get 键应为 String，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                if let Value::Map(m) = &recv {
+                    let v = m
+                        .borrow()
+                        .get(&k)
+                        .cloned()
+                        .map_or_else(Value::option_none, Value::option_some);
+                    Ok(MethodOut::Value(v))
+                } else {
+                    unreachable!()
+                }
             }
             (Value::Task(t), "status") => {
                 // 决策 #15：任务状态观测 → TaskStatus 内建枚举
@@ -2614,7 +2731,8 @@ impl Vm {
     // ── must 校验（对齐 interp apply_must/must_int/must_len；参数求值走 mini-eval）──
 
     /// `?` 传播前的 From 转换（决策 #19，对齐 interp convert_err_via_from）：
-    /// err 侧载荷类型 ≠ 当前函数错误类型时，查 impl From[X] for E（methods[E]["from"]）转换
+    /// err 侧载荷类型 ≠ 当前函数错误类型时，查 from_pool[E] 转换（待办 #20：
+    /// 多 impl From[X] for E 按载荷类型名遍历匹配，None 参数作兜底候选）
     pub fn convert_err_via_from(&mut self, v: Value, code: &Rc<CodeObj>) -> Result<Value, Flow> {
         let Some(err_ty) = &code.err_ty else {
             return Ok(v);
@@ -2633,12 +2751,22 @@ impl Vm {
         if payload_ty.as_deref() == Some(err_ty.as_str()) {
             return Ok(v); // 同类型，无需转换
         }
-        if let Some(&idx) = self.prog.methods.get(err_ty).and_then(|m| m.get("from")) {
-            let conv = Rc::new(self.prog.code_objects[idx as usize].clone());
-            let depth = self.frames.len();
-            self.push_fn_frame(conv, vec![payload])?;
-            if let Ok(FrameOut::Value(r) | FrameOut::ErrVal(r)) = self.exec_frames(depth) {
-                return Ok(Value::result_err(r));
+        if let Some(pool) = self.prog.from_pool.get(err_ty) {
+            // 载荷类型名不可知（Py 句柄等）：取首个候选（单 impl 先例）
+            let cand = match &payload_ty {
+                None => pool.first(),
+                Some(name) => pool
+                    .iter()
+                    .find(|c| c.param.as_deref() == Some(name.as_str()))
+                    .or_else(|| pool.iter().find(|c| c.param.is_none())),
+            };
+            if let Some(c) = cand {
+                let conv = Rc::new(self.prog.code_objects[c.idx as usize].clone());
+                let depth = self.frames.len();
+                self.push_fn_frame(conv, vec![payload])?;
+                if let Ok(FrameOut::Value(r) | FrameOut::ErrVal(r)) = self.exec_frames(depth) {
+                    return Ok(Value::result_err(r));
+                }
             }
         }
         Ok(v)

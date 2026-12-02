@@ -207,6 +207,9 @@ pub struct Interp {
     fns: HashMap<String, Rc<FnDef>>,
     /// impl 方法表：类型名 → 方法名 → 定义
     methods: HashMap<String, HashMap<String, Rc<FnDef>>>,
+    /// From 收敛候选池（待办 #20）：E → (载荷类型短名, from 定义)；
+    /// 多个 impl From[X] for E 共存，运行时按载荷类型名遍历匹配
+    from_pool: HashMap<String, Vec<(Option<String>, Rc<FnDef>)>>,
     /// struct 名 → 字段名集合（字面量构造校验）
     structs: HashMap<String, Vec<String>>,
     /// struct 名 → 字段名 → must 约束（定位主张 #4：契约运行时执行）
@@ -236,6 +239,7 @@ impl Interp {
         let mut it = Interp {
             fns: HashMap::new(),
             methods: HashMap::new(),
+            from_pool: HashMap::new(),
             structs: HashMap::new(),
             struct_musts: HashMap::new(),
             enums: HashMap::new(),
@@ -263,6 +267,7 @@ impl Interp {
         Interp {
             fns: HashMap::new(),
             methods: HashMap::new(),
+            from_pool: HashMap::new(),
             structs: HashMap::new(),
             struct_musts: HashMap::new(),
             enums: HashMap::new(),
@@ -320,12 +325,18 @@ impl Interp {
                                 table.insert(f.name.clone(), Rc::new(f.clone()));
                             }
                         }
-                        // impl From[PyError] for E：from 注册到 methods[E]["from"]，
-                        // 供 `?` 传播的 From 收敛（决策 #19）；无 self 参数
+                        // impl From[PyError] for E：from 注册到 methods[E]["from"] 与
+                        // from_pool[E]（多 impl 共存，待办 #20）；无 self 参数
                         ImplTarget::From { for_name, .. } => {
                             let table = self.methods.entry(for_name.clone()).or_default();
+                            let pool = self.from_pool.entry(for_name.clone()).or_default();
                             for f in &imp.fns {
-                                table.insert(f.name.clone(), Rc::new(f.clone()));
+                                let fd = Rc::new(f.clone());
+                                table.insert(f.name.clone(), fd.clone());
+                                pool.push((
+                                    f.params.first().and_then(|p| type_last_name(&p.ty)),
+                                    fd,
+                                ));
                             }
                         }
                     }
@@ -1363,7 +1374,8 @@ impl Interp {
     }
 
     /// `?` 传播前的 From 转换（决策 #19）：
-    /// err 侧载荷类型 ≠ 当前函数错误类型时，查 impl From[X] for E（methods[E]["from"]）转换
+    /// err 侧载荷类型 ≠ 当前函数错误类型时，查 from_pool[E] 转换（待办 #20：
+    /// 多 impl From[X] for E 按载荷类型名遍历匹配，None 参数作兜底候选）
     fn convert_err_via_from(&mut self, v: Value) -> Value {
         let err_ty = self.frames.last().and_then(|f| f.err_ty.clone());
         let Some(err_ty) = err_ty else { return v };
@@ -1381,11 +1393,17 @@ impl Interp {
         if payload_ty.as_deref() == Some(err_ty.as_str()) {
             return v; // 同类型，无需转换
         }
-        let conv = self
-            .methods
-            .get(&err_ty)
-            .and_then(|m| m.get("from"))
-            .cloned();
+        let conv = self.from_pool.get(&err_ty).and_then(|pool| {
+            let cand = match &payload_ty {
+                // 载荷类型名不可知（Py 句柄等）：取首个候选（单 impl 先例）
+                None => pool.first(),
+                Some(name) => pool
+                    .iter()
+                    .find(|(p, _)| p.as_deref() == Some(name.as_str()))
+                    .or_else(|| pool.iter().find(|(p, _)| p.is_none())),
+            };
+            cand.map(|(_, f)| f.clone())
+        });
         if let Some(conv) = conv {
             if let Ok(converted) = self.call_fn_def(&conv, vec![payload]) {
                 return Value::EnumVariant {
@@ -1718,13 +1736,23 @@ impl Interp {
                 }
                 ("http", op @ ("get" | "post" | "put" | "delete")) => {
                     // 签名契约 docs/标准库_v1.md §4.4：连接失败/DNS → Err(String) 沿
-                    // `?` 传播；非 2xx 不是错误（status() 是数据），统一 Ok(Response)
-                    let arity = if op == "get" || op == "delete" { 1 } else { 2 };
-                    require_args(&format!("http.{op}"), &pos, &named, arity)?;
+                    // `?` 传播；非 2xx 不是错误（status() 是数据），统一 Ok(Response)。
+                    // 可选尾参 headers（待办 #21）：Map[String, String]，位置实参
+                    let base = if op == "get" || op == "delete" { 1 } else { 2 };
+                    if pos.len() != base && pos.len() != base + 1 {
+                        return Err(Flow::Panic(format!(
+                            "http.{op} 参数个数不符：期望 {base} 或 {}，实际 {}",
+                            base + 1,
+                            pos.len() + named.len()
+                        )));
+                    }
+                    if !named.is_empty() {
+                        return Err(Flow::Panic(format!("http.{op} 暂只支持位置实参")));
+                    }
                     let Value::Str(url) = &pos[0] else {
                         return Err(Flow::Panic(format!("http.{op} url 参数应为 String")));
                     };
-                    let body = if arity == 2 {
+                    let body = if op == "post" || op == "put" {
                         match &pos[1] {
                             Value::Str(s) => Some(s.as_str()),
                             _ => {
@@ -1734,7 +1762,29 @@ impl Interp {
                     } else {
                         None
                     };
-                    return Ok(match http_client_request(&op.to_uppercase(), url, body) {
+                    let headers = match pos.get(base) {
+                        Some(Value::Map(m)) => {
+                            let mut hs = Vec::with_capacity(m.borrow().len());
+                            for (k, v) in m.borrow().iter() {
+                                match v {
+                                    Value::Str(s) => hs.push((k.clone(), s.clone())),
+                                    _ => {
+                                        return Err(Flow::Panic(format!(
+                                            "http.{op} headers 值应为 String：{k}"
+                                        )))
+                                    }
+                                }
+                            }
+                            hs
+                        }
+                        Some(_) => {
+                            return Err(Flow::Panic(format!(
+                                "http.{op} headers 参数应为 Map[String, String]"
+                            )))
+                        }
+                        None => Vec::new(),
+                    };
+                    return Ok(match http_client_request(&op.to_uppercase(), url, body, &headers) {
                         Ok((status, resp_body)) => {
                             Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
                                 status,
@@ -1962,6 +2012,78 @@ impl Interp {
                     return Ok(Value::Int(s.chars().count() as i64));
                 }
             }
+            // String 方法广度（待办 #22）：find 下标为字符语义（同 len）；
+            // split 空分隔符 / replace 空 from → Panic（程序员 bug）
+            (Value::Str(_), "contains") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("contains 需要 1 个参数".into()));
+                }
+                let Value::Str(sub) = &pos[0] else {
+                    return Err(Flow::Panic("contains 参数应为 String".into()));
+                };
+                if let Value::Str(s) = &recv {
+                    return Ok(Value::Bool(s.contains(sub.as_str())));
+                }
+            }
+            (Value::Str(_), "find") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("find 需要 1 个参数".into()));
+                }
+                let Value::Str(sub) = &pos[0] else {
+                    return Err(Flow::Panic("find 参数应为 String".into()));
+                };
+                if let Value::Str(s) = &recv {
+                    let idx = s
+                        .find(sub.as_str())
+                        .map(|b| s[..b].chars().count() as i64);
+                    return Ok(idx.map_or_else(Value::option_none, |i| {
+                        Value::option_some(Value::Int(i))
+                    }));
+                }
+            }
+            (Value::Str(_), "trim") => {
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("trim 不需要参数".into()));
+                }
+                if let Value::Str(s) = &recv {
+                    return Ok(Value::Str(s.trim().to_string()));
+                }
+            }
+            (Value::Str(_), "split") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("split 需要 1 个参数".into()));
+                }
+                let Value::Str(sep) = &pos[0] else {
+                    return Err(Flow::Panic("split 分隔符应为 String".into()));
+                };
+                if sep.is_empty() {
+                    return Err(Flow::Panic("split 分隔符不能为空".into()));
+                }
+                if let Value::Str(s) = &recv {
+                    let parts: Vec<Value> = s
+                        .split(sep.as_str())
+                        .map(|p| Value::Str(p.to_string()))
+                        .collect();
+                    return Ok(Value::List(Rc::new(RefCell::new(parts))));
+                }
+            }
+            (Value::Str(_), "replace") => {
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("replace 需要 2 个参数".into()));
+                }
+                let Value::Str(from) = &pos[0] else {
+                    return Err(Flow::Panic("replace 第一参数应为 String".into()));
+                };
+                let Value::Str(to) = &pos[1] else {
+                    return Err(Flow::Panic("replace 第二参数应为 String".into()));
+                };
+                if from.is_empty() {
+                    return Err(Flow::Panic("replace 查找串不能为空".into()));
+                }
+                if let Value::Str(s) = &recv {
+                    return Ok(Value::Str(s.replace(from.as_str(), to.as_str())));
+                }
+            }
             (Value::List(_), "len") => {
                 if let Value::List(l) = &recv {
                     return Ok(Value::Int(l.borrow().len() as i64));
@@ -2002,6 +2124,28 @@ impl Interp {
                         .map(|c| Value::List(Rc::new(RefCell::new(c.to_vec()))))
                         .collect();
                     return Ok(Value::List(Rc::new(RefCell::new(chunks))));
+                }
+            }
+            (Value::Map(_), "get") => {
+                // 缺键 → None（docs/标准库_v1.md §1.3）；m[key] 索引缺键仍 Panic
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("get 需要 1 个参数".into()));
+                }
+                let k = match &pos[0] {
+                    Value::Str(k) => k.clone(),
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "Map.get 键应为 String，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                if let Value::Map(m) = &recv {
+                    return Ok(m
+                        .borrow()
+                        .get(&k)
+                        .cloned()
+                        .map_or_else(Value::option_none, Value::option_some));
                 }
             }
             (Value::Task(_), "status") => {
@@ -2766,28 +2910,37 @@ fn json_error_body(msg: &str) -> String {
 
 // ── http client 共享辅助（docs/标准库_v1.md §4.4，interp/vm 双后端一致）──
 //
-// v1 决策：client 为有界阻塞调用（同 fs.read 先例，vm 可复用）；仅支持 http://
-// （https 需 TLS，挂账）；无超时参数（§4.4：出现真实需求走 RFC）；响应仅识别
-// Content-Length，否则读到连接关闭（chunked 挂账）。连接失败 / DNS / 非法
-// URL → Err(String)；非 2xx 不是错误，status() 是数据。
+// v1 决策：client 为有界阻塞调用（同 fs.read 先例，vm 可复用）；无超时参数
+// （§4.4：出现真实需求走 RFC）；响应仅识别 Content-Length，否则读到连接关闭
+// （chunked 挂账）。连接失败 / DNS / 非法 URL → Err(String)；非 2xx 不是错误，
+// status() 是数据。https:// 走 ureq（rustls，纯 Rust TLS，待办 #21 2026-12-02
+// 定案），http:// 走 std::net 手写 HTTP/1.1（行为冻结不迁移）。
 
-/// 最小 HTTP/1.1 客户端请求：返回 (状态码, 响应体文本)
+/// 最小 HTTP/1.1 客户端请求：返回 (状态码, 响应体文本)；
+/// headers 为自定义请求头（可选尾参，追加在默认头之后）
 pub fn http_client_request(
     method: &str,
     url: &str,
     body: Option<&str>,
+    headers: &[(String, String)],
 ) -> Result<(u16, String), String> {
+    if url.starts_with("https://") {
+        return https_client_request(method, url, body, headers);
+    }
     use std::io::Write;
     let (host, port, path) = parse_http_url(url)?;
     let mut stream = std::net::TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("连接 {host}:{port} 失败：{e}"))?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(b) = body {
-        // §4.4 冻结：post/put 以 application/json 发送
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            b.len()
-        ));
+        // §4.4 冻结：post/put 以 application/json 发送（自定义 Content-Type 时不覆盖）
+        if !has_header(headers, "Content-Type") {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
     if let Some(b) = body {
@@ -2799,11 +2952,55 @@ pub fn http_client_request(
     read_http_response(&mut stream)
 }
 
-/// URL 解析：仅 http://host[:port]/path（默认端口 80；路径缺省 "/"）
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+/// https:// 请求：ureq + rustls。非 2xx 不是错误（§4.4）——ureq 的
+/// Error::Status 携带响应，拆包当正常响应处理（status() 是数据）
+fn https_client_request(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    headers: &[(String, String)],
+) -> Result<(u16, String), String> {
+    let agent = ureq::AgentBuilder::new().build();
+    let mut req = match method {
+        "GET" => agent.get(url),
+        "POST" => agent.post(url),
+        "PUT" => agent.put(url),
+        "DELETE" => agent.delete(url),
+        _ => return Err(format!("不支持的 http 方法 \"{method}\"")),
+    };
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let result = if let Some(b) = body {
+        if !has_header(headers, "Content-Type") {
+            req = req.set("Content-Type", "application/json");
+        }
+        req.send_string(b)
+    } else {
+        req.call()
+    };
+    let resp = match result {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => return Err(format!("https 请求失败：{e}")),
+    };
+    let status = resp.status();
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("https 响应读取失败：{e}"))?;
+    Ok((status, text))
+}
+
+/// URL 解析：仅 http://host[:port]/path（默认端口 80；路径缺省 "/"）；
+/// https:// 已在 http_client_request 分流
 fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
     let rest = url
         .strip_prefix("http://")
-        .ok_or_else(|| "仅支持 http:// URL（v1 不做 https）".to_string())?;
+        .ok_or_else(|| "非法 URL：仅支持 http:// 或 https://".to_string())?;
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -3313,11 +3510,12 @@ pub fn struct_to_json_map(v: &Value) -> Result<Value, String> {
     }
 }
 
-/// 接收者值 → std.dyi 契约类名（None = 无契约内建，如 Map：维持仅位置实参）
+/// 接收者值 → std.dyi 契约类名（None = 无契约内建：维持仅位置实参）
 fn std_class_of(v: &Value) -> Option<&'static str> {
     match v {
         Value::Str(_) => Some("String"),
         Value::List(_) => Some("List"),
+        Value::Map(_) => Some("Map"),
         Value::Task(_) => Some("Task"),
         Value::Channel(_) => Some("Channel"),
         Value::Semaphore(_) => Some("Semaphore"),

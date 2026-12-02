@@ -6,3 +6,6 @@ edition = "2021"
 [dependencies]
 dyad-syntax = { path = "../syntax" }
 pyo3 = { version = "0.27", features = ["auto-initialize"] }
+# https:// client（待办 #21，2026-12-02 定案：Rust 内建 rustls，无 Python 依赖；
+# 纯阻塞，同 std::net 先例；default-features 关掉 gzip 等非必需）
+ureq = { version = "2", default-features = false, features = ["tls"] }

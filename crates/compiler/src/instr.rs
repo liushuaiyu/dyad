@@ -66,6 +66,9 @@ pub struct CompiledProgram {
     pub fns: HashMap<String, u32>,
     /// impl 方法表：类型名 → 方法名 → code object 下标
     pub methods: HashMap<String, HashMap<String, u32>>,
+    /// From 收敛候选池（待办 #20）：E → 候选列表；多个 impl From[X] for E 共存，
+    /// 运行时按载荷类型短名遍历匹配（None = 参数未注解/复杂类型，兜底候选）
+    pub from_pool: HashMap<String, Vec<FromConv>>,
     /// struct 名 → 字段名集合（声明序）
     pub structs: HashMap<String, Vec<String>>,
     /// struct 名 → 字段名 → must 约束（构造点/赋值点运行时执行）
@@ -74,6 +77,14 @@ pub struct CompiledProgram {
     pub enums: HashMap<String, Vec<(String, usize)>>,
     /// FFI：use py.<模块> [as 别名] → (别名, 模块名)（决策 #16；VM 运行时导入）
     pub py_imports: Vec<(String, String)>,
+}
+
+/// From 收敛候选（待办 #20）：载荷类型短名（对齐 interp payload_type_name 的
+/// Struct/Enum 名）+ from 方法 code object 下标
+#[derive(Debug, Clone)]
+pub struct FromConv {
+    pub param: Option<String>,
+    pub idx: u32,
 }
 
 /// 指令（栈式 + 局部槽位化；语义对齐 interp）

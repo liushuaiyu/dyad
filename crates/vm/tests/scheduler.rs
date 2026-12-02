@@ -434,3 +434,53 @@ fn main():
         "logs={logs:?}"
     );
 }
+
+/// 按请求头应答的 mock：请求含 `needle` → (200, hit)，否则 (404, miss)
+fn mock_http_conditional(needle: &str, hit: &str, miss: &str) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock 绑定失败");
+    let port = listener.local_addr().unwrap().port();
+    let needle = needle.to_string();
+    let hit = hit.to_string();
+    let miss = miss.to_string();
+    std::thread::spawn(move || loop {
+        let Ok((mut stream, _)) = listener.accept() else { return };
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let (code, body) = if req.contains(&needle) {
+            (200, hit.as_str())
+        } else {
+            (404, miss.as_str())
+        };
+        let resp = format!(
+            "HTTP/1.1 {code} {r}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+            r = if code == 200 { "OK" } else { "Not Found" }
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+    port
+}
+
+#[test]
+fn http_client_headers_on_vm() {
+    // 可选尾参 headers（待办 #21）：vm 分派传参对齐 interp（共享 helper 发送）
+    let port = mock_http_conditional("X-Token: abc", "auth-ok", "denied");
+    let src = format!(
+        "\
+fn main() -> Result[String, String]:
+    let hs = json.parse(\"{{{{\\\"X-Token\\\": \\\"abc\\\"}}}}\")?
+    match http.get(\"http://127.0.0.1:{port}/auth\", hs):
+        case Ok(r) => log.info(r.body())
+        case Err(e) => log.info(\"ERR {{e}}\")
+    match http.get(\"http://127.0.0.1:{port}/plain\"):
+        case Ok(r) => log.info(r.body())
+        case Err(e) => log.info(\"ERR {{e}}\")
+    return Ok(\"done\")
+"
+    );
+    let (out, logs) = vm_run(&src).expect("vm 失败");
+    assert!(matches!(out, RunOutcome::Done(_)));
+    assert_eq!(logs, vec!["[info] auth-ok", "[info] denied"]);
+}

@@ -82,12 +82,18 @@ std module http:
     ## 以 dyi 不透明类型 Py 占位
     fn Server(addr: String, state: S) -> Server
     ## Status 枚举本体 v1 由用户程序声明（dyi 无枚举语法，docs/标准库_v1.md §4.3）
-    ## client 最小面（§4.4）：连接失败/DNS → Err(String)；非 2xx 不是错误（status() 是数据）
+    ## client 最小面（§4.4）：连接失败/DNS → Err(String)；非 2xx 不是错误（status() 是数据）。
+    ## 可选尾参 headers（待办 #21）：Map[String, String] 位置实参（同名双形态，按
+    ## 实参个数选形；契约查询取首条，命名实参 headers: 不支持）
     fn get(url: String) -> Result[Response, String]
+    fn get(url: String, headers: Map[String, String]) -> Result[Response, String]
     ## 以下三者请求体 Content-Type: application/json
     fn post(url: String, body: String) -> Result[Response, String]
+    fn post(url: String, body: String, headers: Map[String, String]) -> Result[Response, String]
     fn put(url: String, body: String) -> Result[Response, String]
+    fn put(url: String, body: String, headers: Map[String, String]) -> Result[Response, String]
     fn delete(url: String) -> Result[Response, String]
+    fn delete(url: String, headers: Map[String, String]) -> Result[Response, String]
 
 std module concurrent:
     ## 任务树文本渲染（决策 #15）：main 为根，子任务按创建序缩进树形，
@@ -111,8 +117,19 @@ std class Response:
     ## json.parse 的便捷入口（§2 顶层限定同）
     fn json(self) -> Result[Map[String, V], String]
 
+## 缺键 get 返回 None；m[key] 索引缺键仍 Panic（docs/标准库_v1.md §1.3）
+std class Map:
+    fn get(self, key: T) -> Option[V]
+
 std class String:
     fn len(self) -> Int
+    ## 方法广度（待办 #22）：find 返回字符下标（同 len 字符语义），无 → None；
+    ## split 空分隔符 / replace 空 from → Panic（程序员 bug）
+    fn contains(self, s: String) -> Bool
+    fn find(self, s: String) -> Option[Int]
+    fn trim(self) -> String
+    fn split(self, sep: String) -> List[String]
+    fn replace(self, from: String, to: String) -> String
 
 std class List:
     fn len(self) -> Int

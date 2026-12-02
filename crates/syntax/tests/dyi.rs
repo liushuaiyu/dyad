@@ -1,6 +1,6 @@
 //! .dyi 解析器与注册表测试（对 examples/torch.dyi 真文件 + 合成用例）
 
-use dyad_syntax::dyi::{parse_dyi, parse_type, DyiBlock, DyiFn, DyiRegistry, DyiType};
+use dyad_syntax::dyi::{parse_dyi, parse_type, registry_for_source, DyiBlock, DyiFn, DyiRegistry, DyiType};
 use std::path::Path;
 
 const TORCH_DYI: &str = include_str!("../../../examples/torch.dyi");
@@ -190,4 +190,31 @@ fn dyi_fn_helpers() {
     let m: &DyiFn = &fns[0];
     assert!(m.has_self());
     assert_eq!(m.arity(), 1);
+}
+
+/// 回归（2026-12-01）：裸相对文件名（"a.dyad"）的 parent 是空串，read_dir("")
+/// 失败曾静默丢掉全部 .dyi（checker 退化为宽容模式全放行）→ 回退当前目录
+#[test]
+fn registry_for_source_bare_filename_falls_back_to_cwd() {
+    let tmp = std::env::temp_dir().join(format!("dyad_dyi_bare_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("m.dyi"),
+        "py module demo:\n    fn f() -> Int    throws\n",
+    )
+    .unwrap();
+    let original = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&tmp).unwrap();
+    let bare = registry_for_source(Path::new("m.dyad"));
+    let dotted = registry_for_source(Path::new("./m.dyad"));
+    std::env::set_current_dir(original).unwrap();
+    assert!(
+        bare.module_fn("demo", &["f".to_string()]).is_some(),
+        "裸文件名也应加载同目录 .dyi"
+    );
+    assert!(
+        dotted.module_fn("demo", &["f".to_string()]).is_some(),
+        "./ 前缀形态不受影响"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
