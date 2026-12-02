@@ -1,0 +1,136 @@
+# ReAct（Reasoning + Acting）Agent 完整示例
+#
+# 架构：Dyad 驱动 Thought → Action → Observation 循环
+#   1. 每轮把问题 + 完整轨迹发给 LLM（DeepSeek，经 Python FFI，零第三方依赖）
+#   2. LLM 以 JSON 输出结构化决策 {thought, action, action_input}
+#   3. match 分派工具：calculator（Python eval）/ search（本地知识库）/ finish
+#   4. Observation 追加进轨迹，进入下一轮（最多 5 轮）
+#
+# 运行（须在示例目录内，且用 ./ 前缀——裸文件名解析不到同目录 .dyi）：
+#   cd examples/tutorial_react
+#   DEEPSEEK_API_KEY=sk-... dyad run ./react_agent.dyad
+#
+# 设计要点（对应语言边界，见文件内注释）：
+#   - String 无子串查找/切分 → LLM 输出走 JSON 路线而非经典 ReAct 文本解析
+#   - 内建 http client 仅 http:// 且无自定义头 → LLM 调用经 Python FFI（urllib）
+#   - 顶层仅 use/struct/enum/impl/fn → 提示词等常量收敛进 texts()/kb() 函数
+#   - checker 的 From 表每目标类型仅一个槽位 → 只保留 From[String]，
+#     Python 异常用显式 match 收敛
+#   - Map 缺键直接索引会致命 → 知识库用 List 迭代查找
+use std.json
+
+use std.log
+
+use py.builtins as builtins
+
+use py.importlib as importlib
+
+use py.site as site
+
+# ── 错误收敛：网络 / 协议 / Python 异常三类 ──────────────────
+enum AgentError:
+    Net(String)
+    Protocol(String)
+    Py(String)
+
+impl From[String] for AgentError:
+    fn from(e: String) -> AgentError:
+        return AgentError.Protocol(e)
+
+# ── Python FFI helper（react_llm.py，经运行时导入）────────────
+# pyo3 嵌入解释器的 sys.path 不含源码目录 → 注入 cwd 后 importlib 运行时导入
+# （use py.react_llm 是声明期立即导入，来不及先注入路径）
+fn load_llm() -> Result[Py, AgentError]:
+    site.addsitedir(".")
+    match importlib.import_module("react_llm"):
+        case Ok(m):
+            return Ok(m)
+        case Err(pe):
+            return Err(AgentError.Py("python: {pe}"))
+
+# ── 提示词与知识库（常量经 JSON 通道构造）────────────────────
+# Dyad 字符串无 \n 转义；多行/含引号文本统一放进 JSON 字面量由 json.parse 取出
+fn texts() -> Result[Map[String, String], AgentError]:
+    let m = json.parse("{{\"nl\": \"\\n\", \"sys\": \"You are a ReAct agent. At each step respond with ONLY one JSON object with keys: thought, action, action_input. action must be one of: calculator, search, finish. calculator: action_input is a Python arithmetic expression, e.g. round(2.5 * 2.5 * 3.14, 2). search: action_input is a topic key, one of: pi, gravity, water-boil, dyad. finish: action_input is the final answer text. One action per step; after each action you will receive an Observation.\", \"q\": \"半径 2.5 的圆面积是多少？结果保留两位小数。\", \"suffix\": \"Now output the next step JSON object.\"}}")?
+    return Ok(m)
+
+fn kb() -> Result[List[Map[String, String]], AgentError]:
+    let m = json.parse("{{\"rows\": [{{\"k\": \"pi\", \"v\": \"pi = 3.14159265\"}}, {{\"k\": \"gravity\", \"v\": \"g = 9.8 m/s^2 on Earth\"}}, {{\"k\": \"water-boil\", \"v\": \"water boils at 100 degrees Celsius at 1 atm\"}}, {{\"k\": \"dyad\", \"v\": \"Dyad is an AI-native statically typed language\"}}]}}")?
+    return Ok(m["rows"])
+
+fn make_msg(role: String, content: String) -> Result[Map[String, String], AgentError]:
+    let m = json.parse("{{}}")?
+    m["role"] = role
+    m["content"] = content
+    return Ok(m)
+
+# ── 工具层 ─────────────────────────────────────────────────
+fn kb_lookup(topic: String) -> Result[String, AgentError]:
+    let rows = kb()?
+    for row in rows:
+        let k = row["k"]
+        if k == topic:
+            let v = row["v"]
+            return Ok(v)
+    return Ok("no entry for topic: {topic}")
+
+fn run_tool(llm: Py, action: String, ainput: String) -> Result[String, AgentError]:
+    if action == "calculator":
+        match llm.calc(ainput):
+            case Ok(v):
+                let s = builtins.str(v)
+                return Ok(s)
+            case Err(pe):
+                return Err(AgentError.Py("python: {pe}"))
+    else:
+        if action == "search":
+            return kb_lookup(ainput)
+        else:
+            return Err(AgentError.Protocol("未知工具: {action}"))
+
+# ── LLM 层：单步决策 ────────────────────────────────────────
+fn llm_step(llm: Py, msgs: List[Map[String, String]]) -> Result[Map[String, String], AgentError]:
+    let body = json.parse("{{\"model\": \"deepseek-chat\", \"temperature\": 0, \"response_format\": {{\"type\": \"json_object\"}}, \"messages\": []}}")?
+    body["messages"] = msgs
+    let payload = json.stringify(body)
+    match llm.call(payload):
+        case Ok(reply):
+            match json.parse(reply):
+                case Ok(step):
+                    return Ok(step)
+                case Err(e):
+                    return Err(AgentError.Protocol("LLM 输出非 JSON: {e}"))
+        case Err(pe):
+            return Err(AgentError.Py("python: {pe}"))
+
+# ── 主循环：Thought → Action → Observation ──────────────────
+fn main() -> Result[Int, AgentError]:
+    let llm = load_llm()?
+    let t = texts()?
+    let sys_map = make_msg("system", t["sys"])?
+    let q = t["q"]
+    let nl = t["nl"]
+    let suffix = t["suffix"]
+    let mut trace = ""
+    log.info("问题: {q}")
+    for step in 0..5:
+        # 每轮重建消息（system + 问题 + 完整轨迹），轨迹已含全部历史
+        let user_content = "{q}{nl}{nl}# Trajectory{nl}{trace}{nl}{nl}{suffix}"
+        let user_map = make_msg("user", user_content)?
+        let msgs: List[Map[String, String]] = [sys_map, user_map]
+        let step_map = llm_step(llm, msgs)?
+        let thought = step_map["thought"]
+        let action = step_map["action"]
+        let ainput = step_map["action_input"]
+        log.info("── 第 {step} 轮 ──")
+        log.info("Thought: {thought}")
+        if action == "finish":
+            log.info("Action: finish")
+            log.info("Final Answer: {ainput}")
+            return Ok(0)
+        log.info("Action: {action}")
+        log.info("Action Input: {ainput}")
+        let obs = run_tool(llm, action, ainput)?
+        log.info("Observation: {obs}")
+        trace = "{trace}{nl}Thought: {thought}{nl}Action: {action}{nl}Action Input: {ainput}{nl}Observation: {obs}"
+    return Err(AgentError.Protocol("5 轮内未得到最终答案"))

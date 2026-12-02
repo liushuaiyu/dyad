@@ -1,0 +1,19 @@
+# ReAct 示例 FFI 声明（Python 标准库 + 本地 helper，零第三方依赖）
+
+py module importlib:
+    ## 运行时导入（site.addsitedir 注入路径后调用）
+    fn import_module(name: String) -> Py    throws
+
+py module site:
+    ## 将目录加入 Python sys.path
+    fn addsitedir(p: String) -> Unit
+
+py module builtins:
+    ## 任意 Python 对象 → 字符串（str()）
+    fn str(v: Py) -> String
+
+py class react_llm:
+    ## importlib.import_module 返回的模块句柄方法（跨类方法池直调）
+    fn call(payload: String) -> String    throws
+    ## 算术求值（Python 函数体内 eval，规避无帧问题）
+    fn calc(expr: String) -> Py    throws
