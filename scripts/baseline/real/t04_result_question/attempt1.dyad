@@ -4,13 +4,13 @@ fn check_age(age: Int) -> Result[Int, String]:
     return Ok(age)
 
 fn grow(n: Int) -> Result[Int, String]:
-    let a = check_age(n)?
-    return Ok(a + 1)
+    let valid = check_age(n)?
+    return Ok(valid + 1)
 
 fn main():
     match grow(5):
         case Ok(v) => log.info("grow(5) = {v}")
-        case Err(e) => log.error("grow(5) error: {e}")
+        case Err(e) => log.error("grow(5) failed: {e}")
     match grow(-1):
         case Ok(v) => log.info("grow(-1) = {v}")
-        case Err(e) => log.error("grow(-1) error: {e}")
+        case Err(e) => log.error("grow(-1) failed: {e}")

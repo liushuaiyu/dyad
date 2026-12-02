@@ -1,8 +1,7 @@
 fn find(id: Int) -> String?:
     if id == 1:
         return Some("Ada")
-    else:
-        return None
+    return None
 
 fn main():
     guard let name = find(1) else:

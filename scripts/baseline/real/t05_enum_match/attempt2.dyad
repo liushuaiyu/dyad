@@ -8,5 +8,5 @@ fn area(s: Shape) -> Float:
         case Shape.Rect(w, h) => w * h
 
 fn main():
-    log.info("area={area(Shape.Circle(2.0))}")
-    log.info("area={area(Shape.Rect(3.0, 4.0))}")
+    log.info("{area(Shape.Circle(2.0))}")
+    log.info("{area(Shape.Rect(3.0, 4.0))}")

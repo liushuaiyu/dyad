@@ -25,7 +25,20 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DYAD = os.path.join(ROOT, "target", "debug", "dyad.exe")
+
+
+def find_dyad() -> str:
+    env = os.environ.get("DYAD_BIN")
+    if env and os.path.exists(env):
+        return env
+    for cand in ("dyad", "dyad.exe"):
+        p = os.path.join(ROOT, "target", "debug", cand)
+        if os.path.exists(p):
+            return p
+    return "dyad"
+
+
+DYAD = find_dyad()
 REAL_DIR = os.path.join(ROOT, "scripts", "baseline", "real")
 API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-chat"
@@ -151,7 +164,7 @@ def run_task(name: str, prompt: str, key: str, max_rounds: int) -> dict:
         diags = env.get("diagnostics", [])
         rounds.append({"round": k, "ok": ok,
                        "codes": [d.get("code") for d in diags],
-                       "msgs": [d.get("msg", "")[:80] for d in diags]})
+                       "msgs": [d.get("message", "")[:80] for d in diags]})
         print(f"  [{name}] round {k}: {'PASS' if ok else 'FAIL ' + ','.join(rounds[-1]['codes'])}")
         if ok:
             break
@@ -180,7 +193,7 @@ def write_report(results: list) -> str:
                 codes[c] = codes.get(c, 0) + 1
     lines = [
         "# 一次通过率基线 v1（真实 LLM：DeepSeek）", "",
-        f"- 日期：2026-11-11；模型：`{MODEL}`（temperature=0）",
+        f"- 日期：{time.strftime('%Y-%m-%d')}；模型：`{MODEL}`（temperature=0）",
         "- 度量口径：`dyad check --json` 零诊断 = 通过（与 v0 模拟基线一致）",
         f"- 回路：生成 → check → 诊断 JSON 喂回修复，最多 3 轮", "",
         "## 结果", "",

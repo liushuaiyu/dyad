@@ -4,4 +4,4 @@ fn main():
     let mut total = 0
     for n in doubled:
         total = total + n
-    log.info("total={total}")
+    log.info("总和={total}")
