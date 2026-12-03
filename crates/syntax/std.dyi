@@ -33,6 +33,10 @@ std module core:
     fn zip(a: List[A], b: List[B]) -> List[(A, B)]
     ## 立即退出进程
     fn exit(code: Int) -> Never
+    ## 测试断言（主张 #4 收尾）：失败一律 Panic（程序员 bug 契约）；
+    ## dyad test 以无参方式调用 test_ 前缀函数，每个测试全新运行时实例隔离运行
+    fn assert(cond: Bool) -> Unit
+    fn assert_eq(a: T, b: T) -> Unit
     ## spawn 为表达式形态（spawn fn(...) -> ...），类型由推断确定，
     ## 不入 dyi v0 类型语言（docs/标准库_v1.md §1.3）
 

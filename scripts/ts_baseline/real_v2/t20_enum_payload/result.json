@@ -1,0 +1,13 @@
+{
+  "task": "t20_enum_payload",
+  "first_pass": true,
+  "rounds_used": 1,
+  "final_pass": true,
+  "rounds": [
+    {
+      "round": 1,
+      "ok": true,
+      "errs": []
+    }
+  ]
+}

@@ -11,7 +11,7 @@ use dyad_syntax::Program;
 use crate::instr::{CodeObj, CompiledProgram, Const, FromConv, Instr, ParamInfo};
 
 /// 内建单段函数（对齐 interp eval_call_path 单段分支）
-const BUILTIN_SINGLE: [&str; 15] = [
+const BUILTIN_SINGLE: [&str; 17] = [
     "Ok",
     "Err",
     "Some",
@@ -26,6 +26,8 @@ const BUILTIN_SINGLE: [&str; 15] = [
     "range",
     "zip",
     "exit",
+    "assert",
+    "assert_eq",
     "Server",
 ];
 

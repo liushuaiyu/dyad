@@ -1,0 +1,7 @@
+fn read_cfg() -> String:
+    match fs.read("/nonexistent_dyad_cfg.txt"):
+        case Ok(s) => s
+        case Err(e) => "default"
+
+fn main():
+    log.info(read_cfg())

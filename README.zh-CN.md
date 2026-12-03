@@ -9,6 +9,16 @@
 
 ## 快速开始
 
+**方式一：预构建二进制（Linux x86_64 / macOS arm64，脚本安装）**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liushuaiyu/dyad/main/install.sh | bash
+```
+
+安装到 `~/.local/bin`（可用 `DYAD_INSTALL_DIR` 改），sha256 校验后落盘。诚实边界：dyad 链接 libpython（pyo3 FFI），运行需目标机装有 python3。
+
+**方式二：源码构建**（Windows 或其他平台）
+
 ```bash
 git clone https://github.com/liushuaiyu/dyad.git dyad && cd dyad
 cargo install --path crates/cli    # 二进制名 dyad
@@ -18,6 +28,7 @@ dyad run hello_app                 # 运行
 dyad repl                          # 交互式解释器
 dyad check hello_app --json        # 结构化诊断（AI Agent 友好）
 dyad fmt hello_app                 # 规范格式化
+dyad doc main.dyad                 # ## 文档注释 + 签名 → markdown（doc_out/）
 ```
 
 同一份源码可指定后端运行，行为逐字一致：

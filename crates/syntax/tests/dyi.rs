@@ -1,6 +1,8 @@
 //! .dyi 解析器与注册表测试（对 examples/torch.dyi 真文件 + 合成用例）
 
-use dyad_syntax::dyi::{parse_dyi, parse_type, registry_for_source, DyiBlock, DyiFn, DyiRegistry, DyiType};
+use dyad_syntax::dyi::{
+    parse_dyi, parse_type, registry_for_source, DyiBlock, DyiFn, DyiRegistry, DyiType,
+};
 use std::path::Path;
 
 const TORCH_DYI: &str = include_str!("../../../examples/torch.dyi");

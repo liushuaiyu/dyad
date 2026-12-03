@@ -1,0 +1,10 @@
+struct User:
+    name: String must len(1..=50)
+    email: String must format(Email)
+
+fn greet(u: User) -> String:
+    return "hi {u.name}"
+
+fn main():
+    let u = User(name: "Ada", email: "ada@example.com")
+    log.info(greet(u))

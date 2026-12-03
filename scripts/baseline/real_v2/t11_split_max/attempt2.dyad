@@ -1,0 +1,7 @@
+fn main():
+    let words = "alpha beta gamma".split(" ")
+    let mut max = 0
+    for w in words:
+        if w.len() > max:
+            max = w.len()
+    log.info("{max}")

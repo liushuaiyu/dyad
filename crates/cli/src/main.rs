@@ -5,7 +5,10 @@
 //!   dyad check <file.dyad> --json   JSON 输出（供 AI Agent 程序化消费）
 //!   dyad run <file.dyad>            类型检查通过后执行 main()
 //!   dyad run <file.dyad> --backend vm|interp|native|wasm  选择执行后端（默认 interp）
+//!   dyad test <file.dyad>           运行 test_ 前缀无参函数（主张 #4 测试脚手架；
+//!                                   每个测试全新运行时实例隔离，默认后端 vm）
 //!   dyad build [dir] --target wasm   解析依赖 + 全量检查后产出 .wasm 模块文件
+//!   dyad doc <file|dir> [-o OUTDIR]  ## 文档注释 + 签名 → markdown 参考文档
 //!   dyad repl                       交互式求值（:quit 退出 / :reset 重置 / :help 帮助）
 //!   dyad fmt <file.dyad>            规范化格式并写回（已是规范格式则不动）
 //!   dyad fmt <file.dyad> --check    只检查不写回：未按规范格式则退出 1（CI 用）
@@ -16,6 +19,7 @@
 //!
 //! 已知限制：fmt 基于 AST 渲染，`#` 行注释与空行不保留（## 文档注释保留）
 
+mod doc;
 mod modules;
 mod project;
 
@@ -29,8 +33,10 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(CliError::Usage(msg)) => {
             eprintln!("用法错误：{msg}");
+            eprintln!("  dyad version                        打印版本号（--version / -V 同义）");
             eprintln!("  dyad check <file.dyad> [--json]");
             eprintln!("  dyad run <file.dyad>");
+            eprintln!("  dyad test <file.dyad> [--backend vm|interp]   运行 test_ 前缀测试函数");
             eprintln!("  dyad repl");
             eprintln!("  dyad fmt <file.dyad> [--check]");
             eprintln!("  dyad lsp                            启动语言服务器（stdio，编辑器用）");
@@ -42,6 +48,9 @@ fn main() -> ExitCode {
                 "  dyad publish [dir]                  发布当前包到本地 registry（校验+哈希）"
             );
             eprintln!("  dyad build [dir] [--target wasm]    解析依赖 + 全量检查（写 dyad.lock）；--target wasm 额外产出 .wasm");
+            eprintln!(
+                "  dyad doc <file|dir> [-o OUTDIR]     文档注释 + 签名 → markdown（默认 doc_out/）"
+            );
             ExitCode::from(2)
         }
         Err(CliError::Diagnostics(out)) => {
@@ -98,9 +107,15 @@ fn has_errors(diags: &[dyad_diagnostics::Diagnostic]) -> bool {
 }
 
 fn run(args: &[String]) -> Result<u8, CliError> {
+    // --version / version：发布产物与 install.sh 安装后校验用（跨平台发布工程，2026-12-03）
+    if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V" | "version") {
+        println!("dyad {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
     let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    // --backend vm|interp|native|wasm（仅 run 生效，v0 默认 interp 保持行为不变）
+    // --backend vm|interp|native|wasm（run 默认 interp / test 默认 vm）
     let mut backend = "interp";
+    let mut backend_set = false;
     let mut filtered: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < strs.len() {
@@ -108,6 +123,7 @@ fn run(args: &[String]) -> Result<u8, CliError> {
             match strs.get(i + 1) {
                 Some(&b @ ("vm" | "interp" | "native" | "wasm")) => {
                     backend = b;
+                    backend_set = true;
                     i += 2;
                     continue;
                 }
@@ -188,10 +204,47 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         };
     }
 
+    if filtered.first().copied() == Some("doc") {
+        // dyad doc <file|dir> [-o OUTDIR]：## 文档注释 + 签名 → markdown（文档站生成通路）
+        let mut target: &str = "";
+        let mut outdir: &str = "doc_out";
+        let mut i = 1;
+        while i < filtered.len() {
+            match filtered.get(i) {
+                Some(&"-o") => match filtered.get(i + 1) {
+                    Some(&d) => {
+                        outdir = d;
+                        i += 2;
+                    }
+                    None => return Err(CliError::Usage("-o 缺少输出目录".into())),
+                },
+                Some(&t) if target.is_empty() => {
+                    target = t;
+                    i += 1;
+                }
+                Some(_) => {
+                    return Err(CliError::Usage(
+                        "dyad doc <file.dyad|dir> [-o OUTDIR]".into(),
+                    ))
+                }
+                None => break,
+            }
+        }
+        if target.is_empty() {
+            return Err(CliError::Usage(
+                "dyad doc <file.dyad|dir> [-o OUTDIR]".into(),
+            ));
+        }
+        return doc::cmd_doc(target, outdir)
+            .map_err(CliError::Runtime)
+            .map(|_| 0);
+    }
+
     let (cmd, path, json, check_only) = match filtered.as_slice() {
         ["check", p] => ("check", Some(*p), false, false),
         ["check", p, "--json"] => ("check", Some(*p), true, false),
         ["run", p] => ("run", Some(*p), false, false),
+        ["test", p] => ("test", Some(*p), false, false),
         ["repl"] => ("repl", None, false, false),
         ["fmt", p] => ("fmt", Some(*p), false, false),
         ["fmt", p, "--check"] => ("fmt", Some(*p), false, true),
@@ -210,9 +263,9 @@ fn run(args: &[String]) -> Result<u8, CliError> {
     let path = path.unwrap();
 
     // 项目模式：文件位于含 dyad.toml 的目录树 → 依赖拼接后统一检查/执行（docs/包管理_v0.md §5）
-    if cmd == "check" || cmd == "run" {
+    if cmd == "check" || cmd == "run" || cmd == "test" {
         if let Some(mdir) = project::find_manifest_dir(std::path::Path::new(path)) {
-            return run_project(path, &mdir, cmd, backend, json);
+            return run_project(path, &mdir, cmd, backend, backend_set, json);
         }
     }
 
@@ -259,9 +312,10 @@ fn run(args: &[String]) -> Result<u8, CliError> {
 
     // 模块系统 v0：入口含本地 use → 多文件模块解析（pub 导出 / D0115 / 循环检测），
     // 产出链接展开后的单程序 + 作用域过滤器；无本地 use 保持单文件路径（零回归）
-    let has_local = prog.items.iter().any(|it| {
-        matches!(it, dyad_syntax::ast::Item::Use(u) if modules::is_local_use(u))
-    });
+    let has_local = prog
+        .items
+        .iter()
+        .any(|it| matches!(it, dyad_syntax::ast::Item::Use(u) if modules::is_local_use(u)));
     let scope = if has_local {
         let input = modules::ModuleInput {
             name: std::path::Path::new(path)
@@ -339,6 +393,9 @@ fn run(args: &[String]) -> Result<u8, CliError> {
             );
         }
         return Ok(0);
+    }
+    if cmd == "test" {
+        return run_tests(&prog, backend, backend_set, std::rc::Rc::new(dyi));
     }
     exec(&prog, backend, std::rc::Rc::new(dyi))
 }
@@ -489,12 +546,13 @@ fn build_wasm(dir: &std::path::Path) -> Result<u8, CliError> {
     Ok(0)
 }
 
-/// 项目模式的 check / run：加载（解析+拼接+use 校验）→ 统一检查 → 执行
+/// 项目模式的 check / run / test：加载（解析+拼接+use 校验）→ 统一检查 → 执行
 fn run_project(
     path: &str,
     mdir: &std::path::Path,
     cmd: &str,
     backend: &str,
+    backend_set: bool,
     json: bool,
 ) -> Result<u8, CliError> {
     let p = project::load_project(mdir).map_err(CliError::Diagnostics)?;
@@ -534,7 +592,101 @@ fn run_project(
         }
         return Ok(0);
     }
+    if cmd == "test" {
+        return run_tests(&p.program, backend, backend_set, std::rc::Rc::new(dyi));
+    }
     exec(&p.program, backend, std::rc::Rc::new(dyi))
+}
+
+/// `dyad test`：运行 test_ 前缀无参函数（主张 #4 测试脚手架）。
+/// 每个测试用全新运行时实例隔离（全局帧/日志/FFI 模块互不污染）；
+/// 输出逐项 PASS/FAIL + 汇总，任一失败退出码 1。
+/// 断言失败 = Panic = FAIL（文案即失败原因）；exit/未捕获错误同样计失败。
+fn run_tests(
+    prog: &Program,
+    backend: &str,
+    backend_set: bool,
+    dyi: std::rc::Rc<dyad_syntax::dyi::DyiRegistry>,
+) -> Result<u8, CliError> {
+    if backend_set && !matches!(backend, "vm" | "interp") {
+        return Err(CliError::Usage(
+            "dyad test 仅支持 --backend vm 或 interp".into(),
+        ));
+    }
+    // 默认后端 vm（真实并发语义与生产一致；vm 编译层零宽容校验更严）
+    let backend = if backend_set { backend } else { "vm" };
+    let mut names: Vec<String> = prog
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            dyad_syntax::Item::Fn(f) if f.name.starts_with("test_") && f.params.is_empty() => {
+                Some(f.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        println!(
+            "未发现测试：文件内无 test_ 前缀无参函数（测试 = 命名约定，如 fn test_add(): ...）"
+        );
+        return Ok(0);
+    }
+    // vm 后端只编译一次，逐测试全新 Vm 实例复用编译产物
+    let compiled = if backend == "vm" {
+        Some(std::rc::Rc::new(
+            dyad_compiler::compile(prog).map_err(CliError::Runtime)?,
+        ))
+    } else {
+        None
+    };
+    let mut failed: Vec<String> = Vec::new();
+    for name in &names {
+        let result: Result<dyad_interp::RunOutcome, String> = match backend {
+            "vm" => {
+                let mut vm = dyad_vm::Vm::with_dyi(compiled.clone().unwrap(), dyi.clone());
+                vm.run_fn(name)
+            }
+            _ => {
+                let mut it = dyad_interp::Interp::with_dyi(prog, dyi.clone());
+                it.run_fn(name)
+            }
+        };
+        match result {
+            Ok(dyad_interp::RunOutcome::Done(v)) => {
+                if v.is_err_side() {
+                    let e = dyad_interp::unwrap_err(v);
+                    println!("FAIL {name}: 返回错误侧值 {}", dyad_interp::display(&e));
+                    failed.push(name.clone());
+                } else {
+                    println!("PASS {name}");
+                }
+            }
+            Ok(dyad_interp::RunOutcome::Exit(c)) => {
+                println!("FAIL {name}: 测试内调用 exit({c})");
+                failed.push(name.clone());
+            }
+            Ok(dyad_interp::RunOutcome::Uncaught(v)) => {
+                println!("FAIL {name}: 未捕获错误 {}", dyad_interp::display(&v));
+                failed.push(name.clone());
+            }
+            Err(msg) => {
+                println!("FAIL {name}: {msg}");
+                failed.push(name.clone());
+            }
+        }
+    }
+    println!(
+        "测试汇总：{} 通过，{} 失败（共 {} 项，后端 {backend}）",
+        names.len() - failed.len(),
+        failed.len(),
+        names.len()
+    );
+    if failed.is_empty() {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
 }
 
 // ── REPL ────────────────────────────────────────────────────

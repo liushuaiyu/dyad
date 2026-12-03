@@ -202,57 +202,25 @@ impl Fmt {
 
     fn struct_def(&mut self, s: &StructDef) {
         self.docs(0, &s.doc);
-        let pub_ = if s.is_pub { "pub " } else { "" };
-        self.head_line(0, &format!("{pub_}struct {}:", s.name));
+        self.head_line(0, &struct_head(s));
         for f in &s.fields {
             self.docs(1, &f.doc);
-            let mut l = format!("{}: {}", f.name, ty(&f.ty));
-            for c in &f.constraints {
-                l.push_str(&format!(" must {}", constraint(c)));
-            }
-            self.line(1, &l);
+            self.line(1, &field_line(f));
         }
     }
 
     fn enum_def(&mut self, e: &EnumDef) {
         self.docs(0, &e.doc);
-        let pub_ = if e.is_pub { "pub " } else { "" };
-        let mut l = format!("{pub_}enum {}{}", e.name, type_params(&e.type_params));
-        l.push(':');
-        self.head_line(0, &l);
+        self.head_line(0, &enum_head(e));
         for v in &e.variants {
-            let payload = if v.payload.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "({})",
-                    v.payload.iter().map(ty).collect::<Vec<_>>().join(", ")
-                )
-            };
-            self.line(1, &format!("{}{}", v.name, payload));
+            self.docs(1, &v.doc);
+            self.line(1, &variant_line(v));
         }
     }
 
     fn impl_def(&mut self, i: &ImplDef) {
         self.docs(0, &i.doc);
-        let pub_ = if i.is_pub { "pub " } else { "" };
-        let head = match &i.target {
-            ImplTarget::Inherent { name, type_args } => {
-                let args = if type_args.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "[{}]",
-                        type_args.iter().map(ty).collect::<Vec<_>>().join(", ")
-                    )
-                };
-                format!("{pub_}impl {name}{args}:")
-            }
-            ImplTarget::From { from, for_name } => {
-                format!("{pub_}impl From[{}] for {for_name}:", ty(from))
-            }
-        };
-        self.head_line(0, &head);
+        self.head_line(0, &impl_head(i));
         for f in &i.fns {
             self.fn_def(f, 1);
         }
@@ -260,37 +228,7 @@ impl Fmt {
 
     fn fn_def(&mut self, f: &FnDef, level: usize) {
         self.docs(level, &f.doc);
-        let pub_ = if f.is_pub && level == 0 { "pub " } else { "" };
-        let mut l = format!("{pub_}fn {}{}(", f.name, type_params(&f.type_params));
-        let ps: Vec<String> = f
-            .params
-            .iter()
-            .map(|p| {
-                if p.self_ {
-                    "self".to_string()
-                } else {
-                    let mut s = match &p.default {
-                        Some(d) => format!("{}: {} = {}", p.name, ty(&p.ty), expr(d)),
-                        None => format!("{}: {}", p.name, ty(&p.ty)),
-                    };
-                    // 参数级 must 约束（RFC-0001 前置条件）
-                    for c in &p.musts {
-                        s.push_str(&format!(" must {}", constraint(c)));
-                    }
-                    s
-                }
-            })
-            .collect();
-        l.push_str(&ps.join(", "));
-        l.push(')');
-        if let Some(r) = &f.ret {
-            l.push_str(&format!(" -> {}", ty(r)));
-        }
-        // 返回类型级 must 约束（RFC-0001 后置条件）
-        for c in &f.ret_musts {
-            l.push_str(&format!(" must {}", constraint(c)));
-        }
-        l.push(':');
+        let l = fn_signature(f, f.is_pub && level == 0);
         self.head_line(level, &l);
         self.block(&f.body, level + 1);
     }
@@ -442,7 +380,8 @@ impl Fmt {
 
 // ── 辅助：声明级片段 ────────────────────────────────────────
 
-fn type_params(tps: &[String]) -> String {
+/// 泛型参数列表渲染（dyad doc 复用）：`[T, E]` / 空
+pub fn type_params(tps: &[String]) -> String {
     if tps.is_empty() {
         String::new()
     } else {
@@ -460,7 +399,8 @@ fn assign_op(op: &AssignOp) -> &'static str {
     }
 }
 
-fn constraint(c: &Constraint) -> String {
+/// must 契约渲染（dyad doc 复用）：`len(1..=50)` / `fs.exists`
+pub fn constraint(c: &Constraint) -> String {
     let mut s = c.path.join(".");
     if !c.args.is_empty() {
         s.push_str(&format!(
@@ -521,7 +461,8 @@ fn escape_str_lit(t: &str) -> String {
 
 // ── 类型 ────────────────────────────────────────────────────
 
-fn ty(t: &Type) -> String {
+/// 类型渲染（dyad doc 复用）：路径/泛型/Option?/元组/fn(T)->R
+pub fn ty(t: &Type) -> String {
     match t {
         Type::Path { path, args } => {
             let mut s = path.join(".");
@@ -738,4 +679,98 @@ impl Fmt {
             }
         }
     }
+}
+
+// ── 声明签名渲染（dyad doc 生成器复用；与 fmt 同源防"文档签名 ≠ 实际语法"漂移） ──
+
+/// struct 头行：`pub? struct Name:`
+pub fn struct_head(s: &StructDef) -> String {
+    let pub_ = if s.is_pub { "pub " } else { "" };
+    format!("{pub_}struct {}:", s.name)
+}
+
+/// struct 字段行：`name: Type must ...`（不含缩进与文档注释）
+pub fn field_line(f: &Field) -> String {
+    let mut l = format!("{}: {}", f.name, ty(&f.ty));
+    for c in &f.constraints {
+        l.push_str(&format!(" must {}", constraint(c)));
+    }
+    l
+}
+
+/// enum 头行：`pub? enum Name[TP]:`
+pub fn enum_head(e: &EnumDef) -> String {
+    let pub_ = if e.is_pub { "pub " } else { "" };
+    format!("{pub_}enum {}{}:", e.name, type_params(&e.type_params))
+}
+
+/// enum 变体行：`Name(T, ...)`（无载荷变体无括号；不含缩进与文档注释）
+pub fn variant_line(v: &Variant) -> String {
+    if v.payload.is_empty() {
+        v.name.clone()
+    } else {
+        format!(
+            "{}({})",
+            v.name,
+            v.payload.iter().map(ty).collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+/// impl 头行：`pub? impl Name[T]:` / `pub? impl From[F] for X:`
+pub fn impl_head(i: &ImplDef) -> String {
+    let pub_ = if i.is_pub { "pub " } else { "" };
+    match &i.target {
+        ImplTarget::Inherent { name, type_args } => {
+            let args = if type_args.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "[{}]",
+                    type_args.iter().map(ty).collect::<Vec<_>>().join(", ")
+                )
+            };
+            format!("{pub_}impl {name}{args}:")
+        }
+        ImplTarget::From { from, for_name } => {
+            format!("{pub_}impl From[{}] for {for_name}:", ty(from))
+        }
+    }
+}
+
+/// fn 签名行（不含文档注释与函数体）：`pub? fn name[TP](p: T must ..., self) -> R must ...:`
+/// with_pub 控制 `pub` 前缀（fmt：仅顶层 fn 输出 pub；doc 生成器按 is_pub 输出）
+pub fn fn_signature(f: &FnDef, with_pub: bool) -> String {
+    let pub_ = if with_pub { "pub " } else { "" };
+    let mut l = format!("{pub_}fn {}{}(", f.name, type_params(&f.type_params));
+    let ps: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            if p.self_ {
+                "self".to_string()
+            } else {
+                let mut s = match &p.default {
+                    Some(d) => format!("{}: {} = {}", p.name, ty(&p.ty), expr(d)),
+                    None => format!("{}: {}", p.name, ty(&p.ty)),
+                };
+                // 参数级 must 约束（RFC-0001 前置条件）
+                for c in &p.musts {
+                    s.push_str(&format!(" must {}", constraint(c)));
+                }
+                s
+            }
+        })
+        .collect();
+    l.push_str(&ps.join(", "));
+    l.push(')');
+    if let Some(r) = &f.ret {
+        l.push_str(&format!(" -> {}", ty(r)));
+    }
+    // 返回类型级 must 约束（RFC-0001 后置条件）
+    for c in &f.ret_musts {
+        l.push_str(&format!(" must {}", constraint(c)));
+    }
+    l.push(':');
+    l
 }

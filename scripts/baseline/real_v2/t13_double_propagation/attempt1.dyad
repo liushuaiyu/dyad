@@ -1,0 +1,19 @@
+fn inner(n: Int) -> Result[Int, String]:
+    if n > 0:
+        return Ok(n)
+    else:
+        return Err("nonpositive")
+
+fn outer(a: Int, b: Int) -> Result[Int, String]:
+    let x = inner(a)?
+    let y = inner(b)?
+    return Ok(x + y)
+
+fn main():
+    match outer(3, 4):
+        case Ok(v) => log.info("outer(3, 4) = Ok({v})")
+        case Err(e) => log.error("outer(3, 4) = Err({e})")
+
+    match outer(3, -1):
+        case Ok(v) => log.info("outer(3, -1) = Ok({v})")
+        case Err(e) => log.error("outer(3, -1) = Err({e})")

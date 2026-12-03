@@ -151,7 +151,10 @@ fn main():
     let _ = it.run().expect("interp 运行失败");
     let logs = it.logs.clone();
     assert_eq!(logs.len(), 1, "logs={logs:?}");
-    assert!(logs[0].contains("仅支持 http:// 或 https://"), "logs={logs:?}");
+    assert!(
+        logs[0].contains("仅支持 http:// 或 https://"),
+        "logs={logs:?}"
+    );
 }
 
 #[test]
@@ -211,12 +214,14 @@ fn main() -> Result[String, String]:
 fn https_error_path() {
     // https:// 走 ureq（rustls）：连接拒绝 → Err(String)（无需真网）
     let refused = refused_port();
-    let src = format!("\
+    let src = format!(
+        "\
 fn main():
     match http.get(\"https://127.0.0.1:{refused}/x\"):
         case Ok(_) => log.info(\"ok\")
         case Err(e) => log.info(\"ERR {{e}}\")
-");
+"
+    );
     let prog = dyad_syntax::parse(&src).expect("解析失败");
     let mut it = dyad_interp::Interp::new(&prog);
     let _ = it.run().expect("interp 运行失败");

@@ -1,0 +1,9 @@
+{
+  "name": "dyad-ts-baseline",
+  "private": true,
+  "description": "TS 对照基线检查环境（度量 #1：AI 一次通过率 vs TS）——tsc --strict 全开口径",
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "@types/node": "^24"
+  }
+}

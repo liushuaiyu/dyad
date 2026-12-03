@@ -84,7 +84,11 @@ pub fn apply_binop(op: BinOp, l: &Value, r: &Value) -> Eval {
                     Le => return Ok(Value::Bool(a <= b)),
                     Gt => return Ok(Value::Bool(a > b)),
                     Ge => return Ok(Value::Bool(a >= b)),
-                    Sub | Mul | Div => return Ok(Value::Float(a - b)),
+                    // Float 算术三运算各自独立——v0.1 曾把 Mul/Div 粘贴成 a - b
+                    //（两后端 vm/interp 同源共错，assert_eq 拦截：2.0*3.0 → -1）
+                    Sub => return Ok(Value::Float(a - b)),
+                    Mul => return Ok(Value::Float(a * b)),
+                    Div => return Ok(Value::Float(a / b)),
                     _ => {}
                 }
             }
@@ -394,9 +398,40 @@ impl Interp {
         }
     }
 
-    // ── REPL 会话求值 ────────────────────────────────────────
+    /// 运行指定顶层函数（dyad test 入口：test_ 前缀测试函数逐个隔离调用）
+    pub fn run_fn(&mut self, name: &str) -> Result<RunOutcome, String> {
+        if let Some(e) = &self.import_error {
+            return Err(e.clone());
+        }
+        let f = self
+            .fns
+            .get(name)
+            .ok_or_else(|| format!("缺少函数 {name}"))?
+            .clone();
+        if !f.params.is_empty() {
+            return Err(format!(
+                "{} 参数个数不符：期望 {}，实际 0",
+                name,
+                f.params.len()
+            ));
+        }
+        match self.call_fn_def(&f, Vec::new()) {
+            Ok(v) => {
+                if v.is_err_side() {
+                    Ok(RunOutcome::Uncaught(unwrap_err(v)))
+                } else {
+                    Ok(RunOutcome::Done(v))
+                }
+            }
+            Err(Flow::Return(v)) => Ok(RunOutcome::Done(v)),
+            Err(Flow::Exit(code)) => Ok(RunOutcome::Exit(code)),
+            Err(Flow::Err(v)) => Ok(RunOutcome::Uncaught(unwrap_err(v))),
+            Err(Flow::Panic(msg)) => Err(msg),
+            Err(Flow::Blocked) => unreachable!("interp 顺序语义不会产生 Blocked"),
+        }
+    }
 
-    /// 求值一段 REPL 输入：
+    // ── REPL 会话求值 ────────────────────────────────────────    /// 求值一段 REPL 输入：
     /// - 整体可作为程序解析（fn/struct/enum/impl/use…）→ 注册声明，返回 Defined
     /// - 否则包成函数体 → 在会话全局帧上求值，语句绑定归入全局层，返回 Value
     ///
@@ -1601,6 +1636,32 @@ impl Interp {
                     };
                     return Err(Flow::Exit(code));
                 }
+                // 测试脚手架（主张 #4 收尾）：断言失败一律 Panic
+                "assert" => {
+                    require_args(name, &pos, &named, 1)?;
+                    match &pos[0] {
+                        Value::Bool(true) => return Ok(Value::Unit),
+                        Value::Bool(false) => return Err(Flow::Panic("断言失败".into())),
+                        other => {
+                            return Err(Flow::Panic(format!(
+                                "assert 参数应为 Bool，得到 {}",
+                                display(other)
+                            )))
+                        }
+                    }
+                }
+                "assert_eq" => {
+                    require_args(name, &pos, &named, 2)?;
+                    let (a, b) = (pos.remove(0), pos.remove(0));
+                    if value_eq(&a, &b) {
+                        return Ok(Value::Unit);
+                    }
+                    return Err(Flow::Panic(format!(
+                        "断言失败：{} != {}",
+                        display(&a),
+                        display(&b)
+                    )));
+                }
                 _ => {}
             }
             // struct 字面量
@@ -1784,15 +1845,17 @@ impl Interp {
                         }
                         None => Vec::new(),
                     };
-                    return Ok(match http_client_request(&op.to_uppercase(), url, body, &headers) {
-                        Ok((status, resp_body)) => {
-                            Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
-                                status,
-                                body: resp_body,
-                            })))
-                        }
-                        Err(msg) => Value::result_err(Value::Str(msg)),
-                    });
+                    return Ok(
+                        match http_client_request(&op.to_uppercase(), url, body, &headers) {
+                            Ok((status, resp_body)) => {
+                                Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
+                                    status,
+                                    body: resp_body,
+                                })))
+                            }
+                            Err(msg) => Value::result_err(Value::Str(msg)),
+                        },
+                    );
                 }
                 ("csv", "read") => {
                     // checker 契约 Result[List[Map[String,String]], String]：
@@ -2033,12 +2096,10 @@ impl Interp {
                     return Err(Flow::Panic("find 参数应为 String".into()));
                 };
                 if let Value::Str(s) = &recv {
-                    let idx = s
-                        .find(sub.as_str())
-                        .map(|b| s[..b].chars().count() as i64);
-                    return Ok(idx.map_or_else(Value::option_none, |i| {
-                        Value::option_some(Value::Int(i))
-                    }));
+                    let idx = s.find(sub.as_str()).map(|b| s[..b].chars().count() as i64);
+                    return Ok(
+                        idx.map_or_else(Value::option_none, |i| Value::option_some(Value::Int(i)))
+                    );
                 }
             }
             (Value::Str(_), "trim") => {

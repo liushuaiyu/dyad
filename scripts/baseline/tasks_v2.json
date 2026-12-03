@@ -1,0 +1,126 @@
+{
+  "version": "v2-20261203",
+  "note": "基准任务集 v2（RFC-0006 §5/§6）：v1 十任务（内联于脚本）+ v2 新增十任务。Dyad/TS 描述逐条等价改写；v2 新任务的 Dyad 语法点均经 dyad run 实测、TS 语法点经 tsc --strict 实测（scripts/baseline 语法验证记录 2026-12-03）",
+  "tasks": [
+    {
+      "id": "t01_hello",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn main() 里用 log.info 输出 \"hello, Dyad\"。",
+      "ts": "写一个 TypeScript 程序：main 函数里用 console.log 输出 \"hello, Dyad\"。"
+    },
+    {
+      "id": "t02_struct_must",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：struct User 有字段 name: String must len(1..=50) 和 email: String must format(Email)；fn greet(u: User) -> String 返回 \"hi {u.name}\"；fn main() 里构造 User(name: \"Ada\", email: \"ada@example.com\")，log.info(greet(u))。",
+      "ts": "写一个 TypeScript 程序：interface User 有字段 name: string 和 email: string；写 validateUser(u: User): string | null，在 name 长度不在 1..=50 之间或 email 不含 \"@\" 时返回错误描述字符串，否则返回 null；写 greet(u: User): string 返回 `hi ${u.name}`；main 里构造一个 User（name: \"Ada\", email: \"ada@example.com\"），调用 validateUser 并 console.log(greet(u))。"
+    },
+    {
+      "id": "t03_option_guard",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn find(id: Int) -> String? 在 id==1 时返回 Some(\"Ada\") 否则返回 None；fn main() 里用 guard let 分别处理 id=1 和 id=2，log.info 每个的结果（找不到时输出 unknown）。",
+      "ts": "写一个 TypeScript 程序：fn find(id: number): string | null 在 id==1 时返回 \"Ada\" 否则返回 null；main 里分别对 id=1 和 id=2 调用，用 null 收窄分别处理（找不到时输出 unknown），console.log 每个的结果。"
+    },
+    {
+      "id": "t04_result_question",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn check_age(age: Int) -> Result[Int, String] 在 age<0 时返回 Err(\"negative\") 否则 Ok(age)；fn grow(n: Int) -> Result[Int, String] 内部调用 check_age 用 ? 传播错误，成功时返回 Ok(n + 1)；fn main() 里用 match 分别打印 grow(5) 和 grow(-1) 的结果。",
+      "ts": "写一个 TypeScript 程序：自定义 type Result<T, E> = { ok: true; value: T } | { ok: false; error: E }；checkAge(age: number): Result<number, string> 在 age<0 时返回 { ok: false, error: \"negative\" } 否则 { ok: true, value: age }；grow(n: number): Result<number, string> 内部调用 checkAge 并把错误原样传播（收窄实现，等价 ? 语义），成功时返回 { ok: true, value: n + 1 }；main 用收窄分别打印 grow(5) 和 grow(-1) 的结果。"
+    },
+    {
+      "id": "t05_enum_match",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：enum Shape 有 Circle(Float) 和 Rect(Float, Float) 两个变体；fn area(s: Shape) -> Float 用 match 单行臂算面积（圆周率用 3.14）；main 里 log.info(area(...)) 两个实例。",
+      "ts": "写一个 TypeScript 程序：type Shape = { kind: \"circle\"; r: number } | { kind: \"rect\"; w: number; h: number }；area(s: Shape): number 用 switch (s.kind) 判别收窄算面积（圆周率用 3.14）；main 里 console.log(area({ kind: \"circle\", r: 2.0 })) 和 area({ kind: \"rect\", w: 3.0, h: 4.0 })。"
+    },
+    {
+      "id": "t06_list_closure",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn main() 里 let xs = [1, 2, 3, 4]，用 xs.map(fn(n) { n * 2 }) 得到 doubled，再用 for 循环累加 doubled 的总和，log.info 总和。",
+      "ts": "写一个 TypeScript 程序：main 里 let xs = [1, 2, 3, 4]，用 xs.map(n => n * 2) 得到 doubled，再用 for-of 循环累加 doubled 的总和，console.log 总和。"
+    },
+    {
+      "id": "t07_spawn_join",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn job() -> Result[Int, String] 返回 Ok(21)；fn main() 里 let t = spawn job()，用 match t.join() 打印结果（成功时输出 n * 2）。",
+      "ts": "写一个 TypeScript 程序：async function job(): Promise<number> 返回 21；async function main(): Promise<void> 里 await job() 得到 n，打印 n * 2；顶层调用 main()。"
+    },
+    {
+      "id": "t08_contract",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn clamp_pct(v: Int must range(0..=100)) -> Int must range(0..=100) 直接返回 v；fn main() 里 log.info(clamp_pct(50))。",
+      "ts": "写一个 TypeScript 程序：clampPct(v: number): number 要求 v 在 0..=100（函数内用 if 校验，越界抛 new Error，返回前校验等价后置契约），直接返回 v；main 里 console.log(clampPct(50))。"
+    },
+    {
+      "id": "t09_interpolation",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn report(name: String, score: Float) -> String 用字符串插值返回 \"{name}: {score}\"；fn main() 里 log.info(report(\"Ada\", 97.5))。",
+      "ts": "写一个 TypeScript 程序：report(name: string, score: number): string 用模板串返回 `${name}: ${score}`；main 里 console.log(report(\"Ada\", 97.5))。"
+    },
+    {
+      "id": "t10_env_or",
+      "set": "v1",
+      "dyad": "写一个 Dyad 程序：fn main() 里 let d = env.get(\"DYAD_UNSET_XYZ\") or \"cpu\"，log.info(d)。",
+      "ts": "写一个 TypeScript 程序：main 里 let d = process.env.DYAD_UNSET_XYZ ?? \"cpu\"，console.log(d)。"
+    },
+    {
+      "id": "t11_split_max",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn main() 里 let words = \"alpha beta gamma\".split(\" \")，用 for 循环和 let mut max = 0 找出最长词的长度，log.info(max)。",
+      "ts": "写一个 TypeScript 程序：main 里 const words = \"alpha beta gamma\".split(\" \")，用 for-of 循环和 let max = 0 找出最长词的长度（w.length 与 max 比较），console.log(max)。"
+    },
+    {
+      "id": "t12_option_find",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn main() 里对 \"hello\" 分别用 match 处理 .find(\"lo\") 和 .find(\"z\") 的结果（Some(i) 时输出 at {i}，None 时输出 not found），log.info 两次。",
+      "ts": "写一个 TypeScript 程序：fn findIdx(s: string, sub: string): number 返回 s.indexOf(sub)（找不到为 -1）；main 里分别对 findIdx(\"hello\", \"lo\") 和 findIdx(\"hello\", \"z\") 判断 idx >= 0，找到时输出 at ${idx}，否则输出 not found，console.log 两次。"
+    },
+    {
+      "id": "t13_double_propagation",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn inner(n: Int) -> Result[Int, String] 在 n>0 时返回 Ok(n) 否则 Err(\"nonpositive\")；fn outer(a: Int, b: Int) -> Result[Int, String] 内部用 ? 依次传播 inner(a) 和 inner(b)，成功时返回 Ok(a + b)；fn main() 里用 match 分别打印 outer(3, 4) 和 outer(3, -1) 的结果。",
+      "ts": "写一个 TypeScript 程序：自定义 type Result<T, E> = { ok: true; value: T } | { ok: false; error: E }；inner(n: number): Result<number, string> 在 n>0 时返回 { ok: true, value: n } 否则 { ok: false, error: \"nonpositive\" }；outer(a: number, b: number): Result<number, string> 内部依次收窄传播 inner(a) 和 inner(b)（任一失败原样返回该错误），成功时返回 { ok: true, value: a + b }；main 用收窄分别打印 outer(3, 4) 和 outer(3, -1) 的结果。"
+    },
+    {
+      "id": "t14_struct_list",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：struct Rect 有字段 w: Float 和 h: Float；fn area(r: Rect) -> Float 用 return 返回 r.w * r.h；fn main() 里 let rects = [Rect(w: 3.0, h: 4.0), Rect(w: 2.0, h: 5.0)]，用 for 循环和 let mut total = 0.0 累加每个面积，log.info(total)。",
+      "ts": "写一个 TypeScript 程序：interface Rect 有字段 w: number 和 h: number；fn area(r: Rect): number 返回 r.w * r.h；main 里 const rects: Rect[] = [{ w: 3.0, h: 4.0 }, { w: 2.0, h: 5.0 }]，用 for-of 循环和 let total = 0.0 累加每个面积，console.log(total)。"
+    },
+    {
+      "id": "t15_fs_fallback",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn read_cfg() -> String 里用 match 处理 fs.read(\"/nonexistent_dyad_cfg.txt\") 的结果（Ok(s) 时返回 s，Err 时返回 \"default\"）；fn main() 里 log.info(read_cfg())。",
+      "ts": "写一个 TypeScript 程序：import { readFileSync } from \"node:fs\"；fn readCfg(): string 里用 try/catch 处理 readFileSync(\"/nonexistent_dyad_cfg.txt\", \"utf-8\")（成功返回内容字符串，异常时返回 \"default\"）；main 里 console.log(readCfg())。"
+    },
+    {
+      "id": "t16_range_filter",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn main() 里用 for i in 0..10 和 let mut s = 0，在 if i > 5 时累加 s += i，最后 log.info(s)。",
+      "ts": "写一个 TypeScript 程序：main 里用 for (let i = 0; i < 10; i++) 和 let s = 0，在 if (i > 5) 时累加 s += i，最后 console.log(s)。"
+    },
+    {
+      "id": "t17_string_clean",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn clean(name: String) -> String 返回 name.trim().replace(\" \", \"_\")；fn main() 里 log.info(clean(\"  Ada Lovelace  \"))。",
+      "ts": "写一个 TypeScript 程序：fn clean(name: string): string 返回 name.trim().replaceAll(\" \", \"_\")（等价全量替换语义）；main 里 console.log(clean(\"  Ada Lovelace  \"))。"
+    },
+    {
+      "id": "t18_bool_logic",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn is_eligible(age: Int, has_id: Bool) -> Bool 返回 age >= 18 and has_id；fn main() 里 log.info 三组：is_eligible(20, true)、is_eligible(16, true)、is_eligible(20, false)。",
+      "ts": "写一个 TypeScript 程序：fn isEligible(age: number, hasId: boolean): boolean 返回 age >= 18 && hasId；main 里 console.log 三组：isEligible(20, true)、isEligible(16, true)、isEligible(20, false)。"
+    },
+    {
+      "id": "t19_list_chunks",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：fn main() 里 let xs = [1, 2, 3, 4, 5]，用 xs.chunks(2) 得到分组列表，用 for 循环对每组 log.info(\"chunk {c.len()}\")。",
+      "ts": "写一个 TypeScript 程序：fn chunk(arr: number[], n: number): number[][] 把数组按每 n 个一组切分（末组可不足 n）；main 里对 [1, 2, 3, 4, 5] 调 chunk(arr, 2)，用 for-of 对每组 console.log(`chunk ${g.length}`)。"
+    },
+    {
+      "id": "t20_enum_payload",
+      "set": "v2",
+      "dyad": "写一个 Dyad 程序：enum Status 有 Idle 和 Running(Int) 两个变体；fn label(s: Status) -> String 用 match 单行臂返回 \"idle\" 和 \"running at {n}\"；fn main() 里 log.info(label(Status.Idle)) 和 log.info(label(Status.Running(3)))。",
+      "ts": "写一个 TypeScript 程序：type Status = { kind: \"idle\" } | { kind: \"running\"; n: number }；fn label(s: Status): string 用 switch (s.kind) 判别收窄返回 \"idle\" 和 `running at ${s.n}`；main 里 console.log(label({ kind: \"idle\" })) 和 console.log(label({ kind: \"running\", n: 3 }))。"
+    }
+  ]
+}

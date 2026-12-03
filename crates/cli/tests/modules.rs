@@ -258,7 +258,11 @@ fn project_mode_with_pkg_and_local_module() {
     .unwrap();
     std::fs::write(pkg.join("main.dyad"), UTIL_SRC).unwrap();
     // 本地模块 + 主程序：包依赖与本地文件模块混用
-    put(&tmp, "helpers.dyad", "pub fn twice(x: Int) -> Int:\n    return x * 2\n");
+    put(
+        &tmp,
+        "helpers.dyad",
+        "pub fn twice(x: Int) -> Int:\n    return x * 2\n",
+    );
     std::fs::write(
         tmp.join("dyad.toml"),
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nutil = { path = \"util\" }\n",
@@ -278,11 +282,7 @@ fn project_mode_with_pkg_and_local_module() {
 fn single_file_without_use_unchanged() {
     // 零回归判据：无本地 use 的单文件走原路径，内建照常
     let tmp = tmpdir("plain");
-    let main = put(
-        &tmp,
-        "main.dyad",
-        "fn main():\n    log.info(\"{1 + 2}\")\n",
-    );
+    let main = put(&tmp, "main.dyad", "fn main():\n    log.info(\"{1 + 2}\")\n");
     let out = dyad().arg("run").arg(&main).output().unwrap();
     assert!(out.status.success(), "{}", out2s(&out));
     assert!(out2s(&out).contains("3"));

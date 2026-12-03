@@ -899,9 +899,8 @@ fn orelse_on_bool_rejected() {
 
 #[test]
 fn map_get_infer_option() {
-    let (diags, b, _) = check_src(
-        "fn f(m: Map[String, Int]):\n    let x = m.get(\"k\")\n    let y = x orelse 0\n",
-    );
+    let (diags, b, _) =
+        check_src("fn f(m: Map[String, Int]):\n    let x = m.get(\"k\")\n    let y = x orelse 0\n");
     assert!(diags.is_empty(), "{diags:?}");
     // 缺键语义：返回 Option[V]，orelse 兜底解包
     assert_eq!(b["f.x"], "Option[Int]");

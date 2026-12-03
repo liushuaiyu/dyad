@@ -1,0 +1,24 @@
+{
+  "task": "t11_split_max",
+  "first_pass": false,
+  "rounds_used": 2,
+  "final_pass": true,
+  "rounds": [
+    {
+      "round": 1,
+      "ok": false,
+      "codes": [
+        "D0101"
+      ],
+      "msgs": [
+        "[main] 实参类型不匹配：期望 String，实际 Int"
+      ]
+    },
+    {
+      "round": 2,
+      "ok": true,
+      "codes": [],
+      "msgs": []
+    }
+  ]
+}

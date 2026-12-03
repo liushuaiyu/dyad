@@ -1,0 +1,9 @@
+# 基准 2：for-in 循环 + Int 运算（interp 逐 AST 节点求值 vs vm 逐指令执行）
+# 由 scripts/bench_gate.py 运行与断言，勿手工跑单次当基准
+# 注：% 不是 Dyad 运算符（规格 §9 不支持清单），循环体用纯累加
+fn main():
+    let mut s = 0
+    for i in 0..2000000:
+        s += i
+    assert_eq(s, 1999999000000)
+    log.info("loop checksum ok")

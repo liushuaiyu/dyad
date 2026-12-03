@@ -1,0 +1,13 @@
+# 基准 1：递归函数调用 / VM 分发开销（RFC-0005 fib(20) 10.15x 的自动化门禁版）
+# 工作量放大 200 次：计算时间远超进程启动开销（~20ms），墙钟加速比才有效
+# 由 scripts/bench_gate.py 运行与断言，勿手工跑单次当基准
+fn fib(n: Int) -> Int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn main():
+    let mut acc = 0
+    for i in 0..200:
+        acc += fib(20)
+    log.info("fib checksum {acc}")

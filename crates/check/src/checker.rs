@@ -179,10 +179,34 @@ impl Checker {
         // 内建标识符清单：函数名 + 内建类型名 + 变体构造名（模块过滤器放行用）
         c.builtin_idents.extend(c.fns.keys().cloned());
         for n in [
-            "Int", "Float", "Bool", "String", "Duration", "Py", "List", "Map", "Task", "Option",
-            "Result", "Range", "JoinError", "Semaphore", "Permit", "Channel", "ChannelClosed",
-            "Mutex", "MutexGuard", "TaskStatus", "PyError", "Server", "Response", "None",
-            "Failed", "Elapsed", "Cancelled", "Some",
+            "Int",
+            "Float",
+            "Bool",
+            "String",
+            "Duration",
+            "Py",
+            "List",
+            "Map",
+            "Task",
+            "Option",
+            "Result",
+            "Range",
+            "JoinError",
+            "Semaphore",
+            "Permit",
+            "Channel",
+            "ChannelClosed",
+            "Mutex",
+            "MutexGuard",
+            "TaskStatus",
+            "PyError",
+            "Server",
+            "Response",
+            "None",
+            "Failed",
+            "Elapsed",
+            "Cancelled",
+            "Some",
         ] {
             c.builtin_idents.insert(n.into());
         }
@@ -384,6 +408,12 @@ impl Checker {
             )
         });
         self.def_fn("exit", 0, |_c, _v| fn_ty(vec![tint()], tnever()));
+        // 测试脚手架（主张 #4 收尾）：断言失败一律 Panic（程序员 bug 契约）；
+        // assert_eq 两参数统一为同一类型
+        self.def_fn("assert", 0, |_c, _v| fn_ty(vec![tbool()], tunit()));
+        self.def_fn("assert_eq", 1, |_c, v| {
+            fn_ty(vec![v[0].clone(), v[0].clone()], tunit())
+        });
         // range(区间) → 区间（interp 单段内建恒等；for-in 是主要用法）
         self.def_fn("range", 0, |_c, _v| {
             fn_ty(
@@ -918,6 +948,22 @@ impl Checker {
                 }
                 Item::Fn(f) => {
                     self.cur_span = f.span;
+                    // D0116：test_ 前缀函数是测试入口（dyad test 以无参调用发现
+                    // 并逐个隔离运行），带参数无法被测试运行器调用
+                    if f.name.starts_with("test_") && !f.params.is_empty() {
+                        self.cur_fn = f.name.clone();
+                        self.report_with_notes(
+                            "D0116",
+                            "测试函数不应声明参数（dyad test 以无参方式调用 test_ 前缀函数）",
+                            vec![dyad_diagnostics::Note {
+                                line: f.span.line,
+                                col: f.span.col,
+                                message: "去掉参数列表；测试需要的外部状态在函数体内自行构造（每个测试用全新运行时实例隔离运行）"
+                                    .into(),
+                            }],
+                        );
+                        self.cur_fn = String::new();
+                    }
                     let sch = self.fn_scheme(f, None);
                     // 用户 fn 重定义覆盖（REPL 语义）：整表 insert
                     self.fns.insert(f.name.clone(), vec![sch]);

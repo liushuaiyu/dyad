@@ -88,6 +88,8 @@ pub struct Variant {
     /// 变体名起始位置（跳转定义用）
     pub span: Span,
     pub payload: Vec<Type>,
+    /// 文档注释（`##` 行，附着于变体；dyad doc 生成用）
+    pub doc: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

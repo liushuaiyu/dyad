@@ -26,12 +26,25 @@ use dyad_check::checker::ModuleScope;
 
 /// 内建前缀：use 首段命中即非本地模块（use 行原样保留，checker 走内建/外部路径）
 const NON_LOCAL: &[&str] = &[
-    "py", "std", "appdb", "log", "env", "fs", "csv", "json", "http", "concurrent", "zip",
+    "py",
+    "std",
+    "appdb",
+    "log",
+    "env",
+    "fs",
+    "csv",
+    "json",
+    "http",
+    "concurrent",
+    "zip",
 ];
 
 /// use 首段是否指向本地文件模块
 pub fn is_local_use(u: &UseDecl) -> bool {
-    !u.is_py && u.path.first().is_some_and(|s| !NON_LOCAL.contains(&s.as_str()))
+    !u.is_py
+        && u.path
+            .first()
+            .is_some_and(|s| !NON_LOCAL.contains(&s.as_str()))
 }
 
 /// 模块输入：依赖包在前、入口最后（调用方保证顺序）；all_pub = 包拼接兼容语义
@@ -94,7 +107,13 @@ fn mangle_name(prefix: &str, name: &str) -> String {
 fn unique_prefix(name: &str, used: &mut HashSet<String>) -> String {
     let mut base: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if base.is_empty() || base.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         base = format!("m_{base}");
@@ -254,30 +273,28 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
             })
             .collect();
         for (item_idx, u) in uses {
-            let target = if let Some(t) = units.iter().position(|x| x.all_pub && x.name == u.path[0])
-            {
-                t
-            } else {
-                let mut p = units[idx].dir.clone();
-                for seg in &u.path {
-                    p.push(seg);
-                }
-                p.set_extension("dyad");
-                let t =
-                    load_file(&p, &mut units, &mut by_canon, &mut prefixes, idx)?;
-                if !processed.contains(&t) {
-                    pending.push(t);
-                }
-                t
-            };
+            let target =
+                if let Some(t) = units.iter().position(|x| x.all_pub && x.name == u.path[0]) {
+                    t
+                } else {
+                    let mut p = units[idx].dir.clone();
+                    for seg in &u.path {
+                        p.push(seg);
+                    }
+                    p.set_extension("dyad");
+                    let t = load_file(&p, &mut units, &mut by_canon, &mut prefixes, idx)?;
+                    if !processed.contains(&t) {
+                        pending.push(t);
+                    }
+                    t
+                };
             units[idx].imports.insert(item_idx, target);
         }
     }
 
     // 3.5 循环导入检测：模块图 DFS 染色（GRAY=在栈中，BLACK=完成）
     {
-        let imports: Vec<HashMap<usize, usize>> =
-            units.iter().map(|u| u.imports.clone()).collect();
+        let imports: Vec<HashMap<usize, usize>> = units.iter().map(|u| u.imports.clone()).collect();
         let names: Vec<String> = units.iter().map(|u| u.path.display().to_string()).collect();
         let mut color = vec![0u8; units.len()];
         if let Some(cyc) = dfs_cycle(0, &imports, &names, &mut color, &mut Vec::new()) {
@@ -404,9 +421,7 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
         if owners.len() < 2 {
             continue;
         }
-        let all_flat = owners
-            .iter()
-            .all(|&i| units[i].all_pub || i == entry_idx);
+        let all_flat = owners.iter().all(|&i| units[i].all_pub || i == entry_idx);
         if all_flat {
             let names: Vec<String> = owners
                 .iter()
@@ -470,7 +485,10 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
                     Some(list) => list.contains(sym),
                     None => true,
                 };
-                table.insert(sym.clone(), if exported && visible { Some(fin) } else { None });
+                table.insert(
+                    sym.clone(),
+                    if exported && visible { Some(fin) } else { None },
+                );
             }
             ns.insert(ns_name.clone(), table);
         }
@@ -712,7 +730,10 @@ impl<'p> Rw<'p> {
                 self.pat(pat, sc);
             }
             Stmt::Guard {
-                pat, expr, else_body, ..
+                pat,
+                expr,
+                else_body,
+                ..
             } => {
                 self.expr(expr, sc);
                 if let Some(p) = pat {
@@ -720,7 +741,9 @@ impl<'p> Rw<'p> {
                 }
                 self.block(else_body, sc);
             }
-            Stmt::If { cond, then, else_, .. } => {
+            Stmt::If {
+                cond, then, else_, ..
+            } => {
                 self.expr(cond, sc);
                 self.block(then, sc);
                 match else_ {
@@ -729,7 +752,9 @@ impl<'p> Rw<'p> {
                     None => {}
                 }
             }
-            Stmt::For { pat, iter, body, .. } => {
+            Stmt::For {
+                pat, iter, body, ..
+            } => {
                 self.expr(iter, sc);
                 sc.vals.push(HashSet::new());
                 self.pat(pat, sc);
@@ -883,7 +908,10 @@ impl<'p> Rw<'p> {
             Expr::Path { segs, span } => self.path(segs, *span, sc),
             Expr::Field { recv, .. } => self.expr(recv, sc),
             Expr::Method {
-                recv, type_args, args, ..
+                recv,
+                type_args,
+                args,
+                ..
             } => {
                 self.expr(recv, sc);
                 for t in type_args {
@@ -914,7 +942,11 @@ impl<'p> Rw<'p> {
                     self.expr(t, sc);
                 }
             }
-            Expr::Match { scrutinee, arms, span } => {
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
                 self.cur_span = *span;
                 self.expr(scrutinee, sc);
                 for arm in arms {

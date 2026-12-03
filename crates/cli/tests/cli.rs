@@ -35,6 +35,58 @@ fn code(o: &Output) -> i32 {
     o.status.code().unwrap_or(-1)
 }
 
+// ── version ─────────────────────────────────────────────────
+
+#[test]
+fn version_forms_print_cargo_pkg_version() {
+    // 发布工程（release.yml/install.sh）安装后校验依赖此行为
+    for form in ["--version", "-V", "version"] {
+        let o = dyad(&[form]);
+        let (out, err) = str_out(&o);
+        assert_eq!(code(&o), 0, "stderr: {err}");
+        assert_eq!(out.trim(), format!("dyad {}", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+// ── doc ─────────────────────────────────────────────────────
+
+#[test]
+fn doc_generates_markdown_from_doc_comments() {
+    // 文档生成器（补漏 P2）：## 文档注释 + fmt 同源签名 → markdown
+    let outdir = std::env::temp_dir().join("dyad_doc_e2e");
+    let _ = std::fs::remove_dir_all(&outdir);
+    let o = dyad(&[
+        "doc",
+        &examples("doc_demo.dyad"),
+        "-o",
+        &outdir.to_string_lossy(),
+    ]);
+    let (out, err) = str_out(&o);
+    assert_eq!(code(&o), 0, "stderr: {err}");
+    let md = std::fs::read_to_string(outdir.join("doc_demo.md")).expect("doc_demo.md 未生成");
+    // 顶层声明 doc 作为正文
+    assert!(md.contains("用户账户与契约校验示例"), "struct 级 doc 缺失");
+    // 嵌套成员 doc 以 ## 行进签名块（字段/变体/方法；前导空格与 fmt 渲染一致）
+    assert!(md.contains("## 用户名，1~50 字符"), "字段级 doc 缺失");
+    assert!(md.contains("## 处理中，携带进度百分比"), "变体级 doc 缺失");
+    assert!(md.contains("## 是否处于完成态"), "方法级 doc 缺失");
+    // 签名与 fmt 同源（含 must 契约与 pub 标注）
+    assert!(md.contains("pub fn clamp_pct(v: Int must range(0..=100)) -> Int must range(0..=100):"));
+    assert!(md.contains("## enum Status"));
+    // 解析失败 → 退出 1 且不产出半可信文档
+    let broken = std::env::temp_dir().join("dyad_doc_broken.dyad");
+    std::fs::write(&broken, "struct (:\n").unwrap();
+    let o = dyad(&[
+        "doc",
+        &broken.to_string_lossy(),
+        "-o",
+        &outdir.to_string_lossy(),
+    ]);
+    assert_eq!(code(&o), 1, "解析失败应退出 1");
+    let _ = std::fs::remove_dir_all(&outdir);
+    let _ = std::fs::remove_file(&broken);
+}
+
 // ── check ───────────────────────────────────────────────────
 
 #[test]

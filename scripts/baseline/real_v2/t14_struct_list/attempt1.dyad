@@ -1,0 +1,13 @@
+struct Rect:
+    w: Float
+    h: Float
+
+fn area(r: Rect) -> Float:
+    return r.w * r.h
+
+fn main():
+    let rects = [Rect(w: 3.0, h: 4.0), Rect(w: 2.0, h: 5.0)]
+    let mut total = 0.0
+    for r in rects:
+        total = total + area(r)
+    log.info("total={total}")

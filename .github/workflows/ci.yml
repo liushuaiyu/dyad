@@ -40,3 +40,24 @@ jobs:
             ./target/debug/dyad fmt "$f" --check || fail=1
           done
           exit $fail
+
+  # 性能回归门禁（待办清单补漏 P2，2026-12-03）：基准套件 + 回归阈值
+  # 阈值与校准基线见 scripts/bench_gate.py 文档注释；独立 job 隔离 runner 噪声
+  perf-gate:
+    name: bench gate（vm/interp 回归阈值）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 安装 Python 开发头文件
+        run: sudo apt-get update && sudo apt-get install -y python3-dev
+
+      - name: 构建 release 二进制（基准必须用 release，debug 慢 10~60 倍）
+        run: cargo build --release --bin dyad
+
+      - name: 性能门禁（min-of-3 墙钟 + 比值阈值）
+        run: python3 scripts/bench_gate.py

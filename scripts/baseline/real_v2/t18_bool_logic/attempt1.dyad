@@ -1,0 +1,7 @@
+fn is_eligible(age: Int, has_id: Bool) -> Bool:
+    return age >= 18 and has_id
+
+fn main():
+    log.info("is_eligible(20, true) = {is_eligible(20, true)}")
+    log.info("is_eligible(16, true) = {is_eligible(16, true)}")
+    log.info("is_eligible(20, false) = {is_eligible(20, false)}")

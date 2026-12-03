@@ -1,0 +1,5 @@
+fn clean(name: String) -> String:
+    return name.trim().replace(" ", "_")
+
+fn main():
+    log.info(clean("  Ada Lovelace  "))

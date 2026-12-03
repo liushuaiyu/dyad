@@ -16,3 +16,9 @@ Thumbs.db
 # 调试产物
 dump_bc.txt
 _wat.txt
+
+# TS 对照基线依赖（scripts/ts_baseline.py 运行时 npm install）
+scripts/ts_baseline/node_modules/
+
+# release 打包产物（scripts/package_release.sh，CI 上传后本地不留存）
+release-artifacts/

@@ -444,7 +444,9 @@ fn mock_http_conditional(needle: &str, hit: &str, miss: &str) -> u16 {
     let hit = hit.to_string();
     let miss = miss.to_string();
     std::thread::spawn(move || loop {
-        let Ok((mut stream, _)) = listener.accept() else { return };
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
         let mut buf = vec![0u8; 4096];
         let n = stream.read(&mut buf).unwrap_or(0);
         let req = String::from_utf8_lossy(&buf[..n]);

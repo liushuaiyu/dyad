@@ -1,0 +1,35 @@
+## 用户账户与契约校验示例（dyad doc 演示：本行是 struct 级文档注释）
+struct User:
+    ## 用户名，1~50 字符（字段级文档注释）
+    name: String must len(1..=50)
+    ## 邮箱，格式校验内建约束
+    email: String must format(Email)
+
+## 处理状态机：变体级文档注释跟随各变体
+enum Status:
+    ## 初始态，未开始处理
+    Idle
+    ## 处理中，携带进度百分比
+    Running(Int)
+    ## 已完成，携带结果值
+    Done(String)
+
+## 前置+后置契约：入参钳制到 0..=100，返回值同样受约束
+pub fn clamp_pct(v: Int must range(0..=100)) -> Int must range(0..=100):
+    return v
+
+## 拼问候语
+pub fn greet(u: User) -> String:
+    return "hi {u.name}"
+
+impl Status:
+    ## 是否处于完成态
+    fn is_done(self) -> Bool:
+        return match self:
+            case Done(_) => true
+            case _ => false
+
+fn main():
+    let u = User(name: "Ada", email: "ada@example.com")
+    log.info(greet(u))
+    log.info("{clamp_pct(50)}")

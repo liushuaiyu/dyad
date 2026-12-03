@@ -1,0 +1,4 @@
+# 基准 3：启动开销（进程冷启动 + 解析 + 检查 + vm 初始化的灾难回退兜底）
+# 由 scripts/bench_gate.py 运行与断言，勿手工跑单次当基准
+fn main():
+    log.info("startup ok")

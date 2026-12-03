@@ -14,6 +14,11 @@ fn parse_code(src: &str) -> String {
     parse(src).unwrap_err().code.to_string()
 }
 
+/// 解析成功（无语法错误）
+fn assert_ok(src: &str) {
+    parse(src).expect("应解析成功");
+}
+
 #[test]
 fn d0001_illegal_char() {
     // 装饰器 @ 是明确不支持的语法（规格 §9）
@@ -63,6 +68,12 @@ fn d0007_chained_comparison() {
         parse_code("fn f():\n    if a < b < c:\n        return 1\n"),
         "D0007"
     );
+}
+
+#[test]
+fn d0007_arithmetic_then_comparison_ok() {
+    // 算术后接比较不是链（2026-12-03 修复：D0007 此前误拒 `1 + 1 == 2`）
+    assert_ok("fn f():\n    let a = 1 + 1 == 2\n    let b = a - 1 < 3\n");
 }
 
 #[test]

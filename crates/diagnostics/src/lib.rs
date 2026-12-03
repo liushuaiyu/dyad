@@ -29,6 +29,7 @@
 //! | D0107  | 闭包捕获 let mut 绑定                   |
 //! | D0108  | Task 重复 join（结果一次性消费）        |
 //! | D0113  | select 臂操作须为 recv()/join() 方法调用 |
+//! | D0116  | 测试函数不应声明参数（dyad test 无参调用） |
 
 /// 诊断严重度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +191,7 @@ pub fn hint_for(code: &str) -> &'static str {
         "D0108" => "join/join_timeout 一次性消费任务结果：把第一次 join 的 Result 存进变量复用，不要对同一 Task 再次 join",
         "D0110" => "spawn 得到的 Task 变量应消费：调用 join/join_timeout 收取结果与错误；若确不关心结果，直接 spawn 不绑定变量（结构化并发会在作用域收尾）",
         "D0113" => "select 臂只能监视 `ch.recv()` 或 `task.join()`（无实参方法调用）；其他逻辑移入臂体",
+        "D0116" => "去掉测试函数的参数列表；测试需要的外部状态在函数体内自行构造（dyad test 以无参方式调用 test_ 前缀函数，每个测试用全新运行时实例隔离运行）",
         _ => "详见 docs/语法规格_EBNF_v0.1.md",
     }
 }

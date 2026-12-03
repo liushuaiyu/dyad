@@ -249,10 +249,7 @@ impl Parser {
 
     /// `pub` 后是否紧跟四种可导出声明（区分以 pub 作名字的标识符）
     fn is_pub_item(&self) -> bool {
-        matches!(
-            self.peek2_kind(),
-            Tk::Struct | Tk::Enum | Tk::Impl | Tk::Fn
-        )
+        matches!(self.peek2_kind(), Tk::Struct | Tk::Enum | Tk::Impl | Tk::Fn)
     }
 
     /// 解析 use 声明。相对路径前缀 `./`（词法为 Dot Slash）仅是书写形式，
@@ -366,6 +363,7 @@ impl Parser {
         let type_params = self.parse_type_params()?;
         self.expect(Tk::Colon)?;
         let variants = self.indented_block(|p| {
+            let vdoc = p.collect_docs();
             let vsp = p.span_here();
             let vname = p.expect(Tk::Ident)?.text;
             let payload = if p.eat(Tk::LParen) {
@@ -380,6 +378,7 @@ impl Parser {
                 name: vname,
                 span: vsp,
                 payload,
+                doc: vdoc,
             })
         })?;
         Ok(EnumDef {
@@ -883,10 +882,14 @@ impl Parser {
                 rhs: Box::new(rhs),
                 span: start,
             };
-            if matches!(
-                self.peek().kind,
-                Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge
-            ) {
+            // 仅比较运算符（prec 3）不可链：`a < b < c` 拒绝；算术后接比较合法
+            //（`1 + 1 == 2`），比较的操作数经 prec+1 已排除裸比较
+            if prec == 3
+                && matches!(
+                    self.peek().kind,
+                    Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge
+                )
+            {
                 return Err(self.err_code(
                     "D0007",
                     "比较运算符不可链式（如 a < b < c）；请用 and 显式连接",

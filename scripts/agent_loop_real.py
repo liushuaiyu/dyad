@@ -181,7 +181,9 @@ def run_task(name: str, prompt: str, key: str, max_rounds: int) -> dict:
     return result
 
 
-def write_report(results: list) -> str:
+def write_report(results: list, report_path: str) -> str:
+    # 版本号从报告文件名推导（一次通过率基线_vN.md → vN），避免标题错写
+    ver = os.path.basename(report_path).replace("一次通过率基线_", "").replace(".md", "")
     n = len(results)
     fp = sum(1 for r in results if r["first_pass"])
     fin = sum(1 for r in results if r["final_pass"])
@@ -192,7 +194,7 @@ def write_report(results: list) -> str:
             for c in rd["codes"]:
                 codes[c] = codes.get(c, 0) + 1
     lines = [
-        "# 一次通过率基线 v1（真实 LLM：DeepSeek）", "",
+        f"# 一次通过率基线 {ver}（真实 LLM：DeepSeek）", "",
         f"- 日期：{time.strftime('%Y-%m-%d')}；模型：`{MODEL}`（temperature=0）",
         "- 度量口径：`dyad check --json` 零诊断 = 通过（与 v0 模拟基线一致）",
         f"- 回路：生成 → check → 诊断 JSON 喂回修复，最多 3 轮", "",
@@ -200,7 +202,7 @@ def write_report(results: list) -> str:
         f"| 指标 | 值 |", f"|---|---|",
         f"| 首轮一次通过率 | **{fp}/{n} = {fp/n:.0%}** |",
         f"| 3 轮内最终通过率 | {fin}/{n} = {fin/n:.0%} |",
-        f"| 修复后平均轮数（未首轮通过者） | {sum(fixes)/len(fixes):.1f} 轮" if fixes else "| 修复轮数 | — |",
+        f"| 修复后平均轮数（未首轮通过者） | {sum(fixes)/len(fixes):.1f} 轮 |" if fixes else "| 修复轮数 | — |",
         "", "## 逐任务明细", "",
         "| 任务 | 首轮 | 轮数 | 各轮诊断码 |", "|---|---|---|---|",
     ]
@@ -210,29 +212,50 @@ def write_report(results: list) -> str:
     lines += ["", "## 诊断码出现频次（首轮+修复轮）", ""]
     for c, k in sorted(codes.items(), key=lambda x: -x[1]):
         lines.append(f"- `{c}` × {k}")
-    lines += ["", "## 对比 v0（模拟基线）", "",
-              f"- v0（模拟首轮生成）：4/10 = 40%，样本为手工构造的 6 类典型错误",
-              f"- v1（DeepSeek 真实生成）：{fp}/{n} = {fp/n:.0%}；首次接入真实 Agent 回路，"
-              "验证了 `check --json` 诊断信封（code/line/col/msg/hint/notes）可被外部 LLM 直接消费", ""]
-    out = os.path.join(ROOT, "docs", "一次通过率基线_v1.md")
+    if ver == "v1":
+        lines += ["", "## 对比 v0（模拟基线）", "",
+                  f"- v0（模拟首轮生成）：4/10 = 40%，样本为手工构造的 6 类典型错误",
+                  f"- v1（DeepSeek 真实生成）：{fp}/{n} = {fp/n:.0%}；首次接入真实 Agent 回路，"
+                  "验证了 `check --json` 诊断信封（code/line/col/msg/hint/notes）可被外部 LLM 直接消费", ""]
+    else:
+        lines += ["", f"## 对比 v1（同口径十任务，2026-12-03 实测）", "",
+                  "- v1：首轮 8/10 = 80%，3 轮内 10/10 = 100%（失败 2 项均 D0101 类型不符，1 轮修复即过）",
+                  f"- {ver}（任务集扩充至 20，RFC-0006 §6）：首轮 {fp}/{n} = {fp/n:.0%}，"
+                  f"3 轮内 {fin}/{n} = {fin/n:.0%}", ""]
+    out = report_path
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     return out
+
+
+def load_tasks(path: str):
+    """从 JSON 文件加载任务集（RFC-0006 §5：v2 公开扩充集，scripts/baseline/tasks_v2.json）"""
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    return [(t["id"], t["dyad"]) for t in d["tasks"]]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-rounds", type=int, default=3)
     ap.add_argument("--only", help="只跑指定任务（如 t07_spawn_join）")
+    ap.add_argument("--tasks", help="任务集 JSON 文件（默认内联 v1 十任务；v2 用 scripts/baseline/tasks_v2.json）")
+    ap.add_argument("--real-dir", help="产物目录（默认 scripts/baseline/real）")
+    ap.add_argument("--report", help="报告输出路径（默认 docs/一次通过率基线_v1.md）")
     args = ap.parse_args()
     key = os.environ.get("DEEPSEEK_API_KEY")
     if not key:
         sys.exit("缺少 DEEPSEEK_API_KEY 环境变量")
     if not os.path.exists(DYAD):
         sys.exit(f"未找到 {DYAD}，请先 cargo build")
+    global REAL_DIR
+    if args.real_dir:
+        REAL_DIR = args.real_dir
+    report = args.report or os.path.join(ROOT, "docs", "一次通过率基线_v1.md")
+    tasks = load_tasks(args.tasks) if args.tasks else TASKS
     os.makedirs(REAL_DIR, exist_ok=True)
     results = []
-    for name, prompt in TASKS:
+    for name, prompt in tasks:
         if args.only and name != args.only:
             continue
         print(f"== {name}")
@@ -242,7 +265,7 @@ def main():
         fp = sum(1 for r in results if r["first_pass"])
         print(f"\n[单任务模式，不写报告] 一次通过 {fp}/{len(results)}")
         return
-    out = write_report(results)
+    out = write_report(results, report)
     fp = sum(1 for r in results if r["first_pass"])
     print(f"\n一次通过率 {fp}/{len(results)}；报告 → {out}")
 

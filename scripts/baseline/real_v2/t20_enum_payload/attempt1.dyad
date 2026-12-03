@@ -1,0 +1,12 @@
+enum Status:
+    Idle
+    Running(Int)
+
+fn label(s: Status) -> String:
+    match s:
+        case Status.Idle => "idle"
+        case Status.Running(n) => "running at {n}"
+
+fn main():
+    log.info(label(Status.Idle))
+    log.info(label(Status.Running(3)))

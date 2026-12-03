@@ -525,10 +525,7 @@ fn map_get_some_none_named_arg() {
     return Ok("done")
 "#;
     let (_, logs) = parity(src);
-    assert_eq!(
-        logs,
-        vec!["[info] k=1", "[info] none", "[info] named=1"]
-    );
+    assert_eq!(logs, vec!["[info] k=1", "[info] none", "[info] named=1"]);
 }
 
 #[test]
@@ -972,4 +969,71 @@ fn or_option_panic_parity() {
 fn orelse_bool_panic_parity() {
     let msg = parity_panic("fn main() -> Bool:\n    return true orelse false\n");
     assert!(msg.contains("orelse 左侧应为 Option"), "{msg}");
+}
+
+// ── 测试脚手架：assert / assert_eq（主张 #4 收尾，文案四端一致） ──
+
+#[test]
+fn assert_pass_parity() {
+    let src = "fn main():\n    assert(1 + 1 == 2)\n    assert_eq(1 + 1, 2)\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+#[test]
+fn assert_fail_panic_parity() {
+    let msg = parity_panic("fn main():\n    assert(1 == 2)\n");
+    assert!(msg.contains("断言失败"), "{msg}");
+}
+
+#[test]
+fn assert_eq_fail_panic_parity() {
+    let msg = parity_panic("fn main():\n    assert_eq(1 + 1, 3)\n");
+    assert!(msg.contains("断言失败：2 != 3"), "{msg}");
+}
+
+#[test]
+fn assert_eq_string_parity() {
+    let src = "fn main():\n    assert_eq(\"ab\" + \"c\", \"abc\")\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+// ── Float 算术回归（v0.1 曾把 Float 的 Mul/Div 粘贴成 a - b，两后端同源共错：
+//    2.0*3.0 → -1、7.0/2.0 → 5；由任务集扩充实测发现，assert_eq 拦截） ──
+
+#[test]
+fn float_mul_div_regression_parity() {
+    let src = "fn main():\n    assert_eq(2.0 * 3.0, 6.0)\n    assert_eq(7.0 / 2.0, 3.5)\n    assert_eq(2.5 * 4.0, 10.0)\n    assert_eq(0.5 * 2.0, 1.0)\n    assert_eq(3.0 * 4.0, 12.0)\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+#[test]
+fn float_add_sub_regression_parity() {
+    let src = "fn main():\n    assert_eq(1.5 + 2.25, 3.75)\n    assert_eq(10.0 - 4.0, 6.0)\n    assert_eq(0.0 + 12.0, 12.0)\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+#[test]
+fn float_int_promotion_parity() {
+    let src = "fn main():\n    assert_eq(1 + 0.5, 1.5)\n    assert_eq(2 * 0.5, 1.0)\n    assert_eq(3 / 2, 1)\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+#[test]
+fn float_compare_parity() {
+    let src = "fn main():\n    assert(1.5 < 2.5)\n    assert(3.0 >= 3.0)\n    assert(0.5 == 0.5)\n    assert(1.0 != 2.0)\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+#[test]
+fn float_mul_in_call_parity() {
+    // 乘法经函数调用与列表遍历路径（非仅字面量折叠）
+    let src = "struct Rect:\n    w: Float\n    h: Float\n\nfn area(r: Rect) -> Float:\n    return r.w * r.h\n\nfn main():\n    let mut total = 0.0\n    for r in [Rect(w: 3.0, h: 4.0), Rect(w: 2.0, h: 5.0)]:\n        total += area(r)\n    assert_eq(total, 22.0)\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
 }

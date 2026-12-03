@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use dyad_compiler::{CodeObj, CompiledProgram, Const, Instr};
 use dyad_interp::{
-    apply_binop, display, http_client_request, num_cmp, status_code_variant, unwrap_err,
+    apply_binop, display, http_client_request, num_cmp, status_code_variant, unwrap_err, value_eq,
     wildcard_match, ChannelState, Flow, HttpResponseState, MutexHolder, RunOutcome, Value,
     VmClosureVal,
 };
@@ -139,8 +139,25 @@ impl Vm {
     pub fn run(&mut self) -> Result<RunOutcome, String> {
         self.import_py_modules()?;
         let main_idx = self.prog.main.ok_or("缺少 main() 入口函数")?;
-        let code = Rc::new(self.prog.code_objects[main_idx as usize].clone());
-        // 对齐 interp：call_fn_def(main, vec![]) 的实参个数校验
+        self.run_entry(main_idx)
+    }
+
+    /// 运行指定顶层函数（dyad test 入口：test_ 前缀测试函数逐个隔离调用）
+    pub fn run_fn(&mut self, name: &str) -> Result<RunOutcome, String> {
+        self.import_py_modules()?;
+        let idx = self
+            .prog
+            .fns
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("缺少函数 {name}"))?;
+        self.run_entry(idx)
+    }
+
+    /// 以函数 code object 为入口运行（run/run_fn 共用尾段）
+    fn run_entry(&mut self, idx: u32) -> Result<RunOutcome, String> {
+        let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+        // 对齐 interp：call_fn_def(入口函数, vec![]) 的实参个数校验
         if !code.params.is_empty() {
             return Err(format!(
                 "{} 参数个数不符：期望 {}，实际 0",
@@ -1960,6 +1977,30 @@ impl Vm {
                     ))),
                 }
             }
+            // 测试脚手架（主张 #4 收尾）：断言失败一律 Panic（文案对齐 interp）
+            "assert" => {
+                need(1, args.len())?;
+                match &args[0] {
+                    Value::Bool(true) => Ok(Some(Value::Unit)),
+                    Value::Bool(false) => Err(Flow::Panic("断言失败".into())),
+                    other => Err(Flow::Panic(format!(
+                        "assert 参数应为 Bool，得到 {}",
+                        display(other)
+                    ))),
+                }
+            }
+            "assert_eq" => {
+                need(2, args.len())?;
+                if value_eq(&args[0], &args[1]) {
+                    Ok(Some(Value::Unit))
+                } else {
+                    Err(Flow::Panic(format!(
+                        "断言失败：{} != {}",
+                        display(&args[0]),
+                        display(&args[1])
+                    )))
+                }
+            }
             "log.info" | "log.warn" | "log.error" => {
                 need(1, args.len())?;
                 let msg = display(&args[0]);
@@ -2044,7 +2085,11 @@ impl Vm {
                 // 签名契约 docs/标准库_v1.md §4.4（复用 interp client helper，双后端一致）：
                 // 连接失败/DNS → Err(String)；非 2xx 不是错误（status() 是数据）。
                 // 可选尾参 headers（待办 #21）：Map[String, String]，位置实参
-                let base = if path == "http.get" || path == "http.delete" { 1 } else { 2 };
+                let base = if path == "http.get" || path == "http.delete" {
+                    1
+                } else {
+                    2
+                };
                 if args.len() != base && args.len() != base + 1 {
                     return Err(Flow::Panic(format!(
                         "{path} 参数个数不符：期望 {base} 或 {}，实际 {}",
@@ -2086,15 +2131,17 @@ impl Vm {
                     None => Vec::new(),
                 };
                 let method = path.strip_prefix("http.").unwrap().to_uppercase();
-                Ok(Some(match http_client_request(&method, url, body, &headers) {
-                    Ok((status, resp_body)) => {
-                        Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
-                            status,
-                            body: resp_body,
-                        })))
-                    }
-                    Err(msg) => Value::result_err(Value::Str(msg)),
-                }))
+                Ok(Some(
+                    match http_client_request(&method, url, body, &headers) {
+                        Ok((status, resp_body)) => {
+                            Value::result_ok(Value::HttpResponse(Rc::new(HttpResponseState {
+                                status,
+                                body: resp_body,
+                            })))
+                        }
+                        Err(msg) => Value::result_err(Value::Str(msg)),
+                    },
+                ))
             }
             "fs.exists" => {
                 // 签名契约 docs/标准库_v1.md §1.2：谓词语义，不失败，返回 Bool
@@ -2218,12 +2265,10 @@ impl Vm {
                 let Value::Str(sub) = &pos[0] else {
                     return Err(Flow::Panic("find 参数应为 String".into()));
                 };
-                let idx = s
-                    .find(sub.as_str())
-                    .map(|b| s[..b].chars().count() as i64);
-                Ok(MethodOut::Value(
-                    idx.map_or_else(Value::option_none, |i| Value::option_some(Value::Int(i))),
-                ))
+                let idx = s.find(sub.as_str()).map(|b| s[..b].chars().count() as i64);
+                Ok(MethodOut::Value(idx.map_or_else(Value::option_none, |i| {
+                    Value::option_some(Value::Int(i))
+                })))
             }
             (Value::Str(s), "trim") => {
                 if !pos.is_empty() {
@@ -2245,9 +2290,7 @@ impl Vm {
                     .split(sep.as_str())
                     .map(|p| Value::Str(p.to_string()))
                     .collect();
-                Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(
-                    parts,
-                )))))
+                Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(parts)))))
             }
             (Value::Str(s), "replace") => {
                 if pos.len() != 2 {
@@ -2262,10 +2305,9 @@ impl Vm {
                 if from.is_empty() {
                     return Err(Flow::Panic("replace 查找串不能为空".into()));
                 }
-                Ok(MethodOut::Value(Value::Str(s.replace(
-                    from.as_str(),
-                    to.as_str(),
-                ))))
+                Ok(MethodOut::Value(Value::Str(
+                    s.replace(from.as_str(), to.as_str()),
+                )))
             }
             (Value::List(l), "len") => Ok(MethodOut::Value(Value::Int(l.borrow().len() as i64))),
             (Value::List(l), "push") => {

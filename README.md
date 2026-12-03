@@ -9,6 +9,16 @@ Design rationale and decisions: [Language Positioning Statement](语言定位声
 
 ## Quick Start
 
+**Option 1: prebuilt binary (Linux x86_64 / macOS arm64, script install)**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liushuaiyu/dyad/main/install.sh | bash
+```
+
+Installs to `~/.local/bin` (override with `DYAD_INSTALL_DIR`) after sha256 verification. Honest caveat: dyad links libpython (pyo3 FFI), so the target machine needs python3 installed.
+
+**Option 2: build from source** (Windows or other platforms)
+
 ```bash
 git clone https://github.com/liushuaiyu/dyad.git dyad && cd dyad
 cargo install --path crates/cli    # installs the `dyad` binary
@@ -18,6 +28,7 @@ dyad run hello_app                 # run it
 dyad repl                          # interactive REPL
 dyad check hello_app --json        # structured diagnostics (AI-agent friendly)
 dyad fmt hello_app                 # canonical formatting
+dyad doc main.dyad                 # ## doc comments + signatures -> markdown (doc_out/)
 ```
 
 The same source runs on four backends with byte-for-byte identical behavior:

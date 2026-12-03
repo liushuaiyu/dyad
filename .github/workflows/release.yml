@@ -1,0 +1,70 @@
+# Release 工作流（待办清单补漏 P2「跨平台发布/安装器」，2026-12-03）
+# tag 推送触发（v*）→ 三平台 release 构建 → 共享打包脚本 → GitHub Release 产物
+# 打包逻辑在 scripts/package_release.sh（与本地验证共用同一份，保证流程一致）
+#
+# 运行时依赖说明（诚实边界）：dyad 链接 libpython（pyo3，决策 #11 FFI），
+# 产物运行需要目标机有 python3 共享库——install.sh 会检查并提示。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            pydeps: sudo apt-get update && sudo apt-get install -y python3-dev
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            pydeps: echo "macOS runner 自带 python3（pyo3 自动探测 libpython）"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            pydeps: echo "Windows runner 自带 Python（pyo3 自动探测 pythonXY.lib）"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 准备 Python 链接依赖
+        run: ${{ matrix.pydeps }}
+
+      - name: cargo build --release
+        run: cargo build --release --bin dyad --target ${{ matrix.target }}
+
+      - name: 打包（共享脚本，与本地验证同一份）
+        run: bash scripts/package_release.sh ${{ matrix.target }}
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dyad-${{ matrix.target }}
+          path: release-artifacts/*
+
+  publish:
+    name: GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-artifacts
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true
