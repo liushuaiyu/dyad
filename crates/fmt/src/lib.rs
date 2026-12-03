@@ -202,7 +202,8 @@ impl Fmt {
 
     fn struct_def(&mut self, s: &StructDef) {
         self.docs(0, &s.doc);
-        self.head_line(0, &format!("struct {}:", s.name));
+        let pub_ = if s.is_pub { "pub " } else { "" };
+        self.head_line(0, &format!("{pub_}struct {}:", s.name));
         for f in &s.fields {
             self.docs(1, &f.doc);
             let mut l = format!("{}: {}", f.name, ty(&f.ty));
@@ -215,7 +216,8 @@ impl Fmt {
 
     fn enum_def(&mut self, e: &EnumDef) {
         self.docs(0, &e.doc);
-        let mut l = format!("enum {}{}", e.name, type_params(&e.type_params));
+        let pub_ = if e.is_pub { "pub " } else { "" };
+        let mut l = format!("{pub_}enum {}{}", e.name, type_params(&e.type_params));
         l.push(':');
         self.head_line(0, &l);
         for v in &e.variants {
@@ -233,6 +235,7 @@ impl Fmt {
 
     fn impl_def(&mut self, i: &ImplDef) {
         self.docs(0, &i.doc);
+        let pub_ = if i.is_pub { "pub " } else { "" };
         let head = match &i.target {
             ImplTarget::Inherent { name, type_args } => {
                 let args = if type_args.is_empty() {
@@ -243,10 +246,10 @@ impl Fmt {
                         type_args.iter().map(ty).collect::<Vec<_>>().join(", ")
                     )
                 };
-                format!("impl {name}{args}:")
+                format!("{pub_}impl {name}{args}:")
             }
             ImplTarget::From { from, for_name } => {
-                format!("impl From[{}] for {for_name}:", ty(from))
+                format!("{pub_}impl From[{}] for {for_name}:", ty(from))
             }
         };
         self.head_line(0, &head);
@@ -257,7 +260,8 @@ impl Fmt {
 
     fn fn_def(&mut self, f: &FnDef, level: usize) {
         self.docs(level, &f.doc);
-        let mut l = format!("fn {}{}(", f.name, type_params(&f.type_params));
+        let pub_ = if f.is_pub && level == 0 { "pub " } else { "" };
+        let mut l = format!("{pub_}fn {}{}(", f.name, type_params(&f.type_params));
         let ps: Vec<String> = f
             .params
             .iter()

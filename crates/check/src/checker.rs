@@ -123,7 +123,16 @@ pub struct Checker {
     must_structs: std::collections::HashSet<String>,
     /// 诊断抑制开关（hover 等只取类型的预步骤临时置 true）
     quiet: bool,
+    /// 模块作用域过滤器（模块系统 v0）：顶层函数最终名 → 该文件可见符号集。
+    /// None = 非模块化检查（单文件 / LSP），行为与 v0.1 完全一致；
+    /// Some 时集合外的自由名称一律 D0102（内建/外部/FFI 符号自行放行）
+    module_scope: Option<Rc<ModuleScope>>,
+    /// 内建标识符清单（函数 + 内建类型名 + 变体构造名），模块过滤器放行用
+    builtin_idents: std::collections::HashSet<String>,
 }
+
+/// 模块作用域表：顶层函数最终名（含 impl 方法）→ 该文件可见符号集合
+pub type ModuleScope = HashMap<String, Rc<std::collections::HashSet<String>>>;
 
 impl Checker {
     pub fn new() -> Self {
@@ -163,9 +172,45 @@ impl Checker {
             fn_params: HashMap::new(),
             must_structs: std::collections::HashSet::new(),
             quiet: false,
+            module_scope: None,
+            builtin_idents: std::collections::HashSet::new(),
         };
         c.add_builtins();
+        // 内建标识符清单：函数名 + 内建类型名 + 变体构造名（模块过滤器放行用）
+        c.builtin_idents.extend(c.fns.keys().cloned());
+        for n in [
+            "Int", "Float", "Bool", "String", "Duration", "Py", "List", "Map", "Task", "Option",
+            "Result", "Range", "JoinError", "Semaphore", "Permit", "Channel", "ChannelClosed",
+            "Mutex", "MutexGuard", "TaskStatus", "PyError", "Server", "Response", "None",
+            "Failed", "Elapsed", "Cancelled", "Some",
+        ] {
+            c.builtin_idents.insert(n.into());
+        }
         c
+    }
+
+    /// 挂载模块作用域过滤器（check_detailed_scoped 调用；模块系统 v0）
+    pub fn set_module_scope(&mut self, scope: ModuleScope) {
+        self.module_scope = Some(Rc::new(scope));
+    }
+
+    /// 自由名称是否在当前函数的模块作用域内：
+    /// 无过滤器 / 函数未登记（REPL 片段等）→ 放行；
+    /// 否则须命中本文件符号集，或为内建 / 外部 use / py 模块 / FFI 类名
+    fn name_in_scope(&self, name: &str) -> bool {
+        match &self.module_scope {
+            None => true,
+            Some(m) => match m.get(&self.cur_fn) {
+                None => true,
+                Some(set) => {
+                    set.contains(name)
+                        || self.builtin_idents.contains(name)
+                        || self.externals.contains(name)
+                        || self.py_modules.contains_key(name)
+                        || self.dyi_classes.contains(name)
+                }
+            },
+        }
     }
 
     /// 携带 .dyi 接口注册表构造（FFI 检查用）
@@ -672,8 +717,10 @@ impl Checker {
                 if path.len() == 1 && path[0].as_str() == "Option" && args.len() == 1 {
                     return self.conv_option(args.into_iter().next().unwrap());
                 }
-                // 未知类型名 D0102（2026-11-11 收紧）：仅单段名参与判定；
-                // 无 .dyi 注册表时保持宽容（LSP 等场景无法识别 FFI 类名）
+                // 未知类型名 D0102（2026-11-11 收紧）：单段名参与判定，
+                // 无 .dyi 注册表时保持宽容（FFI 环境类型名如 Tensor 无法静态识别）；
+                // 模块作用域（模块系统 v0）追加专查：跨文件声明的类型名须在过滤集内
+                // （堵私有类型泄漏；FFI 类型不在 declared_types，不受影响）
                 if path.len() == 1 && !self.dyi.is_empty() {
                     let n = &path[0];
                     let known = matches!(
@@ -704,9 +751,17 @@ impl Checker {
                     ) || self.declared_types.contains(n)
                         || self.externals.contains(n)
                         || self.dyi_classes.contains(n);
-                    if !known {
+                    if !known || !self.name_in_scope(n) {
                         self.report("D0102", format!("未知类型名 `{n}`"));
                     }
+                } else if path.len() == 1
+                    && self.declared_types.contains(&path[0])
+                    && !self.name_in_scope(&path[0])
+                {
+                    self.report("D0102", format!("未知类型名 `{}`", path[0]));
+                } else if path.len() > 1 && !self.name_in_scope(&path[0]) {
+                    // 模块作用域（模块系统 v0）：多段类型路径首段须可见
+                    self.report("D0102", format!("未知类型名 `{}`", path[0]));
                 }
                 named(&path.join("."), args)
             }
@@ -2073,6 +2128,12 @@ impl Checker {
                 self.note_spawn_escape(name);
                 return t;
             }
+            // 模块作用域（模块系统 v0）：集合外自由名称直接 D0102，
+            // 堵住「跨文件私有符号全局唯一时经符号表泄漏」的口子
+            if !self.name_in_scope(name) {
+                self.report("D0102", format!("未知名称 `{name}`"));
+                return self.fresh_var();
+            }
             let sch = self.fns.get(name).and_then(|l| self.pick_fn(l, None));
             if let Some(sch) = sch {
                 return self.instantiate(&sch);
@@ -2109,7 +2170,7 @@ impl Checker {
             }
             return ty;
         }
-        if segs.len() == 2 {
+        if segs.len() == 2 && self.name_in_scope(&segs[0]) {
             // 无调用括号的枚举变体引用（空载荷变体）
             if let Some(vs) = self.enums.get(&segs[0]).cloned() {
                 match vs.iter().find(|(n, _)| *n == segs[1]) {
@@ -2141,8 +2202,8 @@ impl Checker {
         if self.externals.contains(&segs[0]) {
             return self.fresh_var();
         }
-        // 本文件声明的类型名作值使用（静态访问非法）
-        if self.declared_types.contains(&segs[0]) {
+        // 本文件声明的类型名作值使用（静态访问非法）；模块过滤器排除外部同名
+        if self.declared_types.contains(&segs[0]) && self.name_in_scope(&segs[0]) {
             self.report(
                 "D0101",
                 format!(
@@ -2202,7 +2263,11 @@ impl Checker {
                     return self.fresh_var();
                 }
             }
-            // 具名函数 / 内建函数
+            // 具名函数 / 内建函数（模块作用域 v0：无变量遮蔽时先过过滤器，堵私有符号泄漏）
+            if self.lookup_var(name).is_none() && !self.name_in_scope(name) {
+                self.report("D0102", format!("未知函数 `{name}`"));
+                return self.fresh_var();
+            }
             let sch = self
                 .fns
                 .get(name)
@@ -2260,8 +2325,8 @@ impl Checker {
             self.report("D0102", format!("未知函数 `{name}`"));
             return self.fresh_var();
         }
-        // 枚举变体构造 Enum.Variant(payload...)
-        if segs.len() == 2 {
+        // 枚举变体构造 Enum.Variant(payload...)（模块过滤器排除外部同名前缀）
+        if segs.len() == 2 && self.name_in_scope(&segs[0]) {
             if let Some(vs) = self.enums.get(&segs[0]).cloned() {
                 match vs.iter().find(|(n, _)| *n == segs[1]) {
                     Some((_, payload)) => {

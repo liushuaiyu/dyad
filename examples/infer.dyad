@@ -16,18 +16,24 @@ use py.torch as torch # py. 前缀 = Python FFI；类型来自生成的 torch.dy
 use py.transformers as transformers
 
 # ── 配置：类型即规约（决策 #4 沿用示例 1） ────────────────────
-struct Config:
+pub struct Config:
     model_path: String must fs.exists
     device: String must one_of("cpu", "cuda")
     batch_size: Int must range(1..=256)
 
-struct Label:
+pub struct Label:
     text: String
     id: Int must range(0..)
     score: Float must range(0.0..=1.0)
 
+## 批量任务汇总（示例 3 batch.dyad 经 use infer.{Summary} 使用）
+pub struct Summary:
+    ok: Int
+    failed: Int
+    labels: Int
+
 # ── 错误：自家错误收敛 + 包裹 Python 异常 ─────────────────────
-enum PipelineError:
+pub enum PipelineError:
     BadData(String)
     Empty(String)
     Py(PyError)
@@ -64,7 +70,7 @@ fn classify(model: Py, ids: Tensor, mask: Tensor) -> Result[(List[Int], List[Flo
     return Ok((top, conf))
 
 # ── 管线主体 ─────────────────────────────────────────────────
-fn run_pipeline(cfg: Config, input_path: String) -> Result[List[Label], PipelineError]:
+pub fn run_pipeline(cfg: Config, input_path: String) -> Result[List[Label], PipelineError]:
     let model = torch.load(cfg.model_path, map_location: cfg.device)?
     model.eval() # 接口声明为不抛异常 → 无需 ?
     defer model.close() # 作用域退出即释放，不等 GC

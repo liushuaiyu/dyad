@@ -181,11 +181,19 @@ fn check_passes_on_all_five_examples_after_fmt() {
         "demo_channel.dyad",
     ] {
         let path = temp_copy(name, "dyad_fmt_chk_equiv.dyad");
+        // batch.dyad 经本地模块 use infer.{...} 导入：临时目录须带 infer.dyad 模块文件
+        if name == "batch.dyad" {
+            temp_copy("infer.dyad", "infer.dyad");
+        }
         let o = dyad(&["fmt", &path]);
         assert_eq!(code(&o), 0, "{name} fmt 失败");
         let o = dyad(&["check", &path]);
         let out = String::from_utf8_lossy(&o.stdout).into_owned();
         cleanup(&path);
+        if name == "batch.dyad" {
+            let infer_path = temp_copy("infer.dyad", "infer.dyad");
+            cleanup(&infer_path);
+        }
         assert_eq!(code(&o), 0, "{name} fmt 后 check 失败: {out}");
         assert!(out.contains("OK"), "{name}: {out}");
     }

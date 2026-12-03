@@ -220,11 +220,22 @@ impl Parser {
                 break;
             }
             let item = match self.peek().kind {
+                // pub 前缀（模块系统 v0）：pub fn / pub struct / pub enum / pub impl
+                Tk::Ident if self.peek().text == "pub" && self.is_pub_item() => {
+                    self.bump(); // pub
+                    match self.peek().kind {
+                        Tk::Struct => Item::Struct(self.parse_struct(docs, true)?),
+                        Tk::Enum => Item::Enum(self.parse_enum(docs, true)?),
+                        Tk::Impl => Item::Impl(self.parse_impl(docs, true)?),
+                        Tk::Fn => Item::Fn(self.parse_fn(docs, true)?),
+                        _ => unreachable!("is_pub_item 已保证后随四种声明"),
+                    }
+                }
                 Tk::Use => Item::Use(self.parse_use(docs)?),
-                Tk::Struct => Item::Struct(self.parse_struct(docs)?),
-                Tk::Enum => Item::Enum(self.parse_enum(docs)?),
-                Tk::Impl => Item::Impl(self.parse_impl(docs)?),
-                Tk::Fn => Item::Fn(self.parse_fn(docs)?),
+                Tk::Struct => Item::Struct(self.parse_struct(docs, false)?),
+                Tk::Enum => Item::Enum(self.parse_enum(docs, false)?),
+                Tk::Impl => Item::Impl(self.parse_impl(docs, false)?),
+                Tk::Fn => Item::Fn(self.parse_fn(docs, false)?),
                 k => {
                     return Err(self.err_here(format!(
                         "顶层此处应为声明（use/struct/enum/impl/fn），实际是 '{k:?}'"
@@ -236,17 +247,32 @@ impl Parser {
         Ok(Program { items })
     }
 
+    /// `pub` 后是否紧跟四种可导出声明（区分以 pub 作名字的标识符）
+    fn is_pub_item(&self) -> bool {
+        matches!(
+            self.peek2_kind(),
+            Tk::Struct | Tk::Enum | Tk::Impl | Tk::Fn
+        )
+    }
+
+    /// 解析 use 声明。相对路径前缀 `./`（词法为 Dot Slash）仅是书写形式，
+    /// 语义与同目录短名一致，解析后直接剥除（fmt 归一化为短名）。
     fn parse_use(&mut self, doc: Vec<String>) -> Result<UseDecl, ParseError> {
         let sp = self.span_here();
         self.expect(Tk::Use)?;
+        if self.at(Tk::Dot) && self.peek2_kind() == Tk::Slash {
+            self.bump(); // Dot
+            self.bump(); // Slash
+        }
         let mut path = vec![self.expect(Tk::Ident)?.text];
         let mut selective = None;
         loop {
-            if !self.at(Tk::Dot) {
+            // 分隔符：`.` 或 `/`（相对路径 `use ./a/b` 与短名 `use a.b` 归一化同义）
+            if !self.at(Tk::Dot) && !self.at(Tk::Slash) {
                 break;
             }
             // use x.{A, B}：选择性导入
-            if self.at2(Tk::LBrace) {
+            if self.at(Tk::Dot) && self.at2(Tk::LBrace) {
                 self.bump(); // Dot
                 self.bump(); // LBrace
                 let mut sel = Vec::new();
@@ -283,7 +309,7 @@ impl Parser {
         })
     }
 
-    fn parse_struct(&mut self, doc: Vec<String>) -> Result<StructDef, ParseError> {
+    fn parse_struct(&mut self, doc: Vec<String>, s_pub: bool) -> Result<StructDef, ParseError> {
         let sp = self.span_here();
         self.expect(Tk::Struct)?;
         let name = self.expect(Tk::Ident)?.text;
@@ -310,6 +336,7 @@ impl Parser {
         Ok(StructDef {
             doc,
             span: sp,
+            is_pub: s_pub,
             name,
             fields,
         })
@@ -332,7 +359,7 @@ impl Parser {
         Ok(Constraint { path, args })
     }
 
-    fn parse_enum(&mut self, doc: Vec<String>) -> Result<EnumDef, ParseError> {
+    fn parse_enum(&mut self, doc: Vec<String>, e_pub: bool) -> Result<EnumDef, ParseError> {
         let sp = self.span_here();
         self.expect(Tk::Enum)?;
         let name = self.expect(Tk::Ident)?.text;
@@ -358,6 +385,7 @@ impl Parser {
         Ok(EnumDef {
             doc,
             span: sp,
+            is_pub: e_pub,
             name,
             type_params,
             variants,
@@ -382,7 +410,7 @@ impl Parser {
         Ok(tps)
     }
 
-    fn parse_impl(&mut self, doc: Vec<String>) -> Result<ImplDef, ParseError> {
+    fn parse_impl(&mut self, doc: Vec<String>, i_pub: bool) -> Result<ImplDef, ParseError> {
         let sp = self.span_here();
         self.expect(Tk::Impl)?;
         let target = if self.at(Tk::Ident) && self.peek().text == "From" && self.at2(Tk::LBracket) {
@@ -407,17 +435,18 @@ impl Parser {
         self.expect(Tk::Colon)?;
         let fns = self.indented_block(|p| {
             let fdoc = p.collect_docs();
-            p.parse_fn(fdoc)
+            p.parse_fn(fdoc, false)
         })?;
         Ok(ImplDef {
             doc,
             span: sp,
+            is_pub: i_pub,
             target,
             fns,
         })
     }
 
-    fn parse_fn(&mut self, doc: Vec<String>) -> Result<FnDef, ParseError> {
+    fn parse_fn(&mut self, doc: Vec<String>, f_pub: bool) -> Result<FnDef, ParseError> {
         let sp = self.span_here();
         self.expect(Tk::Fn)?;
         let name = self.expect(Tk::Ident)?.text;
@@ -495,6 +524,7 @@ impl Parser {
         Ok(FnDef {
             doc,
             span: sp,
+            is_pub: f_pub,
             name,
             type_params,
             params,

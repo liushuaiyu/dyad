@@ -6,3 +6,6 @@ description = "Dyad 语言前端：lexer / parser / AST"
 
 [dependencies]
 dyad-diagnostics = { path = "../diagnostics" }
+
+[dev-dependencies]
+dyad-fmt = { path = "../fmt" }

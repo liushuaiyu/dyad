@@ -16,6 +16,7 @@
 //!
 //! 已知限制：fmt 基于 AST 渲染，`#` 行注释与空行不保留（## 文档注释保留）
 
+mod modules;
 mod project;
 
 use std::process::ExitCode;
@@ -219,7 +220,7 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         .map_err(|e| CliError::Usage(format!("无法读取 {path}: {e}")))?;
 
     // 词法 + 解析，首个诊断即返回（v0.1 不做错误恢复）
-    let prog = match dyad_syntax::parse(&src) {
+    let mut prog = match dyad_syntax::parse(&src) {
         Ok(p) => p,
         Err(e) => {
             let d = e.to_diagnostic();
@@ -256,9 +257,56 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         return Ok(0);
     }
 
+    // 模块系统 v0：入口含本地 use → 多文件模块解析（pub 导出 / D0115 / 循环检测），
+    // 产出链接展开后的单程序 + 作用域过滤器；无本地 use 保持单文件路径（零回归）
+    let has_local = prog.items.iter().any(|it| {
+        matches!(it, dyad_syntax::ast::Item::Use(u) if modules::is_local_use(u))
+    });
+    let scope = if has_local {
+        let input = modules::ModuleInput {
+            name: std::path::Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main")
+                .to_string(),
+            path: std::path::PathBuf::from(path),
+            src: src.clone(),
+            all_pub: false,
+        };
+        let ms = modules::resolve(vec![input]).map_err(CliError::Runtime)?;
+        if has_errors(&ms.diags) {
+            return Err(CliError::Diagnostics(if json {
+                json_envelope(false, path, None, &ms.diags)
+            } else {
+                ms.diags
+                    .iter()
+                    .map(|d| d.render())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }));
+        }
+        if !json && !ms.diags.is_empty() {
+            println!(
+                "{}",
+                ms.diags
+                    .iter()
+                    .map(|d| d.render())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        prog = ms.program;
+        Some(ms.scope)
+    } else {
+        None
+    };
+
     // 类型检查（HM 推断原型，crates/check）；.dyi 注册表与源文件同目录（FFI 接口）
     let dyi = dyad_syntax::dyi::registry_for_source(std::path::Path::new(path));
-    let tdiags = dyad_check::check_detailed_with_dyi(&prog, &dyi).0;
+    let tdiags = match &scope {
+        Some(s) => dyad_check::check_detailed_scoped(&prog, &dyi, s.clone()).0,
+        None => dyad_check::check_detailed_with_dyi(&prog, &dyi).0,
+    };
     if !tdiags.is_empty() {
         let out = if json {
             json_envelope(false, path, None, &tdiags)
@@ -345,7 +393,7 @@ fn build_project(dir: &std::path::Path) -> Result<u8, CliError> {
     let p = project::load_project(&mdir).map_err(CliError::Diagnostics)?;
     let entry = mdir.join(&p.manifest.entry);
     let dyi = dyad_syntax::dyi::registry_for_source(&entry);
-    let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
+    let tdiags = project::check_project(&p, &dyi);
     if !tdiags.is_empty() {
         let out = tdiags
             .iter()
@@ -452,7 +500,7 @@ fn run_project(
     let p = project::load_project(mdir).map_err(CliError::Diagnostics)?;
     let entry = mdir.join(&p.manifest.entry);
     let dyi = dyad_syntax::dyi::registry_for_source(&entry);
-    let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
+    let tdiags = project::check_project(&p, &dyi);
     if !tdiags.is_empty() {
         let out = if json {
             json_envelope(false, path, None, &tdiags)

@@ -21,7 +21,7 @@ fn lexes_all_phase0_examples() {
 fn parses_all_phase0_examples() {
     let cases = [
         ("main.dyad", 13usize),  // use 4 + struct 3 + enum 1 + impl 1 + fn 4
-        ("infer.dyad", 16usize), // use 7 + struct 2 + enum 1 + impl 2 + fn 4
+        ("infer.dyad", 17usize), // use 7 + struct 3（含 Summary）+ enum 1 + impl 2 + fn 4
         ("batch.dyad", 9usize),  // use 5 + enum 1 + impl 1 + fn 2
     ];
     for (name, want) in cases {

@@ -83,31 +83,32 @@ operator     = "->" | "=>" | "?" | ".." | "..=" | "=" | "==" | "!="
 ```
 program    = { item } ;
 
-item       = doc_comment? ( use_decl | struct_def | enum_def | impl_def | fn_def ) ;
+item       = doc_comment? [ "pub" ] ( use_decl | struct_def | enum_def | impl_def | fn_def ) ;
 
-(* ── 导入（决策 #3 / #16） ─────────────────────────────── *)
+(* ── 导入（决策 #3 / #16；模块系统 v0 见《模块系统_v0.md》） ── *)
 use_decl   = "use" use_path [ "as" IDENT ]               (* use py.torch as torch *)
            | "use" use_path "." "{" IDENT { "," IDENT } [","] "}" ;   (* use std.http.{Server, Status} *)
-use_path   = path_seg { "." path_seg } ;
+use_path   = path_seg { path_sep path_seg } ;
+path_sep   = "." | "/" ;    (* "./a/b" 与 "./a.b"、短名 "utils" 均为本地文件模块（首段非 py/内建前缀）；fmt 归一化为点分段 *)
 path_seg   = IDENT ;    (* 首段为 "py" 时整条路径按 FFI 解析，类型来自 .dyi 接口文件 *)
 
 (* ── 结构体 + must 约束（决策 #4；挂载点扩展见 RFC-0001 定案：参数=前置/返回=后置） ── *)
-struct_def = "struct" IDENT ":" INDENT field { NEWLINE field } DEDENT ;
+struct_def = "pub"? "struct" IDENT ":" INDENT field { NEWLINE field } DEDENT ;   (* pub = 跨文件可导入 *)
 field      = IDENT ":" type [ "must" constraint { "," constraint } ] ;
 constraint = path [ "(" arg { "," arg } ")" ] ;   (* len(1..=50) / fs.exists / one_of("cpu","cuda") *)
 
 (* ── 代数类型枚举（决策 #7；泛型枚举见 JoinError[E]） ──── *)
-enum_def   = "enum" IDENT [ type_params ] ":" INDENT variant { NEWLINE variant } DEDENT ;
+enum_def   = "pub"? "enum" IDENT [ type_params ] ":" INDENT variant { NEWLINE variant } DEDENT ;
 variant    = IDENT [ "(" type { "," type } ")" ] ;    (* 载荷可选；无载荷变体可省略括号匹配 *)
 
 (* ── impl：数据与行为分离（决策 #8） ───────────────────── *)
-impl_def   = "impl" impl_target ":" INDENT { fn_def } DEDENT ;
+impl_def   = "pub"? "impl" impl_target ":" INDENT { fn_def } DEDENT ;
 impl_target= IDENT [ type_args ]                      (* 固有方法   impl ApiError: *)
            | "From" "[" type "]" "for" IDENT ;        (* 转换       impl From[PyError] for PipelineError: *)
                                                         (* v0.1 仅内建 trait From 可实现；自定义 trait 见待定项 *)
 
 (* ── 函数（决策：具名函数与闭包同一 fn 关键字；参数/返回 must 见 RFC-0001 定案） ── *)
-fn_def     = "fn" IDENT [ type_params ] "(" params ")" [ "->" type [ "must" constraint { "," constraint } ] ] block ;
+fn_def     = "pub"? "fn" IDENT [ type_params ] "(" params ")" [ "->" type [ "must" constraint { "," constraint } ] ] block ;
 params     = [ param { "," param } ] [","] ;
 param      = "self"                        (* impl 方法首参，隐式类型 *)
            | IDENT ":" type [ "must" constraint { "," constraint } ] [ "=" expr ] ;
@@ -352,3 +353,4 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 | 12 | §3 type_params 注记决策 #9 定案：无界泛型为 v0.x 正式答案，用户 fn/impl 方法泛型完全支持（gen_scopes 作用域 + 调用点 instantiate） | 决策 #9 销号：checker 补齐用户 fn 泛型实例化地基，界语法推迟至 trait 系统 RFC |
 | 13 | 词法层新增 `#` 行注释旁路表（`lex_tracked()`，`##` 文档注释不变仍走 token 流）；fmt 按语句/item 首行锚点插回：全行注释原缩进复原、行尾注释附回首行；UseDecl/ImplDef 补 span 作 item 锚点。语义零变化——注释仍非语法成分 | Phase 2 遗留销号（fmt 注释保留）；诊断码表同期新增 Severity::Hint，D0110 spawn 未 join 提示落地 |
 | 14 | 决策 #4 实现落地（2026-11-27）：§1.3 补入保留字 `orelse`（共 24 个）；§7.1 级 1 拆为 `or`（仅 Bool 短路）/ `orelse`（仅 Option 回退）；§7.2 or_expr 产生式同步；§6 `?` 注记改指 `orelse`。checker：Option 上用 `or` / Bool 上用 `orelse` 报 D0101 并互指正确写法；运行时拆指令 OrJump（Bool）/ OrElseJump（Option），interp/vm/native/wasm 四端同步 | 决策 #4 定案走实现：一种语义一种写法（定位主张 #3）；现有 Option 上 `or` 的用例与示例迁移至 `orelse` |
+| 15 | 模块系统 v0（2026-12-02）：§3 item 新增 `pub` 前缀（fn/struct/enum/impl 四种声明，`pub` 为上下文前缀而非保留字）；use_path 分隔符扩展为 `.` 或 `/`（`use ./sub/utils` 与 `use sub.utils` 同义，fmt 归一化点分段）。语义与诊断见《模块系统_v0.md》：默认文件私有，跨文件须 `pub` + 对方 `use`；新诊断码 D0115（模块符号未导出/不存在），循环导入报 E_CYCLE | 模块作用域落地：checker 作用域过滤器 + 模块解析器重命名链接，compile/interp/vm 消费展开后单 Program 零改动 |

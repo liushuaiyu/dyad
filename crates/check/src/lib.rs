@@ -57,6 +57,25 @@ pub fn check_detailed_with_dyi(
     (c.diags, bindings, c.notes)
 }
 
+/// 检查程序（模块系统 v0）：携带模块作用域过滤器——
+/// 顶层函数最终名 → 该文件可见符号集（本文件顶层 + use 导入），
+/// 集合外名称一律 D0102（内建/外部符号由 checker 自行放行）
+pub fn check_detailed_scoped(
+    prog: &Program,
+    dyi: &DyiRegistry,
+    scope: checker::ModuleScope,
+) -> (Vec<Diagnostic>, HashMap<String, String>, Vec<String>) {
+    let mut c = Checker::with_dyi(Rc::new(dyi.clone()));
+    c.set_module_scope(scope);
+    c.check_program(prog);
+    let bindings = c
+        .bindings
+        .iter()
+        .map(|(k, t)| (k.clone(), ty_display(&c.sub.resolve(t))))
+        .collect();
+    (c.diags, bindings, c.notes)
+}
+
 // ── LSP 支撑：悬停 + 跳转定义 ───────────────────────────────
 
 /// 符号种类（跳转定义用）
@@ -129,9 +148,9 @@ fn collect_symbols(prog: &Program) -> Vec<Symbol> {
                 kind: SymbolKind::Fn,
                 name: f.name.clone(),
                 container: None,
-                // f.span 指向 `fn` 关键字，+3 落到名字（"fn" + 空格）
+                // f.span 指向声明关键字（有 pub 前缀时为 pub），+关键字长 +1 落到名字
                 line: f.span.line,
-                col: f.span.col + 3,
+                col: f.span.col + 3 + if f.is_pub { 4 } else { 0 },
             }),
             Item::Struct(s) => {
                 out.push(Symbol {
@@ -139,7 +158,7 @@ fn collect_symbols(prog: &Program) -> Vec<Symbol> {
                     name: s.name.clone(),
                     container: None,
                     line: s.span.line,
-                    col: s.span.col + 7, // "struct" + 空格
+                    col: s.span.col + 7 + if s.is_pub { 4 } else { 0 }, // "struct" + 空格
                 });
                 for f in &s.fields {
                     out.push(Symbol {
@@ -157,7 +176,7 @@ fn collect_symbols(prog: &Program) -> Vec<Symbol> {
                     name: e.name.clone(),
                     container: None,
                     line: e.span.line,
-                    col: e.span.col + 5, // "enum" + 空格
+                    col: e.span.col + 5 + if e.is_pub { 4 } else { 0 }, // "enum" + 空格
                 });
                 for v in &e.variants {
                     out.push(Symbol {

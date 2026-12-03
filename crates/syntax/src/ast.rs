@@ -47,6 +47,8 @@ pub struct StructDef {
     pub doc: Vec<String>,
     /// struct 关键字起始位置（跳转定义用）
     pub span: Span,
+    /// 模块可见性（模块系统 v0）：pub 前缀 = 跨文件可导入
+    pub is_pub: bool,
     pub name: String,
     pub fields: Vec<Field>,
 }
@@ -73,6 +75,8 @@ pub struct EnumDef {
     pub doc: Vec<String>,
     /// enum 关键字起始位置（跳转定义用）
     pub span: Span,
+    /// 模块可见性（模块系统 v0）：pub 前缀 = 跨文件可导入
+    pub is_pub: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub variants: Vec<Variant>,
@@ -91,6 +95,8 @@ pub struct ImplDef {
     pub doc: Vec<String>,
     /// impl 关键字起始位置（fmt 注释锚点用）
     pub span: Span,
+    /// 模块可见性（模块系统 v0）：pub 前缀 = 方法跨文件可用
+    pub is_pub: bool,
     pub target: ImplTarget,
     pub fns: Vec<FnDef>,
 }
@@ -107,6 +113,8 @@ pub enum ImplTarget {
 pub struct FnDef {
     pub doc: Vec<String>,
     pub span: Span,
+    /// 模块可见性（模块系统 v0）：pub 前缀 = 跨文件可导入
+    pub is_pub: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<Param>,

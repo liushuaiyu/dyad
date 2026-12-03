@@ -33,6 +33,25 @@ pub struct Project {
     pub manifest: dyad_pkg::Manifest,
     pub pkgs: Vec<dyad_pkg::ResolvedPkg>,
     pub program: dyad_syntax::Program,
+    /// 模块系统 v0：主程序含本地 use 时为 Some（检查走作用域过滤器；
+    /// 依赖包以 all_pub 模块参与，保持 `use pkg.{item}` 兼容）
+    pub scope: Option<dyad_check::checker::ModuleScope>,
+    /// 模块层诊断（D0115 未导出等）
+    pub module_diags: Vec<dyad_diagnostics::Diagnostic>,
+}
+
+/// 项目统一检查：模块层诊断 + 类型检查（有作用域过滤器则走 scoped 入口）
+pub fn check_project(
+    p: &Project,
+    dyi: &dyad_syntax::dyi::DyiRegistry,
+) -> Vec<dyad_diagnostics::Diagnostic> {
+    let mut diags = p.module_diags.clone();
+    let tdiags = match &p.scope {
+        Some(s) => dyad_check::check_detailed_scoped(&p.program, dyi, s.clone()).0,
+        None => dyad_check::check_detailed_with_dyi(&p.program, dyi).0,
+    };
+    diags.extend(tdiags);
+    diags
 }
 
 /// 顶层声明名（fn/struct/enum；impl 不占顶层名，方法挂类型）
@@ -67,14 +86,13 @@ fn flatten_items(prog: dyad_syntax::Program) -> Vec<dyad_syntax::ast::Item> {
         .collect()
 }
 
-/// 加载项目：解析依赖图 → 逐包拼接 → 主程序 use 条目校验 → 合成完整 Program
 pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
     let (manifest, pkgs, _) = dyad_pkg::resolve_project(manifest_dir)?;
 
-    let mut items: Vec<dyad_syntax::ast::Item> = Vec::new();
+    // 依赖包先载入：拼接用 items，校验用 pkg_decls（两种模式共用）
+    let mut dep_items: Vec<dyad_syntax::ast::Item> = Vec::new();
     let mut seen: HashMap<String, String> = HashMap::new(); // 声明名 → 来源包
     let mut pkg_decls: HashMap<String, Vec<String>> = HashMap::new();
-
     for pkg in &pkgs {
         let entry_path = pkg.root.join(&pkg.entry);
         let src = std::fs::read_to_string(&entry_path).map_err(|e| {
@@ -96,23 +114,21 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
             seen.insert(n.clone(), pkg.name.clone());
         }
         pkg_decls.insert(pkg.name.clone(), names);
-        items.extend(flatten_items(prog));
+        dep_items.extend(flatten_items(prog));
     }
 
-    // 主程序
+    // 主程序先解析：有无本地 use 决定走模块语义还是拼接语义
     let main_path = manifest_dir.join(&manifest.entry);
     let main_src = std::fs::read_to_string(&main_path)
         .map_err(|e| format!("E_MANIFEST: 读取入口 {} 失败：{e}", main_path.display()))?;
     let main_prog = parse_src(&main_src, &manifest.entry)?;
+    let has_local = main_prog
+        .items
+        .iter()
+        .any(|it| matches!(it, dyad_syntax::ast::Item::Use(u) if crate::modules::is_local_use(u)));
 
-    // 主程序声明与依赖去重（依赖间已查，此处补主程序侧）
-    for n in decl_names(&main_prog) {
-        if let Some(prev) = seen.get(&n) {
-            return Err(format!("E_DUP: 顶层声明 {n} 重名：依赖包 {prev} 与主程序"));
-        }
-    }
-
-    // use 条目校验（仅主程序；`py` 走 FFI，内建前缀跳过）
+    // use 条目校验（仅主程序；`py` 走 FFI，内建前缀跳过）：
+    // 包依赖保持既有 E_USE_ITEM 语义；本地文件模块（模块系统 v0）交由解析器
     for it in &main_prog.items {
         if let dyad_syntax::ast::Item::Use(u) = it {
             if u.is_py || u.path.is_empty() {
@@ -125,17 +141,29 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
             if pkg_name == &manifest.name {
                 continue; // 自引用（同包内 use）宽容
             }
-            let names = pkg_decls.get(pkg_name).ok_or_else(|| {
-                format!(
-                    "E_USE_ITEM: use 的包 {pkg_name} 不在 [dependencies] 中（dyad add {pkg_name}）"
-                )
-            })?;
-            if let Some(sel) = &u.selective {
-                for item in sel {
-                    if !names.contains(item) {
+            match pkg_decls.get(pkg_name) {
+                Some(names) => {
+                    if let Some(sel) = &u.selective {
+                        for item in sel {
+                            if !names.contains(item) {
+                                return Err(format!(
+                                    "E_USE_ITEM: {pkg_name} 中没有顶层声明 {item}（可用：{}）",
+                                    names.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    // 不在依赖中：本地文件模块且文件存在 → 模块解析器接管，否则报旧错
+                    let mut p = manifest_dir.to_path_buf();
+                    for seg in &u.path {
+                        p.push(seg);
+                    }
+                    p.set_extension("dyad");
+                    if !(has_local && p.exists()) {
                         return Err(format!(
-                            "E_USE_ITEM: {pkg_name} 中没有顶层声明 {item}（可用：{}）",
-                            names.join(", ")
+                            "E_USE_ITEM: use 的包 {pkg_name} 不在 [dependencies] 中（dyad add {pkg_name}）"
                         ));
                     }
                 }
@@ -143,11 +171,55 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
         }
     }
 
+    if has_local {
+        let mut inputs: Vec<crate::modules::ModuleInput> = Vec::new();
+        for pkg in &pkgs {
+            let entry_path = pkg.root.join(&pkg.entry);
+            let src = std::fs::read_to_string(&entry_path).map_err(|e| {
+                format!(
+                    "E_MISSING: 读取依赖包 {} 的 {} 失败：{e}",
+                    pkg.name,
+                    entry_path.display()
+                )
+            })?;
+            inputs.push(crate::modules::ModuleInput {
+                name: pkg.name.clone(),
+                path: entry_path,
+                src,
+                all_pub: true,
+            });
+        }
+        inputs.push(crate::modules::ModuleInput {
+            name: manifest.name.clone(),
+            path: main_path,
+            src: main_src,
+            all_pub: false,
+        });
+        let ms = crate::modules::resolve(inputs)?;
+        return Ok(Project {
+            manifest,
+            pkgs,
+            program: ms.program,
+            scope: Some(ms.scope),
+            module_diags: ms.diags,
+        });
+    }
+
+    // 主程序声明与依赖去重（依赖间已查，此处补主程序侧）
+    for n in decl_names(&main_prog) {
+        if let Some(prev) = seen.get(&n) {
+            return Err(format!("E_DUP: 顶层声明 {n} 重名：依赖包 {prev} 与主程序"));
+        }
+    }
+
+    let mut items = dep_items;
     items.extend(flatten_items(main_prog));
     Ok(Project {
         manifest,
         pkgs,
         program: dyad_syntax::Program { items },
+        scope: None,
+        module_diags: Vec::new(),
     })
 }
 
@@ -350,7 +422,7 @@ pub fn cmd_publish(dir_arg: &str) -> Result<(), String> {
         ));
     }
     let dyi = dyad_syntax::dyi::registry_for_source(&entry);
-    let tdiags = dyad_check::check_detailed_with_dyi(&p.program, &dyi).0;
+    let tdiags = check_project(&p, &dyi);
     if tdiags
         .iter()
         .any(|d| matches!(d.severity, dyad_diagnostics::Severity::Error))
