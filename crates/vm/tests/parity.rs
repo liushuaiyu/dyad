@@ -536,6 +536,163 @@ fn map_index_missing_key_panic_parity() {
     assert!(msg.contains("Map 无键 nope"), "{msg}");
 }
 
+// ── Map 迭代访问器（P0）：底层 BTreeMap，按键升序 ──
+
+#[test]
+fn map_iterators_parity() {
+    // keys/values/items 同为按键升序（确定性序，契约注明）；size 即条目数
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"b\": 2, \"a\": 1, \"c\": 3}}")?
+    log.info("{m.keys()}")
+    log.info("{m.values()}")
+    log.info("{m.items()}")
+    log.info("{m.size()}")
+    log.info("{m.size() == m.keys().len()}")
+    return Ok("done")
+"#;
+    let (out, logs) = parity(src);
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(done)"),
+        "{out:?}"
+    );
+    assert_eq!(
+        logs,
+        vec![
+            "[info] [a, b, c]",
+            "[info] [1, 2, 3]",
+            "[info] [(a, 1), (b, 2), (c, 3)]",
+            "[info] 3",
+            "[info] true",
+        ]
+    );
+}
+
+// ── List.sort / sort_by（P0）：就地稳定排序，双后端同序 ──
+
+#[test]
+fn list_sort_parity() {
+    // Int/Float 混合数值、字符串、布尔（false < true）
+    let src = "\
+fn main():
+    let xs = [3, 1.5, 2]
+    xs.sort()
+    log.info(\"{xs}\")
+    let ys = [\"b\", \"a\", \"c\"]
+    ys.sort()
+    log.info(\"{ys}\")
+    let bs = [true, false, true]
+    bs.sort()
+    log.info(\"{bs}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] [1.5, 2, 3]",
+            "[info] [a, b, c]",
+            "[info] [false, true, true]"
+        ]
+    );
+}
+
+#[test]
+fn list_sort_mixed_panic_parity() {
+    let msg = parity_panic("fn main():\n    let xs = [1, \"a\"]\n    xs.sort()\n");
+    assert!(msg.contains("List.sort 元素不可比较"), "{msg}");
+}
+
+#[test]
+fn list_sort_by_desc_and_stability_parity() {
+    // 降序：cmp = b - a（lambda 写法）；稳定性：恒 0 比较器保持原相对序
+    let src = r#"fn main():
+    let xs = [1, 3, 2]
+    xs.sort_by(fn(a, b) { b - a })
+    log.info("{xs}")
+    let ys = ["b", "a", "c"]
+    ys.sort_by(fn(a, b) { 0 })
+    log.info("{ys}")
+"#;
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] [3, 2, 1]", "[info] [b, a, c]"]);
+}
+
+#[test]
+fn list_sort_by_key_stability_parity() {
+    // 元组按首列排序、次列保持原序（稳定）：key helper 解构首元素
+    let src = r#"fn key(p: (Int, String)) -> Int:
+    let (k, _) = p
+    return k
+
+fn main():
+    let ps = [(1, "x"), (0, "z"), (1, "y")]
+    ps.sort_by(fn(a, b) { key(a) - key(b) })
+    log.info("{ps}")
+"#;
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] [(0, z), (1, x), (1, y)]"]);
+}
+
+// ── String.codepoints（P0）：按 Unicode 码点拆分 ──
+
+#[test]
+fn string_codepoints_parity() {
+    // ASCII、中文、emoji（U+1F600 单码点）；插值内不允许嵌套字符串 → 先绑定变量
+    let src = r#"fn main():
+    let a = "ab"
+    let zh = "中"
+    let em = "😀"
+    log.info("{a.codepoints()}")
+    log.info("{zh.codepoints()}")
+    log.info("{em.codepoints()}")
+"#;
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec!["[info] [97, 98]", "[info] [20013]", "[info] [128512]"]
+    );
+}
+
+// ── fs.rename（P0）：文件重命名/移动，Err(String) 家族风格 ──
+
+#[test]
+fn fs_rename_parity() {
+    let dir = std::env::temp_dir().join(format!("dyad-fs-rename-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_string_lossy().to_string();
+    // rename 成功（旧路径消失、新路径内容不变）、失败（Err 文案前缀）
+    let src = format!(
+        r#"fn main() -> String:
+    fs.write("{dir_str}/old.txt", "v")?
+    let r = match fs.rename("{dir_str}/old.txt", "{dir_str}/new.txt"):
+        case Ok(_) => "ok"
+        case Err(e) => "E:" + e
+    let c = match fs.read("{dir_str}/new.txt"):
+        case Ok(v) => v
+        case Err(e) => e
+    let gone = fs.exists("{dir_str}/old.txt")
+    let r2 = match fs.rename("{dir_str}/missing.txt", "{dir_str}/x.txt"):
+        case Ok(_) => "ok2"
+        case Err(e) => "E2:" + e
+    return r + "/" + c + "/" + "{{gone}}" + "/" + r2
+"#
+    );
+    let (out, _) = parity(&src);
+    let Out::Done(s) = out else {
+        panic!("{out:?}");
+    };
+    // 错误文案含 OS 描述（双后端共享 fs_io → 逐字一致）；仅断言可移植前缀
+    assert!(s.starts_with("ok/v/false/E2:fs.rename 失败"), "{s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fs_rename_type_panic_parity() {
+    // checker 静态拦截；parity 无 check 层，运行时 Panic 文案双后端一致
+    let msg = parity_panic("fn main():\n    let _ = fs.rename(1, 2)\n");
+    assert!(msg.contains("fs.rename 参数应为 String"), "{msg}");
+}
+
 // ── String 方法广度（待办 #22）──
 
 #[test]
@@ -877,6 +1034,69 @@ fn main() -> Int:
     parity_panic(
         "fn down(n: Int must range(0..=10)) -> Int:\n    if n == 0:\n        return 0\n    return down(n: n - 1)\n\nfn main() -> Int:\n    return down(-3)\n",
     );
+}
+
+// ── time 内建（基础内建广度 P0）：时钟值不可 parity 等值——测类型与单调性 ──
+
+#[test]
+fn time_builtins_monotonic_parity() {
+    // unix_ms 单调不减；mono_ms 差值 ≥ 0 且忙等后严格增大（两后端各自读时钟）
+    let src = "\
+fn main():
+    let a = time.unix_ms()
+    let b = time.unix_ms()
+    assert(b >= a)
+    let m1 = time.mono_ms()
+    let mut i = 0
+    for _ in 0..2000000:
+        i += 1
+    let m2 = time.mono_ms()
+    assert(m2 > m1)
+    assert(i == 2000000)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+// ── math 内建（P0）：Float 数值必须 parity 锁定（Float bug 前车之鉴）──
+
+#[test]
+fn math_float_builtins_parity() {
+    // 九函数逐个断言（结果精确可比的值；exp/ln/sqrt/pow 均为 IEEE 精确点）
+    let src = "\
+fn main():
+    assert_eq(math.exp(0.0), 1.0)
+    assert_eq(math.ln(1.0), 0.0)
+    assert_eq(math.sqrt(4.0), 2.0)
+    assert_eq(math.pow(2.0, 10.0), 1024.0)
+    assert_eq(math.abs(-3.5), 3.5)
+    assert_eq(math.min(1.5, 2.5), 1.5)
+    assert_eq(math.max(1.5, 2.5), 2.5)
+    assert_eq(math.floor(2.7), 2.0)
+    assert_eq(math.ceil(2.1), 3.0)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn math_ln_domain_panic_parity() {
+    // x≤0 → Panic，文案两后端逐字一致
+    let msg = parity_panic("fn main():\n    log.info(\"{math.ln(0.0)}\")\n");
+    assert!(msg.contains("math.ln 定义域为 x > 0"), "{msg}");
+}
+
+#[test]
+fn math_sqrt_domain_panic_parity() {
+    let msg = parity_panic("fn main():\n    log.info(\"{math.sqrt(-1.0)}\")\n");
+    assert!(msg.contains("math.sqrt 定义域为 x >= 0"), "{msg}");
+}
+
+#[test]
+fn math_type_panic_parity() {
+    // checker 会拦 Int 实参；parity 无 check 层，运行时类型 Panic 文案双后端一致
+    let msg = parity_panic("fn main():\n    log.info(\"{math.abs(1)}\")\n");
+    assert!(msg.contains("math.abs 参数应为 Float"), "{msg}");
 }
 
 // ── fs 内建（docs/标准库_v1.md §3：双后端共享 dyad_interp::fs_io） ──

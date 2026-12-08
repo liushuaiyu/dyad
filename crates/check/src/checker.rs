@@ -484,6 +484,44 @@ impl Checker {
                 named("Result", vec![named("List", vec![tstring()]), tstring()]),
             )
         });
+        // fs.rename（P0）：文件/目录重命名/移动；跟随 fs 家族 Err(String) 风格
+        self.def_fn("fs.rename", 0, |_c, _v| {
+            fn_ty(
+                vec![tstring(), tstring()],
+                named("Result", vec![tunit(), tstring()]),
+            )
+        });
+        // time 模块（基础内建广度 P0）：mono_ms 为进程内单调毫秒（起点为进程内
+        // 首次调用，仅用于差值测量）；unix_ms 为 Unix epoch 毫秒。
+        // 时钟值两后端各自读取（时间不可 parity 等值），类型/单调性由 parity 测
+        self.def_fn("time.mono_ms", 0, |_c, _v| fn_ty(vec![], tint()));
+        self.def_fn("time.unix_ms", 0, |_c, _v| fn_ty(vec![], tint()));
+        // math 模块（P0）：除 pow/min/max 双参外全部 Float→Float；ln x≤0 / sqrt x<0
+        // 运行时 Panic（文案两后端逐字一致 → parity 锁）
+        for m in [
+            "math.exp",
+            "math.ln",
+            "math.sqrt",
+            "math.abs",
+            "math.floor",
+            "math.ceil",
+        ] {
+            self.def_fn(m, 0, |_c, _v| fn_ty(vec![tfloat()], tfloat()));
+        }
+        self.def_fn("math.pow", 0, |_c, _v| {
+            fn_ty(vec![tfloat(), tfloat()], tfloat())
+        });
+        self.def_fn("math.min", 0, |_c, _v| {
+            fn_ty(vec![tfloat(), tfloat()], tfloat())
+        });
+        self.def_fn("math.max", 0, |_c, _v| {
+            fn_ty(vec![tfloat(), tfloat()], tfloat())
+        });
+        // io 模块（P0）：stdin 一行（去尾部换行）；EOF → None。
+        // 输入流进程级共享，不进 parity 等值（CLI e2e 管道测试覆盖）
+        self.def_fn("io.stdin_line", 0, |_c, _v| {
+            fn_ty(vec![], named("Option", vec![tstring()]))
+        });
         self.def_fn("Semaphore", 0, |_c, _v| {
             fn_ty(vec![tint()], named("Semaphore", vec![]))
         });
@@ -638,6 +676,10 @@ impl Checker {
         self.def_method("String", "replace", 2, true, |_c, _v| {
             fn_ty(vec![tstring(), tstring(), tstring()], tstring())
         });
+        // String.codepoints（P0）：按 Unicode 码点拆分（"中" → [20013]）
+        self.def_method("String", "codepoints", 0, true, |_c, _v| {
+            fn_ty(vec![tstring()], named("List", vec![tint()]))
+        });
         self.def_method("List", "len", 1, true, |_c, v| {
             fn_ty(vec![named("List", vec![v[0].clone()])], tint())
         });
@@ -662,12 +704,49 @@ impl Checker {
                 named("List", vec![named("List", vec![v[0].clone()])]),
             )
         });
+        // List.sort / sort_by（P0）：就地升序稳定排序（Int/Float/String/Bool 元素，
+        // 混合不可比较 → 运行时 Panic，文案 parity 锁）；cmp 返回负数 → a 在前
+        self.def_method("List", "sort", 1, true, |_c, v| {
+            fn_ty(vec![named("List", vec![v[0].clone()])], tunit())
+        });
+        self.def_method("List", "sort_by", 1, true, |_c, v| {
+            fn_ty(
+                vec![
+                    named("List", vec![v[0].clone()]),
+                    fn_ty(vec![v[0].clone(), v[0].clone()], tint()),
+                ],
+                tunit(),
+            )
+        });
         // Map[K, V].get(k: K) -> Option[V]（缺键 None；m[key] 索引缺键仍 Panic）
         self.def_method("Map", "get", 2, true, |_c, v| {
             fn_ty(
                 vec![named("Map", vec![v[0].clone(), v[1].clone()]), v[0].clone()],
                 named("Option", vec![v[1].clone()]),
             )
+        });
+        // Map 迭代访问器（P0）：底层 BTreeMap，keys/values/items 同为按键升序
+        // （确定性序，契约注明）；v0 仅字符串键，keys 恒 List[String]
+        self.def_method("Map", "keys", 1, true, |_c, v| {
+            fn_ty(
+                vec![named("Map", vec![tstring(), v[0].clone()])],
+                named("List", vec![tstring()]),
+            )
+        });
+        self.def_method("Map", "values", 1, true, |_c, v| {
+            fn_ty(
+                vec![named("Map", vec![tstring(), v[0].clone()])],
+                named("List", vec![v[0].clone()]),
+            )
+        });
+        self.def_method("Map", "items", 1, true, |_c, v| {
+            fn_ty(
+                vec![named("Map", vec![tstring(), v[0].clone()])],
+                named("List", vec![tuple_ty(vec![tstring(), v[0].clone()])]),
+            )
+        });
+        self.def_method("Map", "size", 1, true, |_c, v| {
+            fn_ty(vec![named("Map", vec![tstring(), v[0].clone()])], tint())
         });
         self.def_method("Task", "join", 2, true, |_c, v| {
             fn_ty(

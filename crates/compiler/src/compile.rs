@@ -31,13 +31,25 @@ const BUILTIN_SINGLE: [&str; 17] = [
     "Server",
 ];
 
-/// 内建两段路径（log/env/fs/csv/json/http/concurrent，按 segs.len()==2 分派）
-const BUILTIN_TWO: [(&str, &str); 23] = [
+/// 内建两段路径（log/env/time/math/io/fs/csv/json/http/concurrent，按 segs.len()==2 分派）
+const BUILTIN_TWO: [(&str, &str); 36] = [
     ("log", "info"),
     ("log", "warn"),
     ("log", "error"),
     ("env", "required"),
     ("env", "get"),
+    ("time", "mono_ms"),
+    ("time", "unix_ms"),
+    ("math", "exp"),
+    ("math", "ln"),
+    ("math", "sqrt"),
+    ("math", "pow"),
+    ("math", "abs"),
+    ("math", "min"),
+    ("math", "max"),
+    ("math", "floor"),
+    ("math", "ceil"),
+    ("io", "stdin_line"),
     ("fs", "glob"),
     ("fs", "exists"),
     ("fs", "read"),
@@ -48,6 +60,7 @@ const BUILTIN_TWO: [(&str, &str); 23] = [
     ("fs", "remove"),
     ("fs", "remove_all"),
     ("fs", "list"),
+    ("fs", "rename"),
     ("csv", "read"),
     ("json", "parse"),
     ("json", "stringify"),

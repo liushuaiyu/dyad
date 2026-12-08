@@ -1752,13 +1752,102 @@ impl Interp {
                     require_args("concurrent.dump", &pos, &named, 0)?;
                     return Ok(Value::Str("main (Running)\n".into()));
                 }
+                ("time", op @ ("mono_ms" | "unix_ms")) => {
+                    // 基础内建广度 P0：时钟值不做 parity 等值（interp 侧实现，
+                    // vm 侧各自读时钟；类型/单调性由 parity 测试锁定）
+                    require_args(&format!("time.{op}"), &pos, &named, 0)?;
+                    return Ok(Value::Int(match op {
+                        "mono_ms" => {
+                            // 进程内单调毫秒：OnceLock 记起点（首次调用），差值语义
+                            static START: std::sync::OnceLock<std::time::Instant> =
+                                std::sync::OnceLock::new();
+                            START
+                                .get_or_init(std::time::Instant::now)
+                                .elapsed()
+                                .as_millis() as i64
+                        }
+                        _ => std::time::SystemTime::UNIX_EPOCH
+                            .elapsed()
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0),
+                    }));
+                }
+                ("math", op @ ("exp" | "ln" | "sqrt" | "abs" | "floor" | "ceil")) => {
+                    // 基础内建广度 P0：Float→Float；域错误 Panic（文案与 vm 逐字一致）
+                    require_args(&format!("math.{op}"), &pos, &named, 1)?;
+                    let Value::Float(x) = &pos[0] else {
+                        return Err(Flow::Panic(format!(
+                            "math.{op} 参数应为 Float，得到 {}",
+                            display(&pos[0])
+                        )));
+                    };
+                    let r = match op {
+                        "exp" => x.exp(),
+                        "ln" => {
+                            if *x <= 0.0 {
+                                return Err(Flow::Panic(format!(
+                                    "math.ln 定义域为 x > 0，得到 {x}"
+                                )));
+                            }
+                            x.ln()
+                        }
+                        "sqrt" => {
+                            if *x < 0.0 {
+                                return Err(Flow::Panic(format!(
+                                    "math.sqrt 定义域为 x >= 0，得到 {x}"
+                                )));
+                            }
+                            x.sqrt()
+                        }
+                        "abs" => x.abs(),
+                        "floor" => x.floor(),
+                        _ => x.ceil(),
+                    };
+                    return Ok(Value::Float(r));
+                }
+                ("math", op @ ("pow" | "min" | "max")) => {
+                    require_args(&format!("math.{op}"), &pos, &named, 2)?;
+                    let Value::Float(a) = &pos[0] else {
+                        return Err(Flow::Panic(format!(
+                            "math.{op} 参数应为 Float，得到 {}",
+                            display(&pos[0])
+                        )));
+                    };
+                    let Value::Float(b) = &pos[1] else {
+                        return Err(Flow::Panic(format!(
+                            "math.{op} 参数应为 Float，得到 {}",
+                            display(&pos[1])
+                        )));
+                    };
+                    let r = match op {
+                        "pow" => a.powf(*b),
+                        "min" => a.min(*b),
+                        _ => a.max(*b),
+                    };
+                    return Ok(Value::Float(r));
+                }
+                ("io", "stdin_line") => {
+                    // P0：读取 stdin 一行（去尾部换行）；EOF → None。
+                    // 输入流进程级共享，不进 parity 等值（CLI e2e 管道测试覆盖）
+                    require_args("io.stdin_line", &pos, &named, 0)?;
+                    let mut line = String::new();
+                    let n = std::io::stdin()
+                        .read_line(&mut line)
+                        .map_err(|e| Flow::Panic(format!("io.stdin_line 读取失败：{e}")))?;
+                    if n == 0 {
+                        return Ok(Value::option_none());
+                    }
+                    let line = line.strip_suffix('\n').unwrap_or(&line);
+                    let line = line.strip_suffix('\r').unwrap_or(line);
+                    return Ok(Value::option_some(Value::Str(line.to_string())));
+                }
                 (
                     "fs",
                     op @ ("read" | "write" | "append" | "mkdir" | "mkdir_all" | "remove"
-                    | "remove_all" | "list"),
+                    | "remove_all" | "list" | "rename"),
                 ) => {
                     // 签名契约见 docs/标准库_v1.md §3：错误统一 Err(String) 沿 `?` 传播
-                    let arity = if op == "write" || op == "append" {
+                    let arity = if op == "write" || op == "append" || op == "rename" {
                         2
                     } else {
                         1
@@ -1768,9 +1857,15 @@ impl Interp {
                         return Err(Flow::Panic(format!("fs.{op} 参数应为 String")));
                     };
                     let content = if arity == 2 {
+                        // rename 的第二参数是新路径（其余为写入内容）
+                        let what = if op == "rename" {
+                            "新路径"
+                        } else {
+                            "内容"
+                        };
                         match &pos[1] {
                             Value::Str(s) => Some(s.as_str()),
-                            _ => return Err(Flow::Panic(format!("fs.{op} 内容参数应为 String"))),
+                            _ => return Err(Flow::Panic(format!("fs.{op} {what}参数应为 String"))),
                         }
                     } else {
                         None
@@ -2145,6 +2240,16 @@ impl Interp {
                     return Ok(Value::Str(s.replace(from.as_str(), to.as_str())));
                 }
             }
+            (Value::Str(_), "codepoints") => {
+                // P0：按 Unicode 码点拆分（Rust char 即 Unicode 标量值）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("codepoints 不需要参数".into()));
+                }
+                if let Value::Str(s) = &recv {
+                    let out: Vec<Value> = s.chars().map(|c| Value::Int(c as u32 as i64)).collect();
+                    return Ok(Value::List(Rc::new(RefCell::new(out))));
+                }
+            }
             (Value::List(_), "len") => {
                 if let Value::List(l) = &recv {
                     return Ok(Value::Int(l.borrow().len() as i64));
@@ -2187,6 +2292,65 @@ impl Interp {
                     return Ok(Value::List(Rc::new(RefCell::new(chunks))));
                 }
             }
+            (Value::List(l), "sort") => {
+                // P0：就地升序稳定排序（Int/Float/String/Bool 元素）。
+                // 预检相邻可比性——类型组（数值/字符串/布尔）间不可比较必出现在
+                // 相邻对（组连续段边界），NaN 参与同理；文案与 vm 逐字一致
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("sort 不需要参数".into()));
+                }
+                {
+                    let g = l.borrow();
+                    for w in g.windows(2) {
+                        if value_order(&w[0], &w[1]).is_none() {
+                            return Err(Flow::Panic(format!(
+                                "List.sort 元素不可比较：{} 与 {}",
+                                display(&w[0]),
+                                display(&w[1])
+                            )));
+                        }
+                    }
+                }
+                l.borrow_mut()
+                    .sort_by(|a, b| value_order(a, b).unwrap_or(std::cmp::Ordering::Equal));
+                return Ok(Value::Unit);
+            }
+            (Value::List(l), "sort_by") => {
+                // P0：cmp 返回负数 → a 在前；稳定排序（Rust sort_by）。
+                // 排序在克隆上做（cmp 可触发任意 Dyad 代码，不持有借用）；
+                // 非首个错误的比较短路为相等，排序完成后传播首个错误（双后端
+                // 同一 Vec::sort_by 比较序列 → 首个错误一致）
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("sort_by 需要 1 个参数".into()));
+                }
+                let f = pos[0].clone();
+                let mut items = l.borrow().clone();
+                let mut err: Option<Flow> = None;
+                items.sort_by(|a, b| {
+                    if err.is_some() {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    match self.call_value(f.clone(), vec![a.clone(), b.clone()], Vec::new()) {
+                        Ok(Value::Int(n)) => n.cmp(&0),
+                        Ok(other) => {
+                            err = Some(Flow::Panic(format!(
+                                "sort_by 比较函数应返回 Int，得到 {}",
+                                display(&other)
+                            )));
+                            std::cmp::Ordering::Equal
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            std::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                *l.borrow_mut() = items;
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                return Ok(Value::Unit);
+            }
             (Value::Map(_), "get") => {
                 // 缺键 → None（docs/标准库_v1.md §1.3）；m[key] 索引缺键仍 Panic
                 if pos.len() != 1 {
@@ -2208,6 +2372,28 @@ impl Interp {
                         .cloned()
                         .map_or_else(Value::option_none, Value::option_some));
                 }
+            }
+            (Value::Map(m), op @ ("keys" | "values" | "items")) => {
+                // P0 迭代补齐：BTreeMap 按键升序（与 display 序一致），契约注明确定性序
+                if !pos.is_empty() {
+                    return Err(Flow::Panic(format!("{op} 不需要参数")));
+                }
+                let g = m.borrow();
+                let out: Vec<Value> = match op {
+                    "keys" => g.keys().map(|k| Value::Str(k.clone())).collect(),
+                    "values" => g.values().cloned().collect(),
+                    _ => g
+                        .iter()
+                        .map(|(k, v)| Value::Tuple(vec![Value::Str(k.clone()), v.clone()]))
+                        .collect(),
+                };
+                return Ok(Value::List(Rc::new(RefCell::new(out))));
+            }
+            (Value::Map(m), "size") => {
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("size 不需要参数".into()));
+                }
+                return Ok(Value::Int(m.borrow().len() as i64));
             }
             (Value::Task(_), "status") => {
                 // 决策 #15：顺序语义下任务体已完成——结果为 Err → Failed，其余 → Done
@@ -3219,6 +3405,13 @@ pub fn fs_io(op: &str, path: &str, content: Option<&str>) -> Result<Value, Strin
             });
             Ok(Value::List(Rc::new(RefCell::new(out))))
         }
+        "rename" => {
+            // P0：文件/目录重命名/移动；新路径经 content 形参传入
+            let to = content.ok_or("fs.rename 缺少新路径参数")?;
+            std::fs::rename(path, to)
+                .map(|_| Value::Unit)
+                .map_err(|e| format!("fs.rename 失败 {path}：{e}"))
+        }
         _ => Err(format!("fs.{op} 不存在")),
     }
 }
@@ -3818,6 +4011,16 @@ pub fn num_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
         _ => None,
+    }
+}
+
+/// 全序比较（List.sort 用）：Int/Float 数值混合、Bool false<true、String 字典序；
+/// 其余组合（含 NaN 参与）不可比 → None。VM 复用同一实现，保证双后端同序同文案
+pub fn value_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        _ => num_cmp(a, b),
     }
 }
 

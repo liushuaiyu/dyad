@@ -48,6 +48,98 @@ fn version_forms_print_cargo_pkg_version() {
     }
 }
 
+// ── io.stdin_line（基础内建广度 P0）：stdin 管道 e2e ──
+
+#[test]
+fn run_reads_stdin_lines_via_pipe() {
+    // echo "hello\nworld" | dyad run x.dyad → 两行各读一行（去尾部换行）
+    let path = temp_src(
+        "dyad_cli_stdin.dyad",
+        r#"fn main():
+    match io.stdin_line():
+        case Some(s) => log.info(s)
+        case None => log.info("EOF")
+    match io.stdin_line():
+        case Some(s) => log.info(s)
+        case None => log.info("EOF")
+"#,
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dyad"))
+        .args(["run", &path])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("启动 dyad run 失败");
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"hello\nworld\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let (out, err) = str_out(&o);
+    assert_eq!(code(&o), 0, "stderr: {err}");
+    assert!(out.contains("[info] hello"), "stdout: {out}");
+    assert!(out.contains("[info] world"), "stdout: {out}");
+    assert!(!out.contains("EOF"), "stdout: {out}");
+}
+
+#[test]
+fn run_stdin_eof_returns_none() {
+    let path = temp_src(
+        "dyad_cli_stdin_eof.dyad",
+        r#"fn main():
+    match io.stdin_line():
+        case Some(s) => log.info(s)
+        case None => log.info("EOF")
+"#,
+    );
+    let o = Command::new(env!("CARGO_BIN_EXE_dyad"))
+        .args(["run", &path])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("启动 dyad run 失败");
+    let _ = std::fs::remove_file(&path);
+    let (out, err) = str_out(&o);
+    assert_eq!(code(&o), 0, "stderr: {err}");
+    assert!(out.contains("[info] EOF"), "stdout: {out}");
+}
+
+#[test]
+fn run_stdin_line_backend_interp() {
+    // vm 为默认后端（前两测已覆盖）；此处覆盖 interp 后端管道路径
+    let path = temp_src(
+        "dyad_cli_stdin_interp.dyad",
+        r#"fn main():
+    match io.stdin_line():
+        case Some(s) => log.info(s)
+        case None => log.info("EOF")
+"#,
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dyad"))
+        .args(["run", &path, "--backend", "interp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("启动 dyad run 失败");
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all("你好\n".as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let (out, err) = str_out(&o);
+    assert_eq!(code(&o), 0, "stderr: {err}");
+    assert!(out.contains("[info] 你好"), "stdout: {out}");
+}
+
 // ── doc ─────────────────────────────────────────────────────
 
 #[test]
