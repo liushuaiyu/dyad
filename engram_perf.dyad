@@ -1,0 +1,21 @@
+# DM1 性能基准外部入口（T-DM1-12；不属 engram 包，避免项目模式入口固定）
+# 用法：dyad run engram_perf.dyad [--backend vm]
+# 输出即测试计划 §7 附录回填素材：L1 P50/P99、写入 turns/s、JSONL 单条口径、Busy 降级确认
+
+use engram.perf.{perf_run, PerfBundle, PerfStats}
+
+fn main():
+    match perf_run("/tmp/engram_dm1_perf"):
+        case Some(b):
+            log.info("[perf] dim=64 l1_samples={b.l1.samples}")
+            log.info("[perf] l1 p50_ms={b.l1.p50_ms} p99_ms={b.l1.p99_ms} max_ms={b.l1.max_ms}")
+            log.info("[perf] write turns=200 total_ms={b.turn_total_ms} turns_per_sec={b.turns_per_sec}")
+            log.info("[perf] write p50_ms={b.write_latency.p50_ms} p99_ms={b.write_latency.p99_ms} max_ms={b.write_latency.max_ms}")
+            log.info("[perf] jsonl bytes_per_episode={b.bytes_per_episode} episodes_per_4gb={b.episodes_per_4gb}")
+            log.info("[perf] busy rejects={b.busy_rejects} total_ms={b.busy_total_ms} nonblocking={b.busy_nonblocking} recovered={b.busy_recovered}")
+            if b.l1.p99_ms < 1.0 and b.busy_nonblocking and b.busy_recovered:
+                log.info("[perf] VERDICT: PASS (L1 P99 < 1 ms; Busy 非阻塞且可恢复)")
+            else:
+                log.warn("[perf] VERDICT: FAIL/降档复核")
+        case None():
+            log.error("[perf] run failed: 环境准备失败")

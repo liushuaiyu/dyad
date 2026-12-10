@@ -32,7 +32,7 @@ const BUILTIN_SINGLE: [&str; 17] = [
 ];
 
 /// 内建两段路径（log/env/time/math/io/fs/csv/json/http/concurrent，按 segs.len()==2 分派）
-const BUILTIN_TWO: [(&str, &str); 36] = [
+const BUILTIN_TWO: [(&str, &str); 39] = [
     ("log", "info"),
     ("log", "warn"),
     ("log", "error"),
@@ -40,6 +40,8 @@ const BUILTIN_TWO: [(&str, &str); 36] = [
     ("env", "get"),
     ("time", "mono_ms"),
     ("time", "unix_ms"),
+    ("time", "mono_us"),
+    ("time", "unix_us"),
     ("math", "exp"),
     ("math", "ln"),
     ("math", "sqrt"),
@@ -60,6 +62,7 @@ const BUILTIN_TWO: [(&str, &str); 36] = [
     ("fs", "remove"),
     ("fs", "remove_all"),
     ("fs", "list"),
+    ("fs", "size"),
     ("fs", "rename"),
     ("csv", "read"),
     ("json", "parse"),
@@ -123,7 +126,18 @@ pub fn compile(prog: &Program) -> Result<CompiledProgram, String> {
                     e.name.clone(),
                     e.variants
                         .iter()
-                        .map(|v| (v.name.clone(), v.payload.len()))
+                        .map(|v| {
+                            let arity = if v.fields.is_empty() {
+                                v.payload.len()
+                            } else {
+                                v.fields.len()
+                            };
+                            (
+                                v.name.clone(),
+                                arity,
+                                v.fields.iter().map(|f| f.name.clone()).collect(),
+                            )
+                        })
                         .collect(),
                 );
             }
@@ -248,7 +262,7 @@ struct Compiler {
     from_pool: HashMap<String, Vec<FromConv>>,
     structs: HashMap<String, Vec<String>>,
     struct_musts: HashMap<String, HashMap<String, Vec<Constraint>>>,
-    enums: HashMap<String, Vec<(String, usize)>>,
+    enums: HashMap<String, Vec<(String, usize, Vec<String>)>>,
     /// FFI：use py 的别名集合（PushPy 压栈与路径可达性判定）
     py_aliases: HashSet<String>,
     /// FFI：(别名, 模块名)，随产物交给 VM 运行时导入
@@ -845,6 +859,15 @@ impl Compiler {
                 }
                 fc.emit(Instr::MakeTuple(items.len() as u16));
             }
+            Expr::Map { entries, .. } => {
+                // RFC-0009：键值按源序压栈；键进常量池（重复键后写覆盖）
+                let mut keys = Vec::new();
+                for (k, ve) in entries {
+                    keys.push(self.str_idx(k));
+                    self.compile_expr(fc, ve)?;
+                }
+                fc.emit(Instr::MakeMap { keys });
+            }
             Expr::Path { segs, .. } => self.compile_path(fc, segs)?,
             Expr::Field { recv, name, .. } => {
                 self.compile_expr(fc, recv)?;
@@ -1103,7 +1126,7 @@ impl Compiler {
             2 => {
                 let (a, b) = (&segs[0], &segs[1]);
                 if let Some(vs) = self.enums.get(a) {
-                    if vs.iter().any(|(v, n)| v == b && *n == 0) {
+                    if vs.iter().any(|(v, n, _)| v == b && *n == 0) {
                         let ea = self.name_idx(a);
                         let vb = self.name_idx(b);
                         fc.emit(Instr::MakeVariant {
@@ -1295,26 +1318,53 @@ impl Compiler {
                 fc.emit(Instr::CallBuiltin { path: p, argc });
                 return Ok(());
             }
-            let variant_arity = self
+            let variant = self
                 .enums
                 .get(a)
-                .and_then(|vs| vs.iter().find(|(v, _)| v == b))
-                .map(|(_, ar)| *ar);
-            if let Some(arity) = variant_arity {
+                .and_then(|vs| vs.iter().find(|(v, _, _)| v == b))
+                .cloned();
+            if let Some((_, _arity, fields)) = variant {
                 let mut argc = 0u16;
-                for x in args {
-                    if x.name.is_none() {
+                if fields.is_empty() {
+                    for x in args {
+                        if x.name.is_none() {
+                            self.compile_expr(fc, &x.value)?;
+                            argc += 1;
+                        }
+                    }
+                    for x in args {
+                        if x.name.is_some() {
+                            self.compile_expr(fc, &x.value)?;
+                            fc.emit(Instr::Pop);
+                        }
+                    }
+                } else {
+                    // RFC-0007：命名载荷按字段声明序编译（checker 已做完整校验）
+                    let mut seen: Vec<String> = Vec::new();
+                    for x in args {
+                        let Some(n) = &x.name else {
+                            return Err(format!(
+                                "变体 {} 使用命名字段，构造请写字段名",
+                                segs.join(".")
+                            ));
+                        };
+                        if !fields.iter().any(|f| f == n) {
+                            return Err(format!("变体 {} 没有字段 {n}", segs.join(".")));
+                        }
+                        if seen.iter().any(|s| s == n) {
+                            return Err(format!("变体 {} 字段 {n} 重复赋值", segs.join(".")));
+                        }
+                        seen.push(n.clone());
+                    }
+                    for f in &fields {
+                        let x = args
+                            .iter()
+                            .find(|x| x.name.as_deref() == Some(f.as_str()))
+                            .expect("checker 已校验字段齐全");
                         self.compile_expr(fc, &x.value)?;
                         argc += 1;
                     }
                 }
-                for x in args {
-                    if x.name.is_some() {
-                        self.compile_expr(fc, &x.value)?;
-                        fc.emit(Instr::Pop);
-                    }
-                }
-                let _ = arity; // arity 校验在 VM 运行时做（对齐 require_args 文案）
                 let ea = self.name_idx(a);
                 let vb = self.name_idx(b);
                 fc.emit(Instr::MakeVariant {
@@ -1390,7 +1440,7 @@ impl Compiler {
             1 => self.seg_resolvable(fc, &prefix[0]),
             2 => {
                 if let Some(vs) = self.enums.get(&prefix[0]) {
-                    if vs.iter().any(|(v, n)| v == &prefix[1] && *n == 0) {
+                    if vs.iter().any(|(v, n, _)| v == &prefix[1] && *n == 0) {
                         return true;
                     }
                 }
@@ -1529,31 +1579,77 @@ impl Compiler {
                     self.compile_pattern(fc, pp, *h, fails)?;
                 }
             }
-            Pattern::Variant { path, payloads } => {
+            Pattern::Variant {
+                path,
+                payloads,
+                named,
+            } => {
                 let name = path.last().unwrap();
                 let n = self.name_idx(name);
-                match payloads {
-                    None => {
-                        fails.push(fc.emit(Instr::MatchVariant {
-                            slot: src,
-                            name: n,
-                            n: 0,
-                            fail: 0,
-                        }));
+                let count = match (payloads, named) {
+                    (_, Some(ns)) => ns.len(),
+                    (Some(ps), None) => ps.len(),
+                    (None, None) => 0,
+                };
+                if let Some(ns) = named {
+                    // RFC-0007：按字段声明序存放载荷局部量，再按字段名取槽位
+                    let field_names: Vec<String> = if path.len() >= 2 {
+                        self.enums
+                            .get(&path[path.len() - 2])
+                            .and_then(|vs| vs.iter().find(|(v, _, _)| v == name))
+                            .map(|(_, _, f)| f.clone())
+                            .unwrap_or_default()
+                    } else {
+                        self.enums
+                            .values()
+                            .find_map(|vs| {
+                                vs.iter()
+                                    .find(|(v, _, f)| v == name && !f.is_empty())
+                                    .map(|(_, _, f)| f.clone())
+                            })
+                            .unwrap_or_default()
+                    };
+                    fails.push(fc.emit(Instr::MatchVariant {
+                        slot: src,
+                        name: n,
+                        n: count as u16,
+                        fail: 0,
+                    }));
+                    let hs: Vec<u16> = (0..count).map(|_| fc.slots.alloc_anon()).collect();
+                    for h in hs.iter().rev() {
+                        fc.emit(Instr::StoreLocal(*h));
                     }
-                    Some(ps) => {
-                        fails.push(fc.emit(Instr::MatchVariant {
-                            slot: src,
-                            name: n,
-                            n: ps.len() as u16,
-                            fail: 0,
-                        }));
-                        let hs: Vec<u16> = (0..ps.len()).map(|_| fc.slots.alloc_anon()).collect();
-                        for h in hs.iter().rev() {
-                            fc.emit(Instr::StoreLocal(*h));
-                        }
-                        for (pp, h) in ps.iter().zip(&hs) {
+                    for (fname, pp) in ns {
+                        let idx = field_names.iter().position(|f| f == fname).unwrap_or(0);
+                        if let Some(h) = hs.get(idx) {
                             self.compile_pattern(fc, pp, *h, fails)?;
+                        }
+                    }
+                } else {
+                    match payloads {
+                        None => {
+                            fails.push(fc.emit(Instr::MatchVariant {
+                                slot: src,
+                                name: n,
+                                n: 0,
+                                fail: 0,
+                            }));
+                        }
+                        Some(ps) => {
+                            fails.push(fc.emit(Instr::MatchVariant {
+                                slot: src,
+                                name: n,
+                                n: ps.len() as u16,
+                                fail: 0,
+                            }));
+                            let hs: Vec<u16> =
+                                (0..ps.len()).map(|_| fc.slots.alloc_anon()).collect();
+                            for h in hs.iter().rev() {
+                                fc.emit(Instr::StoreLocal(*h));
+                            }
+                            for (pp, h) in ps.iter().zip(&hs) {
+                                self.compile_pattern(fc, pp, *h, fails)?;
+                            }
                         }
                     }
                 }
@@ -1798,6 +1894,7 @@ fn expr_has_defer(e: &Expr) -> bool {
             .iter()
             .any(|p| matches!(p, StrPart::Interp(x) if expr_has_defer(x))),
         Expr::List { items, .. } | Expr::Tuple { items, .. } => items.iter().any(expr_has_defer),
+        Expr::Map { entries, .. } => entries.iter().any(|(_, v)| expr_has_defer(v)),
         Expr::Field { recv, .. }
         | Expr::Question { inner: recv, .. }
         | Expr::UnaryNeg { inner: recv, .. }

@@ -396,3 +396,35 @@ fn single_file_diag_no_file_prefix() {
     assert!(s.contains("D0101 [error] 2:13"), "单文件诊断格式变化：{s}");
     assert!(!s.contains(".dyad:"), "单文件诊断不应带文件名：{s}");
 }
+
+#[test]
+fn builtin_prefix_shadow_warns_and_rel_import_forces_local() {
+    // D0119：本地 http.dyad 存在但 use 未写 ./ → 告警（不阻断），本地文件不加载
+    let tmp = tmpdir("prefix-shadow");
+    put(
+        &tmp,
+        "http.dyad",
+        "pub fn ping() -> String:\n    return \"pong\"\n",
+    );
+    let main = put(
+        &tmp,
+        "main.dyad",
+        "use http.{ping}\n\nfn main():\n    log.info(\"{ping()}\")\n",
+    );
+    let out = dyad().arg("check").arg(&main).output().unwrap();
+    let s = out2s(&out);
+    assert!(out.status.success(), "告警不应阻断：{s}");
+    assert!(s.contains("D0119") && s.contains("http.dyad"), "{s}");
+
+    // 显式相对导入 use ./http → 本地优先，运行成功且无 D0119
+    let main2 = put(
+        &tmp,
+        "main2.dyad",
+        "use ./http.{ping}\n\nfn main():\n    log.info(\"{ping()}\")\n",
+    );
+    let out = dyad().arg("run").arg(&main2).output().unwrap();
+    let s = out2s(&out);
+    assert!(out.status.success(), "{s}");
+    assert!(s.contains("pong"), "{s}");
+    assert!(!s.contains("D0119"), "显式 ./ 不应告警：{s}");
+}

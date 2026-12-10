@@ -49,7 +49,7 @@ keyword = "use" | "struct" | "must" | "enum" | "impl" | "fn" | "self"
 | `py` | `use` 路径首段保留命名空间，专指 Python FFI（决策 #16） |
 | `_` | 通配模式，不可作绑定名 |
 
-**标准预导入名**（非保留字，但同文件内不可遮蔽）：`Ok Err None true false Int Float Bool String Duration List Map Task JoinError Channel Semaphore Mutex MutexGuard Result Option TaskStatus` 及 `zip exit log env fs csv json concurrent`。
+**标准预导入名**（非保留字，但同文件内不可遮蔽）：`Ok Err None true false Int Float Bool String Duration List Map Task JoinError Channel Semaphore Mutex MutexGuard Headers Result Option TaskStatus` 及 `zip exit log env fs csv json concurrent`。
 > v0.2 补入（决策 #13/#15）：`Mutex MutexGuard`（并发锁原语）、`TaskStatus`（任务状态内建枚举）、`concurrent`（任务树观测命名空间，`concurrent.dump()`）。
 
 ### 1.4 标识符
@@ -96,13 +96,18 @@ path_sep   = "." | "/" ;    (* "./a/b" 与 "./a.b"、短名 "utils" 均为本地
 path_seg   = IDENT ;    (* 首段为 "py" 时整条路径按 FFI 解析，类型来自 .dyi 接口文件 *)
 
 (* ── 结构体 + must 约束（决策 #4；挂载点扩展见 RFC-0001 定案：参数=前置/返回=后置） ── *)
-struct_def = "pub"? "struct" IDENT ":" INDENT field { NEWLINE field } DEDENT ;   (* pub = 跨文件可导入 *)
+(* RFC-0008（2026-12-10）：泛型 struct 镜像 enum/fn 的 type_params；
+   空 struct（unit struct）仅接受无冒号形态，如 `struct Marker` *)
+struct_def = "pub"? "struct" IDENT [ type_params ] ( ":" INDENT field { NEWLINE field } DEDENT | ) ;
 field      = IDENT ":" type [ "must" constraint { "," constraint } ] ;
 constraint = path [ "(" arg { "," arg } ")" ] ;   (* len(1..=50) / fs.exists / one_of("cpu","cuda") *)
 
 (* ── 代数类型枚举（决策 #7；泛型枚举见 JoinError[E]） ──── *)
 enum_def   = "pub"? "enum" IDENT [ type_params ] ":" INDENT variant { NEWLINE variant } DEDENT ;
-variant    = IDENT [ "(" type { "," type } ")" ] ;    (* 载荷可选；无载荷变体可省略括号匹配 *)
+variant    = IDENT [ "(" [ variant_arg { "," variant_arg } ] ")" ] ;
+variant_arg= type                                     (* 位置载荷 *)
+           | IDENT ":" type ;                         (* 命名字段（RFC-0007）；同一变体不可混写 *)
+              (* 载荷可选；无载荷变体可省略括号匹配；命名变体构造与模式必须按字段名书写 *)
 
 (* ── impl：数据与行为分离（决策 #8） ───────────────────── *)
 impl_def   = "pub"? "impl" impl_target ":" INDENT { fn_def } DEDENT ;
@@ -158,8 +163,10 @@ pattern         = wildcard | binding | tuple_pat | variant_pat | literal_pat ;
 wildcard        = "_" ;
 binding         = IDENT ;
 tuple_pat       = "(" pattern "," pattern { "," pattern } ")" ;   (* let (ids, mask) = ... *)
-variant_pat     = path [ "(" [ pattern { "," pattern } ] ")" ] ;
-                  (* NotFound(_) / Ok(labels) / Failed(e) *)
+variant_pat     = path [ "(" [ pat_arg { "," pat_arg } ] ")" ] ;
+pat_arg         = pattern | IDENT ":" pattern ;      (* 命名模式 V(limit: n)（RFC-0007） *)
+                  (* NotFound(_) / Ok(labels) / Failed(e) / Exceeded(limit: n, got: g) *)
+                  (* 位置模式与命名模式不可混写；命名模式须写全字段 *)
                   (* 无载荷变体括号可省：case Err(Cancelled) 与 case Err(Cancelled()) 等价 *)
 literal_pat     = INT_LIT | FLOAT_LIT | STRING | "true" | "false" ;
 ```
@@ -253,11 +260,15 @@ postfix_op  = "." IDENT [ type_args ] [ call_args ]     (* 方法带类型实参
             | "?" ;                                      (* Result 传播 *)
 primary     = INT_LIT | FLOAT_LIT | DURATION_LIT | STRING
             | "true" | "false" | "None"
-            | list_literal
+            | list_literal | map_literal
             | "(" expr ")" | tuple_literal
             | path
             | closure | match_expr | spawn_expr ;
 ```
+
+> `map_literal = "{" [ STRING ":" expr { "," STRING ":" expr } [","] ] "}"`（RFC-0009）。
+> 键仅字符串字面量（不支持插值/计算键）；重复键后写覆盖；空表 `{}` 的值类型由
+> 类型上下文（注解/实参/返回类型）推断，无上下文报 D0122。
 
 ### 7.3 调用参数（决策 #12 / #26）
 
@@ -313,7 +324,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 
 **永久禁止**（定位声明主张 #3）：宏、装饰器/属性语法、运算符重载、隐式类型转换、隐式控制流、`import *`、一行多语句。
 
-**暂缓未定**（出现即报"尚未支持"编译错误）：~~`while`~~（✅ v0.1.4 C4 批已转正，见 §6 while_stmt）、`Map`/`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句——决策 #9 定案：无界泛型为 v0.x 正式答案，界语法等 trait 系统 RFC）、自定义 trait 定义、`not`/位运算、字符串格式化插值 `{x:.2f}`。
+**暂缓未定**（出现即报"尚未支持"编译错误）：~~`while`~~（✅ v0.1.4 C4 批已转正，见 §6 while_stmt）、~~`Map` 字面量~~（✅ RFC-0009 已转正，见 §7.2 map_literal）、`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句——决策 #9 定案：无界泛型为 v0.x 正式答案，界语法等 trait 系统 RFC）、自定义 trait 定义、`not`/位运算、字符串格式化插值 `{x:.2f}`。
 
 ---
 

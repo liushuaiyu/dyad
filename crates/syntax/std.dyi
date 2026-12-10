@@ -21,7 +21,8 @@ std module core:
     fn Elapsed() -> JoinError[E]
     fn Cancelled() -> JoinError[E]
     fn Semaphore(n: Int) -> Semaphore
-    ## Channel[T](示例 4 / 决策 #12)：cap=0 rendezvous / cap≥1 缓冲
+    ## Channel[T](示例 4 / 决策 #12)：cap=0 rendezvous / cap≥1 缓冲；
+    ## 构造处可显式写类型实参：`Channel[Int](1)`（2026-12-10，无注解也钉住 T）
     fn Channel(cap: Int) -> Channel[T]
     ## Channel.recv 关闭侧错误（裸空载荷变体）
     fn ChannelClosed() -> ChannelClosed
@@ -56,6 +57,10 @@ std module time:
     fn mono_ms() -> Int
     ## Unix epoch 毫秒（u64 毫秒转 i64，2924 亿年内安全）
     fn unix_ms() -> Int
+    ## 单调微秒（T-DM1-12：<1 ms 性能门禁；起点同 mono_ms）
+    fn mono_us() -> Int
+    ## Unix epoch 微秒
+    fn unix_us() -> Int
 
 std module math:
     ## 除 pow/min/max 双参外全部 Float→Float；
@@ -93,6 +98,8 @@ std module fs:
     fn remove_all(path: String) -> Result[Unit, String]
     ## 条目名，不含 . ..
     fn list(path: String) -> Result[List[String], String]
+    ## T-DM1-12：文件字节数（元数据，不读内容）；不存在 → Err
+    fn size(path: String) -> Result[Int, String]
     ## 重命名/移动文件或目录（跟随 fs 家族 Err(String) 风格）
     fn rename(old: String, new: String) -> Result[Unit, String]
 
@@ -140,6 +147,16 @@ std class Server:
     ## 阻塞主线程；v1 单线程顺序处理，「每请求一个绿色线程」挂账
     fn run(self) -> Never
 
+std class Headers:
+    ## RFC-0010：handler 形参 `Headers` 装配请求头（不透明只读视图）。
+    ## 头名大小写不敏感；重复头 get 返回首个，all 保序返回全部同名值。
+    ## 值按 HTTP 原文（仅 trim 首尾空白，不做 URL 解码）。
+    fn get(self, name: String) -> Option[String]
+    fn has(self, name: String) -> Bool
+    fn all(self, name: String) -> List[String]
+    ## 按首次出现顺序去重（保留原始大小写）；Authorization 等敏感头勿直接打日志
+    fn names(self) -> List[String]
+
 std class Response:
     ## 反向映射 §4.3 状态码表；表外码 → Other(Int)（与「变体带 Int 载荷时
     ## 以载荷为准」双向兼容）
@@ -166,6 +183,8 @@ std class Map:
 
 std class String:
     fn len(self) -> Int
+    ## T-DM1-12：UTF-8 字节数（len 为字符数；体积/字节口径用本方法）
+    fn byte_len(self) -> Int
     ## 方法广度（待办 #22）：find 返回字符下标（同 len 字符语义），无 → None；
     ## split 空分隔符 / replace 空 from → Panic（程序员 bug）
     fn contains(self, s: String) -> Bool
@@ -179,6 +198,10 @@ std class String:
     ## 非法 → Err（Rust ParseFloatError 文案），替代逐段 json.parse 绕行
     fn parse_float(self) -> Result[Float, String]
 
+std class Float:
+    ## 2026-12-10（无争议小项）：截断向零（对齐 Rust `as i64`；NaN → 0，溢出饱和）
+    fn to_int(self) -> Int
+
 std class List:
     fn len(self) -> Int
     fn push(self, v: T) -> Unit
@@ -191,6 +214,10 @@ std class List:
     ## 越界/负数 → Panic（程序员 bug，同 remove 口径）
     fn insert(self, index: Int, v: T) -> Unit
     fn map(self, f: fn(T) -> U) -> List[U]
+    ## 2026-12-10（无争议小项）：左折叠 fold(init, f)，f(acc, x) -> acc；空表返回 init
+    fn fold(self, init: U, f: fn(U, T) -> U) -> U
+    ## 2026-12-10：数值求和（Int/Float；混合按 Float；空表 → Int 0；非数值 → Panic）
+    fn sum(self) -> T
     fn chunks(self, n: Int) -> List[List[T]]
     ## 就地升序稳定排序（Int/Float/String/Bool 元素；混合不可比较 → Panic）
     fn sort(self) -> Unit
@@ -208,6 +235,9 @@ std class Channel:
     fn send(self, v: T) -> Unit
     ## 阻塞等待；缓冲取尽后关闭 → Err(ChannelClosed)（绑定完整 Result）
     fn recv(self) -> Result[T, ChannelClosed]
+    ## T-DM1-07：非阻塞发送尝试；成功 → true，满/无就绪接收方 → false；
+    ## 已关闭 → Panic（同 send 契约）
+    fn try_send(self, v: T) -> Bool
     ## 关闭后 send → Panic；缓冲中已有值仍可 recv 取尽
     fn close(self) -> Unit
 

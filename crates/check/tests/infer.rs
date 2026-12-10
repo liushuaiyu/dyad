@@ -910,6 +910,42 @@ fn http_route_param_type_unresolvable() {
 }
 
 #[test]
+fn http_route_inline_suffix_ok() {
+    // RFC-0011：`:id:pin` 提取参数名 id（字面后缀 :pin 不进入形参名）
+    let (diags, _, _) = check_src(
+        "struct Repo:\n    n: Int\n\nfn pin(state: Repo, id: Int) -> Result[Int, String]:\n    return Ok(id)\n\nfn main():\n    let s = Server(\":8000\", Repo(n: 1))\n    s.post(\"/v1/memories/:id:pin\", pin)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn http_route_inline_suffix_missing_param() {
+    // 后缀段的参数名 id 未在 handler 形参中声明 → D0112
+    let (diags, _, _) = check_src(
+        "fn pin() -> Result[Int, String]:\n    return Ok(1)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.post(\"/v1/memories/:id:pin\", pin)\n",
+    );
+    assert!(diags.contains(&"D0112".to_string()), "{diags:?}");
+}
+
+#[test]
+fn http_route_inline_suffix_type_unresolvable() {
+    // 后缀段的参数类型仍须为 Int/Float/String，Bool → D0112
+    let (diags, _, _) = check_src(
+        "fn pin(id: Bool) -> Result[Int, String]:\n    return Ok(1)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.post(\"/v1/memories/:id:pin\", pin)\n",
+    );
+    assert!(diags.contains(&"D0112".to_string()), "{diags:?}");
+}
+
+#[test]
+fn http_route_trailing_colon_rejected() {
+    // `:id:` 尾冒号后缀无意义（RFC-0011 §7-4）→ D0112
+    let (diags, _, _) = check_src(
+        "fn pin(id: Int) -> Result[Int, String]:\n    return Ok(id)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.get(\"/x/:id:\", pin)\n",
+    );
+    assert!(diags.contains(&"D0112".to_string()), "{diags:?}");
+}
+
+#[test]
 fn http_handler_two_state_params() {
     // 两个无默认值且非路径参数的形参 → 无法装配 → D0112
     let (diags, _, _) = check_src(
@@ -925,6 +961,24 @@ fn http_state_type_mismatch() {
         "fn get_user(state: String, id: Int) -> Result[Int, String]:\n    return Ok(id)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.get(\"/users/:id\", get_user)\n",
     );
     assert!(diags.contains(&"D0101".to_string()), "{diags:?}");
+}
+
+#[test]
+fn http_headers_param_ok() {
+    // RFC-0010：Headers 形参与路径参数、state 并存；4 个内建方法可调用
+    let (diags, _, _) = check_src(
+        "struct Repo:\n    n: Int\n\nfn h(headers: Headers, state: Repo, id: Int) -> Result[String, String]:\n    let a = match headers.get(\"Authorization\"):\n        case Some(v) => v\n        case None() => \"none\"\n    let all = headers.all(\"X-Multi\")\n    let names = headers.names()\n    let has = headers.has(\"X-Test\")\n    return Ok(\"{a}|{has}|{all}|{names}|{id}|{state.n}\")\n\nfn main():\n    let s = Server(\":8000\", Repo(n: 1))\n    s.get(\"/x/:id\", h)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn http_two_headers_params() {
+    // 请求头至多一个 Headers 形参 → D0112
+    let (diags, _, _) = check_src(
+        "fn h(a: Headers, b: Headers) -> Result[Int, String]:\n    return Ok(1)\n\nfn main():\n    let s = Server(\":8000\", 1)\n    s.get(\"/x\", h)\n",
+    );
+    assert!(diags.contains(&"D0112".to_string()), "{diags:?}");
 }
 
 // ── http client（docs/标准库_v1.md §4.4）──
@@ -1180,4 +1234,161 @@ fn unit_literal_and_result_unit() {
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(b["h.u"], "Unit");
     assert_eq!(b["h.x"], "Unit");
+}
+
+// ── RFC-0007：enum 命名字段载荷 ─────────────────────────────
+
+#[test]
+fn enum_named_fields_construct_and_match_ok() {
+    // 命名构造（乱序）与命名模式（短路径 / 全路径）均无诊断
+    let (diags, _, _) = check_src(
+        "enum E:\n    V(a: Int, b: String)\n    N\n\nfn f(e: E) -> Int:\n    let _x = E.V(b: \"x\", a: 1)\n    return match e:\n        case E.V(a: n, b: s) => n\n        case V(b: s2, a: n2) => n2\n        case E.N => 0\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn enum_named_fields_unknown_field() {
+    let (diags, _, _) = check_src(
+        "enum E:\n    V(a: Int, b: String)\n\nfn f():\n    let _x = E.V(a: 1, b: \"x\", c: 2)\n",
+    );
+    assert_eq!(diags, vec!["D0101"], "未知字段应报 D0101：{diags:?}");
+    let full = check_full(
+        "enum E:\n    V(a: Int, b: String)\n\nfn f():\n    let _x = E.V(a: 1, b: \"x\", c: 2)\n",
+    );
+    assert!(full[0].message.contains("没有字段"), "{}", full[0].message);
+}
+
+#[test]
+fn enum_named_fields_missing_field() {
+    let (diags, _, _) =
+        check_src("enum E:\n    V(a: Int, b: String)\n\nfn f():\n    let _x = E.V(a: 1)\n");
+    assert_eq!(diags, vec!["D0101"], "缺字段应报 D0101：{diags:?}");
+    let full = check_full("enum E:\n    V(a: Int, b: String)\n\nfn f():\n    let _x = E.V(a: 1)\n");
+    assert!(full[0].message.contains("缺少字段"), "{}", full[0].message);
+}
+
+#[test]
+fn enum_named_fields_duplicate_arg() {
+    let (diags, _, _) = check_src(
+        "enum E:\n    V(a: Int, b: String)\n\nfn f():\n    let _x = E.V(a: 1, a: 2, b: \"x\")\n",
+    );
+    assert_eq!(diags, vec!["D0101"], "重复赋值应报 D0101：{diags:?}");
+}
+
+#[test]
+fn enum_named_variant_rejects_positional_args() {
+    // 命名变体用位置实参：一次性报错，不级联缺少字段
+    let src = "enum E:\n    V(a: Int, b: String)\n\nfn f():\n    let _x = E.V(1, \"x\")\n";
+    let (diags, _, _) = check_src(src);
+    assert_eq!(diags, vec!["D0101"], "位置实参应报一条 D0101：{diags:?}");
+    let full = check_full(src);
+    assert!(
+        full[0].message.contains("构造请写字段名"),
+        "{}",
+        full[0].message
+    );
+}
+
+#[test]
+fn enum_positional_variant_rejects_named_args() {
+    let (diags, _, _) = check_src("enum E:\n    P(Int)\n\nfn f():\n    let _x = E.P(n: 1)\n");
+    assert_eq!(
+        diags,
+        vec!["D0101"],
+        "位置变体命名实参应报 D0101：{diags:?}"
+    );
+}
+
+#[test]
+fn enum_named_pattern_rejects_positional_pattern() {
+    let (diags, _, _) = check_src(
+        "enum E:\n    V(a: Int)\n\nfn f(e: E) -> Int:\n    return match e:\n        case V(x) => x\n",
+    );
+    assert_eq!(
+        diags,
+        vec!["D0101"],
+        "命名变体位置模式应报 D0101：{diags:?}"
+    );
+}
+
+#[test]
+fn enum_positional_pattern_rejects_named_pattern() {
+    let (diags, _, _) = check_src(
+        "enum E:\n    P(Int)\n\nfn f(e: E) -> Int:\n    return match e:\n        case P(n: x) => x\n",
+    );
+    assert_eq!(
+        diags,
+        vec!["D0101"],
+        "位置变体命名模式应报 D0101：{diags:?}"
+    );
+}
+
+#[test]
+fn enum_named_field_type_mismatch() {
+    let (diags, _, _) =
+        check_src("enum E:\n    V(a: Int)\n\nfn f():\n    let _x = E.V(a: \"str\")\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "类型不匹配：{diags:?}");
+}
+
+#[test]
+fn enum_decl_duplicate_field_name() {
+    let (diags, _, _) = check_src("enum E:\n    V(a: Int, a: String)\n");
+    assert_eq!(diags, vec!["D0101"], "声明重复字段名：{diags:?}");
+}
+
+#[test]
+fn enum_named_nested_exhaustiveness() {
+    // 嵌套命名模式只覆盖 Inner.A，遗漏 Inner.B → D0105
+    let (diags, _, _) = check_src(
+        "enum Inner:\n    A(x: Int)\n    B\n\nenum Outer:\n    V(inner: Inner)\n\nfn f(o: Outer):\n    match o:\n        case V(inner: A(x: n)) => n\n",
+    );
+    assert_eq!(diags, vec!["D0105"], "嵌套穷尽性：{diags:?}");
+}
+
+#[test]
+fn map_literal_infers_map_type() {
+    let (diags, b, _) =
+        check_src("fn f() -> Int:\n    let m = {\"a\": 1, \"b\": 2}\n    return m[\"a\"]\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.m"], "Map[String, Int]");
+}
+
+#[test]
+fn map_empty_with_annotation_ok() {
+    let (diags, b, _) = check_src("fn f():\n    let m: Map[String, Int] = {}\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.m"], "Map[String, Int]");
+}
+
+#[test]
+fn map_empty_in_call_and_return_context_ok() {
+    let (diags, _, _) = check_src(
+        "fn take(m: Map[String, Int]) -> Int:\n    return 0\n\nfn give() -> Map[String, Int]:\n    return {}\n\nfn f() -> Int:\n    return take({})\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn map_empty_without_context_d0122() {
+    let (diags, _, _) = check_src("fn f():\n    let m = {}\n");
+    assert_eq!(diags, vec!["D0122"], "{diags:?}");
+}
+
+#[test]
+fn map_hetero_values_d0101() {
+    let (diags, _, _) = check_src("fn f():\n    let m = {\"a\": 1, \"b\": \"x\"}\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
+}
+
+#[test]
+fn map_key_assign_immutable_d0121() {
+    let (diags, _, _) = check_src("fn f():\n    let m = {\"a\": 1}\n    m[\"b\"] = 2\n");
+    assert!(diags.iter().any(|d| d == "D0121"), "{diags:?}");
+}
+
+#[test]
+fn map_key_assign_mut_ok() {
+    let (diags, _, _) = check_src("fn f():\n    let mut m = {\"a\": 1}\n    m[\"b\"] = 2\n");
+    assert!(diags.is_empty(), "{diags:?}");
 }

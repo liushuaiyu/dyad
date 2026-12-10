@@ -97,7 +97,7 @@ fn store_frame_sp(f: &mut Function, meta_off: u32, val_local: u32) {
 // ── helper wasm 侧元数据 ──
 
 /// 第 2/3 步用到的 helper（下标即 h::* 常量；顺序 = import 注册序 = 模块函数下标序）
-const USED: [usize; 48] = [
+const USED: [usize; 49] = [
     // 第 1 步 8 个
     h::BINOP,
     h::NEG,
@@ -126,6 +126,7 @@ const USED: [usize; 48] = [
     // 复合值
     h::MAKE_LIST,
     h::MAKE_TUPLE,
+    h::MAKE_MAP,
     h::MAKE_STRUCT,
     h::MAKE_VARIANT,
     h::STR_BUILD,
@@ -179,6 +180,7 @@ fn real_args(idx: usize) -> usize {
         | h::SET_FIELD
         | h::MAKE_LIST
         | h::MAKE_TUPLE
+        | h::MAKE_MAP
         | h::PUSH_PY
         | h::AS_PY
         | h::SPAWN_CALL
@@ -337,6 +339,7 @@ pub fn emit_module(prog: &Rc<CompiledProgram>) -> Result<Emitted, String> {
                 }
                 Instr::CallPy { names, .. } => Some(names.clone()),
                 Instr::MakeStruct { fields, .. } => Some(fields.clone()),
+                Instr::MakeMap { keys } => Some(keys.clone()),
                 Instr::StrBuild { lits, .. } => Some(lits.clone()),
                 Instr::MakeClosure { captures, .. } => {
                     Some(captures.iter().map(|&s| s as u32).collect())
@@ -1258,6 +1261,11 @@ fn emit_instr(
         }
         Instr::MakeTuple(argc) => {
             call_helper(f, Some(sp), hidx(h::MAKE_TUPLE), &[*argc as i64]);
+            protocol(f, sp, res);
+        }
+        Instr::MakeMap { .. } => {
+            let tid = tid_of(p)?;
+            call_helper(f, Some(sp), hidx(h::MAKE_MAP), &[tid as i64]);
             protocol(f, sp, res);
         }
         Instr::MakeStruct { name, has_pos, .. } => {

@@ -484,3 +484,45 @@ fn git_dep_req_enumeration_e2e() {
     let m = std::fs::read_to_string(app4.join("dyad.toml")).unwrap();
     assert!(m.contains("tag = \"v0.1.0\""), "{m}");
 }
+
+#[test]
+fn project_mode_respects_passed_file_and_warns_orphans() {
+    let app = tmpdir("entry-override");
+    put_project(&app, "", "fn main():\n    log.info(\"ENTRY\")\n");
+    std::fs::write(app.join("alt.dyad"), "fn main():\n    log.info(\"ALT\")\n").unwrap();
+    std::fs::write(
+        app.join("orphan.dyad"),
+        "fn test_orphan():\n    assert_eq(1, 1, \"x\")\n",
+    )
+    .unwrap();
+
+    // run <alt>：尊重传入文件（旧行为会跑 manifest entry 的 ENTRY）
+    let out = dyad()
+        .arg("run")
+        .arg(app.join("alt.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    let s = out2s(&out);
+    assert!(out.status.success(), "{s}");
+    assert!(s.contains("ALT") && !s.contains("ENTRY"), "{s}");
+
+    // check <entry>：入口不可达模块告警 D0120
+    let out = dyad()
+        .arg("check")
+        .arg(app.join("main.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    let s = out2s(&out);
+    assert!(out.status.success(), "{s}");
+    assert!(s.contains("D0120") && s.contains("orphan.dyad"), "{s}");
+
+    // check <alt> 显式指定：其余文件不在本次范围，不告警
+    let out = dyad()
+        .arg("check")
+        .arg(app.join("alt.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    let s = out2s(&out);
+    assert!(out.status.success(), "{s}");
+    assert!(!s.contains("D0120"), "显式文件不应告警孤儿：{s}");
+}

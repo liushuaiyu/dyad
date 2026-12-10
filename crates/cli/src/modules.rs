@@ -11,7 +11,8 @@
 //! 未导入的自由名称不做改写，交由 checker 的模块作用域过滤器报 D0102。
 //! 已知限制（v0）：
 //! - `pub impl` 语法与格式化已支持，方法级跨文件隐藏挂账（方法随类型可见）；
-//! - 本地模块名不得与内建前缀（fs/json/http 等）同名；
+//! - 本地模块名不得与内建前缀（fs/json/http 等）同名（冲突时 D0119 告警；
+//!   `use ./http` 显式相对导入可强制本地优先，fmt 保留 `./`）；
 //! - `../` 上级目录寻址暂不支持，仅同目录短名与 `./` 前缀。
 
 use std::collections::{HashMap, HashSet};
@@ -42,9 +43,15 @@ const NON_LOCAL: &[&str] = &[
 /// use 首段是否指向本地文件模块
 pub fn is_local_use(u: &UseDecl) -> bool {
     !u.is_py
-        && u.path
-            .first()
-            .is_some_and(|s| !NON_LOCAL.contains(&s.as_str()))
+        && (u.rel
+            || u.path
+                .first()
+                .is_some_and(|s| !NON_LOCAL.contains(&s.as_str())))
+}
+
+/// use 首段是否为内建/外部依赖前缀（project 模式 use 条目校验复用同一表）
+pub fn is_builtin_prefix(s: &str) -> bool {
+    NON_LOCAL.contains(&s)
 }
 
 /// 模块输入：依赖包在前、入口最后（调用方保证顺序）；all_pub = 包拼接兼容语义
@@ -60,6 +67,47 @@ pub struct ModuleSet {
     pub program: Program,
     pub diags: Vec<Diagnostic>,
     pub scope: ModuleScope,
+    /// 实际加载的源文件（依赖入口 + 入口 + 本地模块），CLI 孤儿告警用
+    pub files: Vec<PathBuf>,
+}
+
+/// D0119：本地存在与内建前缀同名的 `.dyad`，但 use 未写 `./` → 被当外部依赖
+/// 静默跳过（check/test 不加载）。返回告警级诊断（不阻断）；`dir` 为 use 所在目录。
+pub fn builtin_shadow_diags(prog: &Program, dir: &Path) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for it in &prog.items {
+        let Item::Use(u) = it else { continue };
+        if u.is_py || u.rel {
+            continue; // 显式相对导入（./x）已按本地模块处理
+        }
+        let Some(first) = u.path.first() else {
+            continue;
+        };
+        if !NON_LOCAL.contains(&first.as_str()) {
+            continue;
+        }
+        let mut p = dir.to_path_buf();
+        p.push(first);
+        p.set_extension("dyad");
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let mut d = diag_in(
+            u.span,
+            "D0119",
+            format!(
+                "本地存在 {fname}，但 `use {first}` 按内建/外部前缀解析，本地文件不会被加载（check/test 会跳过它）"
+            ),
+        );
+        d.severity = dyad_diagnostics::Severity::Warning;
+        out.push(d);
+    }
+    out
 }
 
 /// 模块单元：一个 .dyad 源文件（或依赖包入口）
@@ -388,6 +436,10 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
     }
     // 选择性导入与本文件顶层声明冲突 → 歧义错误；未导出/不存在 → D0115
     let mut diags: Vec<Diagnostic> = Vec::new();
+    // D0119：逐单元检查「本地文件与内建前缀同名但 use 未写 ./」
+    for u in &units {
+        diags.extend(builtin_shadow_diags(&u.prog, &u.dir));
+    }
     for (idx, sel) in sel_edges.iter().enumerate() {
         for (n, (t, _, span)) in sel {
             if units[idx].syms.contains_key(n) {
@@ -550,6 +602,8 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
 
     // 7. 逐单元改写 + 链接（本地 use 行剥除；py use 去重）
     let mut items: Vec<Item> = Vec::new();
+    // 已加载文件快照（units 随后被消费）：CLI 孤儿模块告警用
+    let files: Vec<PathBuf> = units.iter().map(|u| u.path.clone()).collect();
     // C12：函数体内孤儿 doc 注释跨单元合并，fmt 旁路复原用
     let mut orphan_docs: Vec<(usize, usize, String)> = Vec::new();
     let mut py_seen: HashSet<(String, String)> = HashSet::new();
@@ -590,6 +644,7 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
         program: Program { items, orphan_docs },
         diags,
         scope,
+        files,
     })
 }
 
@@ -651,8 +706,11 @@ impl<'p> Rw<'p> {
                 if let Some(f) = self.plan.own.get(&s.name) {
                     s.name = f.clone();
                 }
+                // RFC-0008：类型参数入作用域，字段类型中的 T 不被当作顶层符号改写
+                let mut sc = Scopes::default();
+                sc.tys.push(s.type_params.iter().cloned().collect());
                 for fl in &mut s.fields {
-                    self.ty(&mut fl.ty, &mut Scopes::default());
+                    self.ty(&mut fl.ty, &mut sc);
                 }
             }
             Item::Enum(e) => {
@@ -823,10 +881,19 @@ impl<'p> Rw<'p> {
                     self.pat(p2, sc);
                 }
             }
-            Pattern::Variant { path, payloads } => {
+            Pattern::Variant {
+                path,
+                payloads,
+                named,
+            } => {
                 self.variant_path(path, sc);
                 if let Some(ps) = payloads {
                     for p2 in ps {
+                        self.pat(p2, sc);
+                    }
+                }
+                if let Some(ns) = named {
+                    for (_, p2) in ns {
                         self.pat(p2, sc);
                     }
                 }
@@ -919,6 +986,11 @@ impl<'p> Rw<'p> {
             Expr::List { items, .. } | Expr::Tuple { items, .. } => {
                 for it in items {
                     self.expr(it, sc);
+                }
+            }
+            Expr::Map { entries, .. } => {
+                for (_, v) in entries {
+                    self.expr(v, sc);
                 }
             }
             Expr::Path { segs, span } => self.path(segs, *span, sc),

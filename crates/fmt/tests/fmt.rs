@@ -438,3 +438,65 @@ fn body_doc_comments_kept() {
     assert!(out.contains("## fn doc"), "体 doc 被丢弃：{out}");
     assert!(out.contains("# 普通注释"), "{out}");
 }
+
+#[test]
+fn enum_named_fields_and_patterns_idempotent() {
+    // RFC-0007：命名变体声明 / 命名模式规范化且幂等；位置形态保持原样
+    let src = "\
+enum Capacity:
+    Exceeded(limit:Int,got : Int)
+    P(Int)
+    Empty
+
+fn f(c: Capacity) -> Int:
+    return match c:
+        case Exceeded(limit: l, got:g) => l - g
+        case P(n) => n
+        case Empty => 0
+";
+    let out = assert_idempotent(src);
+    assert!(out.contains("Exceeded(limit: Int, got: Int)"), "{out}");
+    assert!(out.contains("case Exceeded(limit: l, got: g)"), "{out}");
+    assert!(out.contains("case P(n)"), "{out}");
+    assert!(out.contains("case Empty"), "{out}");
+}
+
+#[test]
+fn generic_and_unit_struct_format() {
+    // RFC-0008：`struct Box[T]:` 保留类型参数；空 struct 无冒号且幂等
+    let src = "\
+struct Box[T]:
+    value: T
+
+struct Marker
+
+struct Tag[T]
+
+fn f():
+    let a = Box[Int](value: 1)
+    let m = Marker()
+    let t = Tag[Int]()
+";
+    let out = assert_idempotent(src);
+    assert!(out.contains("struct Box[T]:"), "{out}");
+    assert!(out.contains("struct Marker\n"), "{out}");
+    assert!(out.contains("struct Tag[T]\n"), "{out}");
+    assert!(out.contains("Box[Int](value: 1)"), "{out}");
+    assert!(out.contains("Tag[Int]()"), "{out}");
+}
+
+#[test]
+fn map_literal_format() {
+    // RFC-0009：单行规范空格、空表 `{}`、键保留源序并反转义/再转义
+    let src = "\
+fn f():
+    let m={\"a\":1,\"b c\":2,\"br{{ace\":3}
+    let e: Map[String, Int]={}
+";
+    let out = assert_idempotent(src);
+    assert!(
+        out.contains("{\"a\": 1, \"b c\": 2, \"br{{ace\": 3}"),
+        "{out}"
+    );
+    assert!(out.contains("= {}"), "{out}");
+}

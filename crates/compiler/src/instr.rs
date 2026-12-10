@@ -73,8 +73,8 @@ pub struct CompiledProgram {
     pub structs: HashMap<String, Vec<String>>,
     /// struct 名 → 字段名 → must 约束（构造点/赋值点运行时执行）
     pub struct_musts: HashMap<String, HashMap<String, Vec<Constraint>>>,
-    /// enum 名 → 变体 → (变体名, 载荷个数)
-    pub enums: HashMap<String, Vec<(String, usize)>>,
+    /// enum 名 → 变体 → (变体名, 载荷个数, 命名字段)（字段为空 = 位置载荷，RFC-0007）
+    pub enums: HashMap<String, Vec<(String, usize, Vec<String>)>>,
     /// FFI：use py.<模块> [as 别名] → (别名, 模块名)（决策 #16；VM 运行时导入）
     pub py_imports: Vec<(String, String)>,
 }
@@ -163,6 +163,10 @@ pub enum Instr {
     // ── 复合值 ──
     MakeList(u16),
     MakeTuple(u16),
+    /// 弹 keys.len() 个值按源序配对 → Map（键来自常量池 Str 表；重复键后写覆盖）
+    MakeMap {
+        keys: Vec<u32>,
+    },
     /// 弹 to、from → Range（终点非 Int → Panic 对齐 interp）
     MakeRange {
         inclusive: bool,

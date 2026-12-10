@@ -88,8 +88,11 @@ pub mod h {
     pub const ORELSE_JUMP: usize = 48;
     /// 逻辑非慢路径（C5 批；追加表尾避免重编号）
     pub const NOT: usize = 49;
+    /// Map 字面量（RFC-0009）：弹 keys.len() 个值按源序配对 → Map
+    /// （键来自共享池 Str 表；重复键后写覆盖）
+    pub const MAKE_MAP: usize = 50;
 
-    pub const NAMES: [&str; 50] = [
+    pub const NAMES: [&str; 51] = [
         "h_binop",
         "h_neg",
         "h_jif",
@@ -140,6 +143,7 @@ pub mod h {
         "h_direct_post",
         "h_orelse_jump",
         "h_not",
+        "h_make_map",
     ];
 
     /// 5 参 helper（与实际签名逐一核对；其余 4 参或 3 参）
@@ -231,6 +235,7 @@ pub fn helper_addrs() -> Vec<usize> {
         h_direct_post as *const () as usize,
         h_orelse_jump as *const () as usize,
         h_not as *const () as usize,
+        h_make_map as *const () as usize,
     ]
 }
 
@@ -941,6 +946,24 @@ pub unsafe extern "C" fn h_make_list(rt: *mut Rt, fb: *mut Value, sp: i64, argc:
     base + VSZ
 }
 
+/// MakeMap（RFC-0009）：键走共享池（Str 常量下标），弹 keys.len() 个值按源序
+/// 配对 → Map；重复键后写覆盖（BTreeMap insert 语义，VM step 同源）
+pub unsafe extern "C" fn h_make_map(rt: *mut Rt, fb: *mut Value, sp: i64, tid: i64) -> i64 {
+    let rt = &mut *rt;
+    let keys: Vec<String> = rt.tables[tid as usize]
+        .iter()
+        .map(|&k| const_str_i(rt, k as i64))
+        .collect();
+    let values = pop_n(fb, sp, keys.len());
+    let base = sp - keys.len() as i64 * VSZ;
+    let mut m = std::collections::BTreeMap::new();
+    for (k, v) in keys.into_iter().zip(values) {
+        m.insert(k, v);
+    }
+    write_slot(fb, base, Value::Map(Rc::new(RefCell::new(m))));
+    base + VSZ
+}
+
 /// MakeClosure：捕获槽位读当前帧局部（clone）→ VmClosure（VM step 同语义）
 pub unsafe extern "C" fn h_make_closure(
     rt: *mut Rt,
@@ -1201,8 +1224,8 @@ pub unsafe extern "C" fn h_make_variant(
         .prog
         .enums
         .get(&ename)
-        .and_then(|vs| vs.iter().find(|(v, _)| v == &vname))
-        .map(|(_, a)| *a)
+        .and_then(|vs| vs.iter().find(|(v, _, _)| v == &vname))
+        .map(|(_, a, _)| *a)
         .unwrap_or(argc as usize);
     if payload.len() != arity {
         let m = format!("{vname} 参数个数不符：期望 {arity}，实际 {}", payload.len());

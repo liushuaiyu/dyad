@@ -1,0 +1,608 @@
+# httpd — 形态二入口（仅绑 127.0.0.1 的适配层），T-DM1-11
+# 文件名不用 http.dyad：http 是内建前缀（模块系统 v0），同名前缀的本地模块不可被 use 导入
+
+# 原则：只做鉴权 / 装配 / 入队 / 错误映射，不直接访问内核状态（架构 §1）
+# 鉴权通道：RFC-0010 `Headers` 形参读 `Authorization: Bearer <token>`；
+# 兼容旧调用方（含直接单测）的 query `token` 参数，二者同时存在时头优先
+# 队列：每请求随行响应 Channel；先 ms_enqueue，再驱动一次 ms_loop_once（单线程顺序处理）
+use error.{MemoryError}
+
+use api.{MemoryId, MemoryLayer, Role, RetrievalQuery, RetrievalHit, Context, Episode, EpisodeFilter, ReindexReport, MemorySystemConfig}
+
+use engine.{MemorySystem, MemoryRequest, MemoryResponse, ms_new, ms_enqueue, ms_loop_once, conflict_history, trace, clear_user, rollback, rollback_experience, consolidate, decay, reindex_status, submit_fact_drafts, submit_relation_drafts, query_cold_archive}
+
+use embedder.{Embedder, new_placeholder, embed}
+
+## 状态码（契约 §5 错误映射；Code(n) 用于 507）
+enum Status:
+    Ok
+    NoContent
+    BadRequest
+    Unauthorized
+    Forbidden
+    NotFound
+    Conflict
+    UnprocessableEntity
+    InternalServerError
+    NotImplemented
+    ServiceUnavailable
+    Code(Int)
+
+impl Status:
+    fn status(self) -> Status:
+        return self
+
+## handler 错误：实现 status() 即由框架接管状态码
+pub struct HttpError:
+    code: Status
+    message: String
+
+impl HttpError:
+    fn status(self) -> Status:
+        return self.code
+
+fn http_error(code: Status, message: String) -> HttpError:
+    return HttpError(code: code, message: message)
+
+## MemoryError → HTTP（Engram 03 §5 通用映射）
+fn http_err_of(e: MemoryError) -> HttpError:
+    return match e:
+        case InvalidQuery(m) => HttpError(code: Status.BadRequest, message: m)
+        case EmbedderMismatch(expected: old, actual: new) => HttpError(code: Status.Conflict, message: "embedder mismatch: {old} -> {new}")
+        case CapacityExceeded() => HttpError(code: Status.Code(507), message: "capacity exceeded")
+        case Storage(m) => HttpError(code: Status.InternalServerError, message: m)
+        case CorruptedRecord(line) => HttpError(code: Status.InternalServerError, message: "corrupted record at line {line}")
+
+## 形态状态：内核 + 队列 + 令牌表（令牌 → user 命名空间）
+pub struct HttpState:
+    ms: MemorySystem
+    queue: Channel[MemoryRequest]
+    tokens: Map[String, String]
+    admin_token: String
+
+pub fn http_state(ms: MemorySystem, tokens: Map[String, String], admin_token: String) -> HttpState:
+    let q = Channel[MemoryRequest](ms.config.event_queue_capacity)
+    return HttpState(ms: ms, queue: q, tokens: tokens, admin_token: admin_token)
+
+## 仅允许回环地址；缺 host / 0.0.0.0 / 缺端口一律拒绝
+pub fn http_bind_ok(addr: String) -> Bool:
+    let parts = addr.split(":")
+    if parts.len() == 2 and parts[0] == "127.0.0.1" and parts[1].len() > 0:
+        return true
+    return false
+
+## Authorization 头取值：优先 "Bearer <token>"，也接受裸令牌（trim 后非空）
+fn bearer_token(v: String) -> Option[String]:
+    let raw = v.trim()
+    let parts = raw.split(" ")
+    if parts.len() == 2 and parts[0] == "Bearer":
+        if parts[1].len() > 0:
+            return Some(parts[1])
+        return None
+    if raw.len() > 0 and raw != "Bearer":
+        return Some(raw)
+    return None
+
+## 令牌解析：请求头优先，缺头/空头回退 query token（兼容旧契约调用）
+fn req_token(headers: Headers, query_token: String) -> String:
+    match headers.get("Authorization"):
+        case Some(v):
+            match bearer_token(v):
+                case Some(t) => return t
+                case None() => return query_token
+        case None() => return query_token
+
+fn auth_user(st: HttpState, token: String) -> Result[String, HttpError]:
+    match st.tokens.get(token):
+        case Some(u) => return Ok(u)
+        case None() => return Err(http_error(Status.Forbidden, "invalid or missing access token"))
+
+fn auth_admin(st: HttpState, token: String) -> Result[Unit, HttpError]:
+    if st.admin_token.len() > 0 and token == st.admin_token:
+        return Ok(())
+    return Err(http_error(Status.Forbidden, "admin token required"))
+
+## 请求体（must 字段驱动装配层 JSON 反序列化）
+pub struct EndSessionBody:
+    user_id: String must len(1..=256)
+    session_id: Int
+
+pub struct PinBody:
+    user_id: String must len(1..=256)
+    id: String must len(1..=64)
+    pinned: Bool
+
+pub struct RollbackBody:
+    user_id: String must len(1..=256)
+    id: String must len(1..=64)
+    version: Int must range(1..=1000000000)
+
+pub struct UserBody:
+    user_id: String must len(1..=256)
+
+pub struct ColdArchiveBody:
+    user_id: String must len(1..=256)
+    since_ms: Int
+    limit: Int must range(1..=1000)
+
+## id 文本 "prefix:layer:seq" → MemoryId
+## json.parse 对 "1.5"/"1e3" 产 Float，类型标注无法拦截；先按形态拒绝非十进制整数
+fn parse_int(s: String) -> Option[Int]:
+    if s.len() == 0:
+        return None
+    if s.contains(".") or s.contains("e") or s.contains("E") or s.contains("-") or s.contains("+"):
+        return None
+    match json.parse(s):
+        case Ok(v) => return Some(v)
+        case Err(_) => return None
+
+fn parse_id(raw: String) -> Result[MemoryId, HttpError]:
+    let parts = raw.split(":")
+    if parts.len() != 3:
+        return Err(http_error(Status.BadRequest, "id must be prefix:layer:seq"))
+    let mut vals: List[Int] = []
+    for p in parts:
+        match parse_int(p):
+            case Some(v):
+                if v < 0:
+                    return Err(http_error(Status.BadRequest, "id component must be non-negative"))
+                vals.push(v)
+            case None():
+                return Err(http_error(Status.BadRequest, "id component is not an integer"))
+    if vals.len() != 3:
+        return Err(http_error(Status.BadRequest, "id must be prefix:layer:seq"))
+    return Ok(MemoryId(prefix: vals[0], layer: vals[1], seq: vals[2]))
+
+## 请求入队 + 单次事件循环 + 取回响应（单线程顺序处理）
+fn dispatch_recall(st: HttpState, q: RetrievalQuery) -> Result[List[RetrievalHit], HttpError]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.Recall(q, reply)):
+        return Err(http_error(Status.ServiceUnavailable, "busy: event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    match reply.recv():
+        case Ok(MemoryResponse.Hits(r)):
+            return match r:
+                case Ok(v) => Ok(v)
+                case Err(e) => Err(http_err_of(e))
+        case Ok(_) => return Err(http_error(Status.InternalServerError, "unexpected reply variant"))
+        case Err(_) => return Err(http_error(Status.InternalServerError, "event loop did not reply"))
+
+fn dispatch_turn(st: HttpState, ctx: Context) -> Result[MemoryId, HttpError]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.CommitTurn(ctx, reply)):
+        return Err(http_error(Status.ServiceUnavailable, "busy: event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    match reply.recv():
+        case Ok(MemoryResponse.Id(r)):
+            return match r:
+                case Ok(v) => Ok(v)
+                case Err(e) => Err(http_err_of(e))
+        case Ok(_) => return Err(http_error(Status.InternalServerError, "unexpected reply variant"))
+        case Err(_) => return Err(http_error(Status.InternalServerError, "event loop did not reply"))
+
+fn dispatch_unit(st: HttpState, req: MemoryRequest) -> Result[Bool, HttpError]:
+    if not ms_enqueue(st.ms, st.queue, req):
+        return Err(http_error(Status.ServiceUnavailable, "busy: event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    match req:
+        case EndSession(_, _, reply):
+            return unit_reply(reply)
+        case Pin(_, _, _, reply):
+            return unit_reply(reply)
+        case _:
+            return Err(http_error(Status.InternalServerError, "unexpected request for unit reply"))
+
+fn unit_reply(reply: Channel[MemoryResponse]) -> Result[Bool, HttpError]:
+    match reply.recv():
+        case Ok(MemoryResponse.Unit(r)):
+            return match r:
+                case Ok(_) => Ok(true)
+                case Err(e) => Err(http_err_of(e))
+        case Ok(_) => return Err(http_error(Status.InternalServerError, "unexpected reply variant"))
+        case Err(_) => return Err(http_error(Status.InternalServerError, "event loop did not reply"))
+
+## ── 已实现端点（DM1 门面）──────────────────────────────────────────
+fn http_recall(st: HttpState, body: RetrievalQuery, token: String = "") -> Result[List[RetrievalHit], HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    return dispatch_recall(st, body)
+
+fn http_commit_turn(st: HttpState, body: Context, token: String = "") -> Result[MemoryId, HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    return dispatch_turn(st, body)
+
+fn http_query_episodes(st: HttpState, body: EpisodeFilter, token: String = "") -> Result[List[Episode], HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.QueryEpisodes(body, reply)):
+        return Err(http_error(Status.ServiceUnavailable, "busy: event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    match reply.recv():
+        case Ok(MemoryResponse.Episodes(r)):
+            return match r:
+                case Ok(v) => Ok(v)
+                case Err(e) => Err(http_err_of(e))
+        case Ok(_) => return Err(http_error(Status.InternalServerError, "unexpected reply variant"))
+        case Err(_) => return Err(http_error(Status.InternalServerError, "event loop did not reply"))
+
+fn http_end_session(st: HttpState, body: EndSessionBody, token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    let reply = Channel[MemoryResponse](1)
+    return dispatch_unit(st, MemoryRequest.EndSession(body.user_id, body.session_id, reply))
+
+## 路由 /v1/memories/:id:pin（RFC-0011 段内参数 + 字面后缀，契约 {id}:pin 原样落地；
+## 纯数字 id 与复合 luid（如 0:2:1）均按「去尾缀后整段」捕获）
+fn http_pin(st: HttpState, id: String, body: PinBody, token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    if body.id != id:
+        return Err(http_error(Status.BadRequest, "path id != body.id"))
+    match parse_id(body.id):
+        case Ok(mid):
+            let reply = Channel[MemoryResponse](1)
+            return dispatch_unit(st, MemoryRequest.Pin(uid, mid, body.pinned, reply))
+        case Err(e):
+            return Err(e)
+
+fn http_trace(st: HttpState, id: String, user_id: String = "", token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if user_id.len() > 0 and user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: user_id"))
+    match parse_id(id):
+        case Ok(mid):
+            match trace(st.ms, uid, mid):
+                case Ok(_) => return Ok(true)
+                case Err(_) => return Err(http_error(Status.NotFound, "memory not found"))
+        case Err(_):
+            return Err(http_error(Status.NotFound, "memory not found"))
+
+fn http_conflicts(st: HttpState, user_id: String = "", subject: String = "", predicate: String = "", token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if user_id.len() > 0 and user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: user_id"))
+    match conflict_history(st.ms, uid, subject, predicate):
+        case Ok(_) => return Ok(true)
+        case Err(e) => return Err(http_err_of(e))
+
+## ── 未实现端点：鉴权后统一 400（可判定错误，不静默成功）────────────
+fn not_impl(name: String) -> HttpError:
+    return http_error(Status.BadRequest, "{name}: not implemented in DM1")
+
+fn http_submit_facts(st: HttpState, token: String = "") -> Result[Bool, HttpError]:
+    let _ = auth_user(st, token)?
+    match submit_fact_drafts(st.ms, []):
+        case Ok(_) => return Ok(true)
+        case Err(e) => return Err(http_err_of(e))
+
+fn http_submit_relations(st: HttpState, token: String = "") -> Result[Bool, HttpError]:
+    let _ = auth_user(st, token)?
+    match submit_relation_drafts(st.ms, []):
+        case Ok(_) => return Ok(true)
+        case Err(e) => return Err(http_err_of(e))
+
+fn http_cold_archive(st: HttpState, body: ColdArchiveBody, token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    match query_cold_archive(st.ms, body.user_id, body.since_ms, body.limit):
+        case Ok(_) => return Ok(true)
+        case Err(e) => return Err(http_err_of(e))
+
+fn http_clear_user(st: HttpState, body: UserBody, token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    match clear_user(st.ms, body.user_id):
+        case Ok(_) => return Ok(true)
+        case Err(e) => return Err(http_err_of(e))
+
+fn http_rollback(st: HttpState, id: String, body: RollbackBody, token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    if body.id != id:
+        return Err(http_error(Status.BadRequest, "path id != body.id"))
+    match parse_id(body.id):
+        case Ok(mid):
+            match rollback(st.ms, uid, mid, body.version):
+                case Ok(_) => return Ok(true)
+                case Err(e) => return Err(http_err_of(e))
+        case Err(e):
+            return Err(e)
+
+fn http_rollback_experience(st: HttpState, id: String, body: RollbackBody, token: String = "") -> Result[Bool, HttpError]:
+    let uid = auth_user(st, token)?
+    if body.user_id != uid:
+        return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
+    if body.id != id:
+        return Err(http_error(Status.BadRequest, "path id != body.id"))
+    match parse_id(body.id):
+        case Ok(mid):
+            match rollback_experience(st.ms, uid, mid, body.version):
+                case Ok(_) => return Ok(true)
+                case Err(e) => return Err(http_err_of(e))
+        case Err(e):
+            return Err(e)
+
+## DM3 填充：请求体含嵌套 struct（trace/draft、rel），DM1 直接回 400 而非伪造载荷
+fn http_distill(st: HttpState, token: String = "") -> Result[Bool, HttpError]:
+    let _ = auth_user(st, token)?
+    return Err(not_impl("distill_experience"))
+
+fn http_graph_entity(st: HttpState, token: String = "") -> Result[Bool, HttpError]:
+    let _ = auth_user(st, token)?
+    return Err(not_impl("upsert_entity"))
+
+fn http_graph_relation(st: HttpState, token: String = "") -> Result[Bool, HttpError]:
+    let _ = auth_user(st, token)?
+    return Err(not_impl("upsert_relation"))
+
+fn http_graph_delete(st: HttpState, token: String = "") -> Result[Bool, HttpError]:
+    let _ = auth_user(st, token)?
+    return Err(not_impl("delete_relation"))
+
+## ── admin 端点（HTTP 非 admin → 403）────────────────────────────────
+fn http_consolidate(st: HttpState, token: String = "") -> Result[Bool, HttpError]:
+    let _ = auth_admin(st, token)?
+    match consolidate(st.ms):
+        case Ok(_) => return Ok(true)
+        case Err(e) => return Err(http_err_of(e))
+
+fn http_decay(st: HttpState, token: String = "", now: Int = 0) -> Result[Bool, HttpError]:
+    let _ = auth_admin(st, token)?
+    match decay(st.ms, now):
+        case Ok(_) => return Ok(true)
+        case Err(e) => return Err(http_err_of(e))
+
+fn http_embedder_status(st: HttpState, token: String = "") -> Result[ReindexReport, HttpError]:
+    let _ = auth_admin(st, token)?
+    return Ok(reindex_status(st.ms))
+
+## ── 测试（T-DM1-11：TC-16 绑定/端点冒烟、鉴权 403、错误映射）──────────
+
+## 令牌表：tok-alice→alice、tok-bob→bob（accessible token 绑定 user 命名空间）
+fn token_map() -> Map[String, String]:
+    return {"tok-alice": "alice", "tok-bob": "bob"}
+
+## 最小可用形态状态：临时目录 + 64 维占位嵌入器 + 容量 8 队列 + admin 令牌
+fn http_fixture(tag: String) -> Option[HttpState]:
+    let dir = "/tmp/engram_http_{tag}"
+    let _ = fs.remove_all(dir)
+    match new_placeholder(64):
+        case Err(_) => return None
+        case Ok(e):
+            let cfg = MemorySystemConfig(data_dir: dir, max_memory_mb: 512, enable_rtr: false, enable_distillation: false, event_queue_capacity: 8)
+            match ms_new(cfg, e):
+                case Ok(ms) => return Some(http_state(ms, token_map(), "admin-secret"))
+                case Err(_) => return None
+    return None
+
+fn test_http_bind_loopback_only():
+    # TC-16：仅回环地址可绑；0.0.0.0 / 缺 host / 缺端口 / 非 IP 主机一律拒绝
+    assert(http_bind_ok("127.0.0.1:18081"))
+    assert(not http_bind_ok("0.0.0.0:18081"))
+    assert(not http_bind_ok(":18081"))
+    assert(not http_bind_ok("127.0.0.1"))
+    assert(not http_bind_ok("localhost:18081"))
+
+fn test_http_bearer_token_rules():
+    # RFC-0010 头鉴权：标准 Bearer 前缀 / 裸令牌兼容 / 空头拒绝
+    assert_eq(bearer_token("Bearer tok-alice"), Some("tok-alice"))
+    assert_eq(bearer_token("  tok-alice  "), Some("tok-alice"))
+    assert_eq(bearer_token("Bearer   "), None)
+    assert_eq(bearer_token(""), None)
+
+fn test_http_token_and_body_user_mismatch_403():
+    match http_fixture("mismatch"):
+        case None() => assert(false)
+        case Some(st):
+            let emb = embed(st.ms.embedder, "hello")
+            let q_bob = RetrievalQuery(text: "hello", embedding: emb, user_id: "bob", session_id: None, top_k: 5, min_similarity: 0.0, layers: [])
+            # 缺令牌 → 403
+            match http_recall(st, q_bob, ""):
+                case Err(e):
+                    match e.code:
+                        case Forbidden() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            # 令牌 alice + 请求体 bob → 403
+            match http_recall(st, q_bob, "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case Forbidden() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            # 令牌与 user_id 一致 → 200 空命中
+            let q_alice = RetrievalQuery(text: "hello", embedding: emb, user_id: "alice", session_id: None, top_k: 5, min_similarity: 0.0, layers: [])
+            match http_recall(st, q_alice, "tok-alice"):
+                case Ok(v) => assert_eq(v.len(), 0)
+                case Err(_) => assert(false)
+            # end_session 同规则：令牌与请求体 user_id 不一致 → 403
+            match http_end_session(st, EndSessionBody(user_id: "bob", session_id: 1), "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case Forbidden() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+
+fn test_http_endpoint_error_mapping():
+    match http_fixture("errors"):
+        case None() => assert(false)
+        case Some(st):
+            # trace 不存在/归属不符 → 404（统一不泄漏）
+            match http_trace(st, "0:2:1", "", "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case NotFound() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            # pin 的 id 文本非法 → 400
+            match http_pin(st, "oops", PinBody(user_id: "alice", id: "oops", pinned: true), "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case BadRequest() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            # 未实现门面 → 400（可判定错误，不静默成功）
+            match http_submit_facts(st, "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case BadRequest() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            # end_session 幂等成功 → Ok(true)
+            match http_end_session(st, EndSessionBody(user_id: "alice", session_id: 1), "tok-alice"):
+                case Ok(ok) => assert(ok)
+                case Err(_) => assert(false)
+            # episodes 过滤查询 → 空列表
+            match http_query_episodes(st, EpisodeFilter(user_id: "alice", session_id: None, from_ms: None, to_ms: None, role: None, limit: 10), "tok-alice"):
+                case Ok(xs) => assert_eq(xs.len(), 0)
+                case Err(_) => assert(false)
+
+fn test_http_admin_governance_403():
+    match http_fixture("admin"):
+        case None() => assert(false)
+        case Some(st):
+            # 非 admin 调治理 → 403（admin 门槛先于业务）
+            match http_consolidate(st, "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case Forbidden() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            # admin 令牌通过鉴权 → DM1 未实现门面回 400
+            match http_consolidate(st, "admin-secret"):
+                case Err(e):
+                    match e.code:
+                        case BadRequest() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            # embedder:status：非 admin → 403；admin → 真实报告（Idle）
+            match http_embedder_status(st, "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case Forbidden() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+            match http_embedder_status(st, "admin-secret"):
+                case Ok(r) => assert_eq(r.processed, 0)
+                case Err(_) => assert(false)
+
+fn test_http_queue_full_busy():
+    # 队列满 → 非阻塞回投 503 ServiceUnavailable（衍生需求 §5 Busy 降级）
+    match http_fixture("busy"):
+        case None() => assert(false)
+        case Some(st):
+            let ms = st.ms
+            let q = RetrievalQuery(text: "x", embedding: embed(ms.embedder, "x"), user_id: "alice", session_id: None, top_k: 5, min_similarity: 0.0, layers: [])
+            # 真实填满队列（try_send 判满），不再伪造 queue_depth
+            let cap = ms.config.event_queue_capacity
+            let dead = Channel[MemoryResponse](cap)
+            let mut i = 0
+            while i < cap:
+                assert(st.queue.try_send(MemoryRequest.Recall(q, dead)))
+                i = i + 1
+            match http_recall(st, q, "tok-alice"):
+                case Err(e):
+                    match e.code:
+                        case ServiceUnavailable() => assert(true)
+                        case _ => assert(false)
+                case Ok(_) => assert(false)
+
+## ── 入口包装：注入 Headers → 解析令牌 → 复用可单测的核心 handler ────────
+fn ep_recall(st: HttpState, headers: Headers, body: RetrievalQuery, token: String = "") -> Result[List[RetrievalHit], HttpError]:
+    return http_recall(st, body, req_token(headers, token))
+
+fn ep_commit_turn(st: HttpState, headers: Headers, body: Context, token: String = "") -> Result[MemoryId, HttpError]:
+    return http_commit_turn(st, body, req_token(headers, token))
+
+fn ep_submit_facts(st: HttpState, headers: Headers, token: String = "") -> Result[Bool, HttpError]:
+    return http_submit_facts(st, req_token(headers, token))
+
+fn ep_submit_relations(st: HttpState, headers: Headers, token: String = "") -> Result[Bool, HttpError]:
+    return http_submit_relations(st, req_token(headers, token))
+
+fn ep_query_episodes(st: HttpState, headers: Headers, body: EpisodeFilter, token: String = "") -> Result[List[Episode], HttpError]:
+    return http_query_episodes(st, body, req_token(headers, token))
+
+fn ep_cold_archive(st: HttpState, headers: Headers, body: ColdArchiveBody, token: String = "") -> Result[Bool, HttpError]:
+    return http_cold_archive(st, body, req_token(headers, token))
+
+fn ep_conflicts(st: HttpState, headers: Headers, user_id: String = "", subject: String = "", predicate: String = "", token: String = "") -> Result[Bool, HttpError]:
+    return http_conflicts(st, user_id, subject, predicate, req_token(headers, token))
+
+fn ep_trace(st: HttpState, headers: Headers, id: String, user_id: String = "", token: String = "") -> Result[Bool, HttpError]:
+    return http_trace(st, id, user_id, req_token(headers, token))
+
+fn ep_pin(st: HttpState, headers: Headers, id: String, body: PinBody, token: String = "") -> Result[Bool, HttpError]:
+    return http_pin(st, id, body, req_token(headers, token))
+
+fn ep_rollback(st: HttpState, headers: Headers, id: String, body: RollbackBody, token: String = "") -> Result[Bool, HttpError]:
+    return http_rollback(st, id, body, req_token(headers, token))
+
+fn ep_rollback_experience(st: HttpState, headers: Headers, id: String, body: RollbackBody, token: String = "") -> Result[Bool, HttpError]:
+    return http_rollback_experience(st, id, body, req_token(headers, token))
+
+fn ep_consolidate(st: HttpState, headers: Headers, token: String = "") -> Result[Bool, HttpError]:
+    return http_consolidate(st, req_token(headers, token))
+
+fn ep_decay(st: HttpState, headers: Headers, token: String = "", now: Int = 0) -> Result[Bool, HttpError]:
+    return http_decay(st, req_token(headers, token), now)
+
+fn ep_clear_user(st: HttpState, headers: Headers, body: UserBody, token: String = "") -> Result[Bool, HttpError]:
+    return http_clear_user(st, body, req_token(headers, token))
+
+fn ep_end_session(st: HttpState, headers: Headers, body: EndSessionBody, token: String = "") -> Result[Bool, HttpError]:
+    return http_end_session(st, body, req_token(headers, token))
+
+fn ep_distill(st: HttpState, headers: Headers, token: String = "") -> Result[Bool, HttpError]:
+    return http_distill(st, req_token(headers, token))
+
+fn ep_embedder_status(st: HttpState, headers: Headers, token: String = "") -> Result[ReindexReport, HttpError]:
+    return http_embedder_status(st, req_token(headers, token))
+
+fn ep_graph_entity(st: HttpState, headers: Headers, token: String = "") -> Result[Bool, HttpError]:
+    return http_graph_entity(st, req_token(headers, token))
+
+fn ep_graph_relation(st: HttpState, headers: Headers, token: String = "") -> Result[Bool, HttpError]:
+    return http_graph_relation(st, req_token(headers, token))
+
+fn ep_graph_delete(st: HttpState, headers: Headers, token: String = "") -> Result[Bool, HttpError]:
+    return http_graph_delete(st, req_token(headers, token))
+
+## ── 启动（仅回环）────────────────────────────────────────────────────
+pub fn http_serve(st: HttpState, addr: String):
+    if not http_bind_ok(addr):
+        log.error("http: refused non-loopback bind '{addr}' (only 127.0.0.1 allowed)")
+        return
+    let s = Server(addr: addr, state: st)
+    s.post("/v1/recall", ep_recall)
+    s.post("/v1/turn", ep_commit_turn)
+    s.post("/v1/facts:submit", ep_submit_facts)
+    s.post("/v1/relations:submit", ep_submit_relations)
+    s.post("/v1/episodes:query", ep_query_episodes)
+    s.post("/v1/cold_archive:query", ep_cold_archive)
+    s.get("/v1/conflicts", ep_conflicts)
+    # RFC-0011：契约 {id}:action 直接写段内后缀，不再降级为 /:id/action 子路径
+    s.get("/v1/memories/:id:trace", ep_trace)
+    s.post("/v1/memories/:id:pin", ep_pin)
+    s.post("/v1/memories/:id:rollback", ep_rollback)
+    s.post("/v1/memories/:id:rollback_experience", ep_rollback_experience)
+    s.post("/v1/governance:consolidate", ep_consolidate)
+    s.post("/v1/governance:decay", ep_decay)
+    s.post("/v1/users:clear", ep_clear_user)
+    s.post("/v1/sessions:end", ep_end_session)
+    s.post("/v1/experience:distill", ep_distill)
+    s.get("/v1/embedder:status", ep_embedder_status)
+    s.post("/v1/graph/entities", ep_graph_entity)
+    s.post("/v1/graph/relations", ep_graph_relation)
+    s.delete("/v1/graph/relations", ep_graph_delete)
+    s.run()

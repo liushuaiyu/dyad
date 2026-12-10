@@ -14,7 +14,7 @@ use api.{Context, Episode, EpisodeFilter, Role, MemoryId}
 
 use error.{MemoryError}
 
-use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, read_segment, ns_load, ns_ensure, empty_map}
+use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, read_segment, ns_load, ns_ensure}
 
 use embedder.{Embedder, PhState, new_placeholder, id, dim, calibrate}   # C6 批：selective 导入名与本地模块 stem 同名不再被劫持，直调即可
 
@@ -57,7 +57,7 @@ fn vec_csv(v: List[Float]) -> String:
 
 ## 打开/恢复 L2：ns 表与段存在则恢复，否则建段（段头指纹来自当前嵌入器）
 pub fn ep_open(ns_path: String, seg_path: String, e: Embedder) -> Result[EpisodicLog, MemoryError]:
-    let mut table = empty_map()
+    let mut table: Map[String, Int] = {}
     if fs.exists(ns_path):
         match ns_load(ns_path):
             case Err(er) => return Err(er)
@@ -250,7 +250,7 @@ fn expect_open(dir: String, e: Embedder) -> EpisodicLog:
         case Ok(ep) => return ep
         case Err(_) => assert(false)
     # 兜底不可达（上行 assert(false) 已 Panic），仅为类型完备
-    return EpisodicLog(ns_path: "", seg_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), table: empty_map(), episodes: [], vectors: [], next_ref: 0, next_seq: 0, last_now: 0)
+    return EpisodicLog(ns_path: "", seg_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), table: {}, episodes: [], vectors: [], next_ref: 0, next_seq: 0, last_now: 0)
 
 fn expect_ctx(user_id: String, now: Int) -> Context:
     return Context(user_id: user_id, session_id: 7, now: now, query_text: "如何部署服务", query_embedding: vec4(0.1, 0.2, 0.3, 0.4), recall_tokens: [], consumed: [], reply_text: "先构建再运行测试", reply_embedding: vec4(0.5, 0.6, 0.7, 0.8))
@@ -274,7 +274,7 @@ fn assert_invalid(e: MemoryError) -> Bool:
         case CapacityExceeded() => return false
         case Storage(_) => return false
         case CorruptedRecord(_) => return false
-        case EmbedderMismatch(_, _) => return false
+        case EmbedderMismatch(expected: _, actual: _) => return false
 fn test_tc34_dual_write_and_refs():
     # TC-34：commit_turn 后 User/Assistant 各 +1 条；embedding_ref 分别指向 query/reply 向量
     fresh_dir("/tmp/engram_ep_tc34")

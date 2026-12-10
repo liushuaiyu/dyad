@@ -224,7 +224,7 @@ pub struct Interp {
     /// struct 名 → 字段名 → must 约束（定位主张 #4：契约运行时执行）
     struct_musts: HashMap<String, HashMap<String, Vec<Constraint>>>,
     /// enum 名 → 变体 → 载荷个数（变体构造校验）
-    enums: HashMap<String, Vec<(String, usize)>>,
+    enums: HashMap<String, Vec<(String, usize, Vec<String>)>>,
     /// FFI：use py.<模块> 绑定（别名 → 模块 PyHandle）
     py_modules: HashMap<String, Value>,
     /// FFI：.dyi 注册表（as[T]() 下转的类解析）
@@ -322,9 +322,25 @@ impl Interp {
                         e.name.clone(),
                         e.variants
                             .iter()
-                            .map(|v| (v.name.clone(), v.payload.len()))
+                            .map(|v| {
+                                let arity = if v.fields.is_empty() {
+                                    v.payload.len()
+                                } else {
+                                    v.fields.len()
+                                };
+                                (
+                                    v.name.clone(),
+                                    arity,
+                                    v.fields.iter().map(|f| f.name.clone()).collect(),
+                                )
+                            })
                             .collect(),
                     );
+                    // RFC-0007：登记字段名，供 Display 输出 `V(field: value)`
+                    for v in &e.variants {
+                        let names: Vec<String> = v.fields.iter().map(|f| f.name.clone()).collect();
+                        crate::value::register_enum_fields(&e.name, &v.name, &names);
+                    }
                 }
                 Item::Impl(imp) => {
                     match &imp.target {
@@ -1200,6 +1216,15 @@ impl Interp {
                 }
                 Ok(Value::Tuple(vs))
             }
+            Expr::Map { entries, .. } => {
+                // RFC-0009：按源序求值；BTreeMap 键有序，重复键后写覆盖
+                let mut m = std::collections::BTreeMap::new();
+                for (k, ve) in entries {
+                    let v = self.eval_expr(ve)?;
+                    m.insert(k.clone(), v);
+                }
+                Ok(Value::Map(Rc::new(RefCell::new(m))))
+            }
             Expr::Path { segs, .. } => self.eval_path(segs),
             Expr::Field { recv, name, .. } => {
                 let r = self.eval_expr(recv)?;
@@ -1421,7 +1446,7 @@ impl Interp {
         // 两段：Enum.Variant（空载荷变体裸引用，如 E.Bad）
         if segs.len() == 2 {
             if let Some(variants) = self.enums.get(&segs[0]) {
-                if variants.iter().any(|(v, n)| v == &segs[1] && *n == 0) {
+                if variants.iter().any(|(v, n, _)| v == &segs[1] && *n == 0) {
                     return Ok(Value::EnumVariant {
                         enum_name: segs[0].clone(),
                         variant: segs[1].clone(),
@@ -1809,24 +1834,32 @@ impl Interp {
                     require_args("concurrent.dump", &pos, &named, 0)?;
                     return Ok(Value::Str("main (Running)\n".into()));
                 }
-                ("time", op @ ("mono_ms" | "unix_ms")) => {
-                    // 基础内建广度 P0：时钟值不做 parity 等值（interp 侧实现，
-                    // vm 侧各自读时钟；类型/单调性由 parity 测试锁定）
+                ("time", op @ ("mono_ms" | "unix_ms" | "mono_us" | "unix_us")) => {
+                    // 基础内建广度 P0 + T-DM1-12 微秒版：时钟值不做 parity 等值
+                    // （vm 侧各自读时钟；类型/单调性/单位关系由 parity 测试锁定）
                     require_args(&format!("time.{op}"), &pos, &named, 0)?;
-                    return Ok(Value::Int(match op {
-                        "mono_ms" => {
-                            // 进程内单调毫秒：OnceLock 记起点（首次调用），差值语义
-                            static START: std::sync::OnceLock<std::time::Instant> =
-                                std::sync::OnceLock::new();
-                            START
-                                .get_or_init(std::time::Instant::now)
-                                .elapsed()
-                                .as_millis() as i64
+                    let us = op.ends_with("_us");
+                    return Ok(Value::Int(if op.starts_with("mono") {
+                        // 进程内单调：OnceLock 记起点（首次调用），差值语义
+                        static START: std::sync::OnceLock<std::time::Instant> =
+                            std::sync::OnceLock::new();
+                        let e = START.get_or_init(std::time::Instant::now).elapsed();
+                        if us {
+                            e.as_micros() as i64
+                        } else {
+                            e.as_millis() as i64
                         }
-                        _ => std::time::SystemTime::UNIX_EPOCH
+                    } else {
+                        std::time::SystemTime::UNIX_EPOCH
                             .elapsed()
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0),
+                            .map(|d| {
+                                if us {
+                                    d.as_micros() as i64
+                                } else {
+                                    d.as_millis() as i64
+                                }
+                            })
+                            .unwrap_or(0)
                     }));
                 }
                 ("math", op @ ("exp" | "ln" | "sqrt" | "abs" | "floor" | "ceil")) => {
@@ -1901,7 +1934,7 @@ impl Interp {
                 (
                     "fs",
                     op @ ("read" | "write" | "append" | "mkdir" | "mkdir_all" | "remove"
-                    | "remove_all" | "list" | "rename"),
+                    | "remove_all" | "list" | "rename" | "size"),
                 ) => {
                     // 签名契约见 docs/标准库_v1.md §3：错误统一 Err(String) 沿 `?` 传播
                     let arity = if op == "write" || op == "append" || op == "rename" {
@@ -2024,13 +2057,8 @@ impl Interp {
                 _ => {}
             }
             if let Some(variants) = self.enums.get(&segs[0]).cloned() {
-                if let Some((_, arity)) = variants.iter().find(|(v, _)| v == &segs[1]) {
-                    require_args(&segs[1], &pos, &named, *arity)?;
-                    return Ok(Value::EnumVariant {
-                        enum_name: segs[0].clone(),
-                        variant: segs[1].clone(),
-                        payload: pos,
-                    });
+                if let Some((_, arity, fields)) = variants.iter().find(|(v, _, _)| v == &segs[1]) {
+                    return make_enum_variant(&segs[0], &segs[1], *arity, fields, pos, named);
                 }
             }
         }
@@ -2219,12 +2247,30 @@ impl Interp {
         }
         // 1) 内建方法
         match (&recv, name) {
+            // Float.to_int（2026-12-10）：截断向零（Rust `as i64`：NaN→0，溢出饱和）
+            (Value::Float(_), "to_int") => {
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("to_int 不需要参数".into()));
+                }
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Int(*x as i64));
+                }
+            }
             (Value::Str(_), "len") => {
                 if !pos.is_empty() {
                     return Err(Flow::Panic("len 不需要参数".into()));
                 }
                 if let Value::Str(s) = &recv {
                     return Ok(Value::Int(s.chars().count() as i64));
+                }
+            }
+            // T-DM1-12：UTF-8 字节数（len 为字符数；体积口径用本方法）
+            (Value::Str(_), "byte_len") => {
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("byte_len 不需要参数".into()));
+                }
+                if let Value::Str(s) = &recv {
+                    return Ok(Value::Int(s.len() as i64));
                 }
             }
             // String 方法广度（待办 #22）：find 下标为字符语义（同 len）；
@@ -2389,6 +2435,58 @@ impl Interp {
                 }
                 l.borrow_mut().insert(idx as usize, pos[1].clone());
                 return Ok(Value::Unit);
+            }
+            (Value::List(_), "fold") => {
+                // 2026-12-10：泛型累加 fold(init, f)，f(acc, x) -> acc；
+                // 空表返回 init（与 vm 同序，逐元素左折叠）
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("fold 需要 2 个参数（init, f）".into()));
+                }
+                if let Value::List(l) = &recv {
+                    let mut acc = pos[0].clone();
+                    let f = pos[1].clone();
+                    let items = l.borrow().clone();
+                    for item in items {
+                        acc = self.call_value(f.clone(), vec![acc, item], Vec::new())?;
+                    }
+                    return Ok(acc);
+                }
+            }
+            (Value::List(_), "sum") => {
+                // 2026-12-10：数值求和（Int/Float；混合按 Float）；
+                // 空表 → Int 0；非数值元素 → Panic（程序员 bug 契约）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("sum 不需要参数".into()));
+                }
+                if let Value::List(l) = &recv {
+                    let items = l.borrow().clone();
+                    let mut int_sum: i64 = 0;
+                    let mut float_sum: f64 = 0.0;
+                    let mut has_float = false;
+                    for v in &items {
+                        match v {
+                            Value::Int(n) => {
+                                int_sum = int_sum.wrapping_add(*n);
+                                float_sum += *n as f64;
+                            }
+                            Value::Float(x) => {
+                                float_sum += *x;
+                                has_float = true;
+                            }
+                            other => {
+                                return Err(Flow::Panic(format!(
+                                    "List.sum 仅支持 Int/Float 元素，得到 {}",
+                                    display(other)
+                                )))
+                            }
+                        }
+                    }
+                    return Ok(if has_float {
+                        Value::Float(float_sum)
+                    } else {
+                        Value::Int(int_sum)
+                    });
+                }
             }
             (Value::List(_), "map") => {
                 if pos.len() != 1 {
@@ -2624,6 +2722,30 @@ impl Interp {
                 st.buf.push_back(v);
                 return Ok(Value::Unit);
             }
+            (Value::Channel(ch), "try_send") => {
+                // T-DM1-07：非阻塞发送尝试（满/无就绪接收方 → false）；
+                // 已关闭 → Panic（与 send 同契约，双后端文案一致）
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("try_send 需要 1 个参数（v）".into()));
+                }
+                let v = pos[0].clone();
+                let mut st = ch.borrow_mut();
+                if st.closed {
+                    return Err(Flow::Panic(
+                        "向已关闭的 Channel 发送（close 后不可再 send）".into(),
+                    ));
+                }
+                let ok = if st.cap == 0 {
+                    // rendezvous：interp 顺序语义下 recv 不会登记等待 → 恒 false
+                    st.recv_waiting > 0 && st.buf.is_empty()
+                } else {
+                    st.buf.len() < st.cap
+                };
+                if ok {
+                    st.buf.push_back(v);
+                }
+                return Ok(Value::Bool(ok));
+            }
             (Value::Channel(ch), "recv") => {
                 // 就绪路径：有值取值；关闭且取尽 → Err(ChannelClosed)
                 // 阻塞路径（空且未关闭）interp 报 Panic（vm 走自旋调度真实阻塞）
@@ -2669,6 +2791,52 @@ impl Interp {
                 }
                 s.holder = None;
                 return Ok(Value::Unit);
+            }
+            (Value::Headers(h), m @ ("get" | "has" | "all" | "names")) => {
+                // RFC-0010：头名大小写不敏感；get 返回首个匹配（重复头策略）；
+                // all 保序返回全部同名值；names 按首次出现去重（保留原始大小写）
+                if m == "names" {
+                    if !pos.is_empty() || !named.is_empty() {
+                        return Err(Flow::Panic("names 不接受实参".into()));
+                    }
+                    let mut seen: Vec<String> = Vec::new();
+                    for (k, _) in h.iter() {
+                        if !seen.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                            seen.push(k.clone());
+                        }
+                    }
+                    let vals: Vec<Value> = seen.into_iter().map(Value::Str).collect();
+                    return Ok(Value::List(Rc::new(RefCell::new(vals))));
+                }
+                if pos.len() != 1 {
+                    return Err(Flow::Panic(format!("{m} 需要 1 个参数（name）")));
+                }
+                let Value::Str(name) = &pos[0] else {
+                    return Err(Flow::Panic(format!("{m} 头名应为 String")));
+                };
+                match m {
+                    "get" => {
+                        for (k, v) in h.iter() {
+                            if k.eq_ignore_ascii_case(name) {
+                                return Ok(Value::option_some(Value::Str(v.clone())));
+                            }
+                        }
+                        return Ok(Value::option_none());
+                    }
+                    "has" => {
+                        return Ok(Value::Bool(
+                            h.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)),
+                        ));
+                    }
+                    _ => {
+                        let vals: Vec<Value> = h
+                            .iter()
+                            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .map(|(_, v)| Value::Str(v.clone()))
+                            .collect();
+                        return Ok(Value::List(Rc::new(RefCell::new(vals))));
+                    }
+                }
             }
             (Value::HttpServer(s), m @ ("get" | "post" | "put" | "delete")) => {
                 // 路由注册（docs/标准库_v1.md §4.1）：server.get(path, handler) → Unit
@@ -2777,31 +2945,65 @@ impl Interp {
                 }
                 _ => Ok(None),
             },
-            Pattern::Variant { path, payloads } => match v {
+            Pattern::Variant {
+                path,
+                payloads,
+                named,
+            } => match v {
                 Value::EnumVariant {
-                    variant, payload, ..
-                } if variant == &path[path.len() - 1] => match payloads {
-                    None => {
-                        if payload.is_empty() {
-                            Ok(Some(vec![]))
-                        } else {
-                            Ok(None)
+                    enum_name,
+                    variant,
+                    payload,
+                } if variant == &path[path.len() - 1] => {
+                    if let Some(ns) = named {
+                        if ns.len() != payload.len() {
+                            return Ok(None);
                         }
-                    }
-                    Some(ps) => {
-                        if ps.len() != payload.len() {
+                        let fields = self
+                            .enums
+                            .get(enum_name)
+                            .and_then(|vs| vs.iter().find(|(n, _, _)| n == variant))
+                            .map(|(_, _, f)| f.clone())
+                            .unwrap_or_default();
+                        if fields.is_empty() {
                             return Ok(None);
                         }
                         let mut out = vec![];
-                        for (pp, vv) in ps.iter().zip(payload) {
-                            match self.match_pattern(pp, vv)? {
+                        for (fname, pp) in ns {
+                            let Some(i) = fields.iter().position(|f| f == fname) else {
+                                return Ok(None);
+                            };
+                            match self.match_pattern(pp, &payload[i])? {
                                 Some(b) => out.extend(b),
                                 None => return Ok(None),
                             }
                         }
                         Ok(Some(out))
+                    } else {
+                        match payloads {
+                            None => {
+                                if payload.is_empty() {
+                                    Ok(Some(vec![]))
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                            Some(ps) => {
+                                if ps.len() != payload.len() {
+                                    return Ok(None);
+                                }
+                                let mut out = vec![];
+                                for (pp, vv) in ps.iter().zip(payload) {
+                                    match self.match_pattern(pp, vv)? {
+                                        Some(b) => out.extend(b),
+                                        None => return Ok(None),
+                                    }
+                                }
+                                Ok(Some(out))
+                            }
+                        }
                     }
-                },
+                }
                 _ => Ok(None),
             },
             Pattern::Literal(l) => {
@@ -2941,7 +3143,7 @@ impl Interp {
                         }
                         if variant == "Err" && payload.len() == 1 {
                             let code = self.err_status_code(&payload[0]);
-                            return self.http_json_response(code, &payload[0]);
+                            return self.http_error_response(code, &payload[0]);
                         }
                     }
                 }
@@ -2965,13 +3167,24 @@ impl Interp {
         }
     }
 
-    /// handler 返回值 → HTTP 响应文本：struct → JSON 对象（字段按名称序，
-    /// FastAPI 等价体验：handler 直接返回 struct；不改 json.stringify 的 JsonValue 契约）；
-    /// 其余按 json_stringify，不可序列化值（如裸 Status 变体）收敛为 {"error": "<display>"}
+    /// handler Ok 返回值 → HTTP 响应文本：struct → JSON 对象（字段按名称序，
+    /// FastAPI 等价体验：handler 直接返回 struct；不改 json.stringify 的 JsonValue 契约）。
+    /// RFC-0012：enum / 不可表达值退化为 Display 字符串，不再整棵回落
     fn http_json_response(&mut self, code: u16, v: &Value) -> Eval {
-        let body = match struct_to_json_map(v).and_then(|j| json_stringify(&j)) {
+        let body = match json_stringify(&error_to_json(v)) {
             Ok(Value::Str(s)) => s,
             _ => json_error_body(&display(v)),
+        };
+        let (reason, ct) = response_reason(code);
+        Ok(Value::Str(http_response_ct(code, reason, &body, ct)))
+    }
+
+    /// handler Err 载荷 → 错误响应 `{"error": <converted>}`（RFC-0012）：
+    /// struct 保留全部字段、enum 字段退化为 Display 字符串；裸 enum 仍为 `{"error": "<display>"}`
+    fn http_error_response(&mut self, code: u16, e: &Value) -> Eval {
+        let body = match json_stringify(&error_to_json(e)) {
+            Ok(Value::Str(s)) => format!("{{\"error\": {s}}}"),
+            _ => json_error_body(&display(e)),
         };
         let (reason, ct) = response_reason(code);
         Ok(Value::Str(http_response_ct(code, reason, &body, ct)))
@@ -3022,6 +3235,11 @@ impl Interp {
                             Ok(v) => args.push(v),
                             Err(e) => return Ok(Err((400, format!("路径参数 {}：{e}", p.name)))),
                         }
+                        continue;
+                    }
+                    // RFC-0010：Headers 形参 → 请求头（不透明只读视图）
+                    if type_last_name(&p.ty).as_deref() == Some("Headers") {
+                        args.push(Value::Headers(Rc::new(req.headers.clone())));
                         continue;
                     }
                     if p.default.is_some() {
@@ -3117,15 +3335,17 @@ impl Interp {
 
 // ── http server 共享辅助（docs/标准库_v1.md §4，v1 仅 interp 后端）──
 
-/// 已解析的 HTTP 请求（方法 / 路径 / query / body）
+/// 已解析的 HTTP 请求（方法 / 路径 / query / body / 请求头）
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
     pub body: String,
+    /// RFC-0010：保序、保留重复，名字保留原始大小写（仅 trim 首尾空白）
+    pub headers: Vec<(String, String)>,
 }
 
-/// 最小 HTTP 解析：request line + 头（只取 Content-Length）+ body。
+/// 最小 HTTP 解析：request line + 全部请求头（Content-Length 用于读 body）+ body。
 /// 连接关闭 / 截断 → None（跳过该连接）
 fn read_http_request(stream: &mut std::net::TcpStream) -> Option<HttpRequest> {
     use std::io::{BufRead, Read};
@@ -3138,6 +3358,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<HttpRequest> {
     let method = parts.next()?.to_uppercase();
     let target = parts.next()?.to_string();
     let mut content_length = 0usize;
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -3148,8 +3369,12 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<HttpRequest> {
             break;
         }
         if let Some((k, v)) = t.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+            let name = k.trim();
+            let value = v.trim();
+            // RFC-0010：收集全部头（保序、保留重复）；按 HTTP 原文取值，不做 URL 解码
+            headers.push((name.to_string(), value.to_string()));
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().unwrap_or(0);
             }
         }
     }
@@ -3175,10 +3400,12 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<HttpRequest> {
         path,
         query,
         body: String::from_utf8_lossy(&body).to_string(),
+        headers,
     })
 }
 
-/// 路由匹配：模式段 `:name` 捕获路径段；段数不等或字面段不符 → None
+/// 路由匹配：模式段 `:name` 捕获整段，`:name:suffix` 捕获去掉字面后缀的前缀
+/// （RFC-0011）；段数不等、字面段不符、后缀不匹配或捕获前缀为空 → None
 fn match_route(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
     let ps: Vec<&str> = pattern.split('/').collect();
     let vs: Vec<&str> = path.split('/').collect();
@@ -3187,8 +3414,16 @@ fn match_route(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
     }
     let mut caps = Vec::new();
     for (p, v) in ps.iter().zip(&vs) {
-        if let Some(name) = p.strip_prefix(':') {
-            caps.push((name.to_string(), url_decode(v)));
+        if let Some((name, suffix)) = dyad_syntax::parse_route_segment(p) {
+            // 先解码整段再按字面后缀切分（RFC-0011 §7-3）：`%3A` 等编码可与后缀字面量匹配
+            let decoded = url_decode(v);
+            let Some(prefix) = decoded.strip_suffix(suffix) else {
+                return None;
+            };
+            if prefix.is_empty() {
+                return None;
+            }
+            caps.push((name.to_string(), prefix.to_string()));
         } else if p != v {
             return None;
         }
@@ -3569,6 +3804,9 @@ pub fn fs_io(op: &str, path: &str, content: Option<&str>) -> Result<Value, Strin
             .map(|_| Value::Unit)
             .map_err(|e| format!("fs.remove_all 失败 {path}：{e}"))
         }
+        "size" => std::fs::metadata(path)
+            .map(|m| Value::Int(m.len() as i64))
+            .map_err(|e| format!("fs.size 失败 {path}：{e}")),
         "list" => {
             let entries =
                 std::fs::read_dir(path).map_err(|e| format!("fs.list 失败 {path}：{e}"))?;
@@ -3908,38 +4146,42 @@ fn quote_into(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// HTTP 响应值预处理：struct → Map（递归，含 List / Option / 字段内嵌套 struct），
-/// 其余值原样透传。pub 导出供 vm 复用（vm http server 未实现，暂 interp 专用）。
-/// 字段序：HashMap 无序 → 转 BTreeMap 后按字段名称序输出（诚实标注，非声明序）。
-pub fn struct_to_json_map(v: &Value) -> Result<Value, String> {
+/// HTTP 边界专用递归转换（RFC-0012）：把任意值转为 json_stringify 可接受的 JSON 值。
+/// struct / Map → 对象（字段名称序 BTreeMap）；List 递归；Option 保留（None → null）；
+/// 用户 enum 与其它不可表达值 → Display 字符串，避免整棵回落。
+/// pub 导出供 vm 复用（vm http server 未实现，暂 interp 专用）。
+pub fn error_to_json(v: &Value) -> Value {
     match v {
         Value::Struct(_, fields) => {
             let mut m = std::collections::BTreeMap::new();
             for (k, val) in fields.borrow().iter() {
-                m.insert(k.clone(), struct_to_json_map(val)?);
+                m.insert(k.clone(), error_to_json(val));
             }
-            Ok(Value::Map(Rc::new(RefCell::new(m))))
+            Value::Map(Rc::new(RefCell::new(m)))
         }
-        Value::List(items) => {
-            let mut out = Vec::with_capacity(items.borrow().len());
-            for it in items.borrow().iter() {
-                out.push(struct_to_json_map(it)?);
+        Value::List(items) => Value::List(Rc::new(RefCell::new(
+            items.borrow().iter().map(error_to_json).collect(),
+        ))),
+        Value::Map(m) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, val) in m.borrow().iter() {
+                out.insert(k.clone(), error_to_json(val));
             }
-            Ok(Value::List(Rc::new(RefCell::new(out))))
+            Value::Map(Rc::new(RefCell::new(out)))
         }
         Value::EnumVariant {
             enum_name,
             variant,
             payload,
-        } if enum_name == "Option" => Ok(Value::EnumVariant {
-            enum_name: enum_name.clone(),
-            variant: variant.clone(),
-            payload: payload
-                .iter()
-                .map(struct_to_json_map)
-                .collect::<Result<_, _>>()?,
-        }),
-        _ => Ok(v.clone()),
+        } if enum_name == "Option" => match (variant.as_str(), payload.len()) {
+            ("None", 0) => v.clone(),
+            ("Some", 1) => error_to_json(&payload[0]),
+            // 畸形 Option（理论上不会出现）→ Display 字符串
+            _ => Value::Str(display(v)),
+        },
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Str(_) => v.clone(),
+        // 用户 enum / Duration / Tuple / Unit / Task / 闭包等 → Display 字符串
+        _ => Value::Str(display(v)),
     }
 }
 
@@ -3957,6 +4199,7 @@ fn std_class_of(v: &Value) -> Option<&'static str> {
         Value::MutexGuard(_) => Some("MutexGuard"),
         Value::HttpServer(_) => Some("Server"),
         Value::HttpResponse(_) => Some("Response"),
+        Value::Headers(_) => Some("Headers"),
         _ => None,
     }
 }
@@ -4127,6 +4370,69 @@ pub fn require_args(
         )));
     }
     Ok(())
+}
+
+/// 构造 enum 变体值：位置形态校验实参个数；命名形态按字段名重排（RFC-0007）。
+/// 独立成函数以避免放大 `eval_call_path` 的栈帧（fib 等深递归场景）。
+fn make_enum_variant(
+    enum_name: &str,
+    variant: &str,
+    arity: usize,
+    fields: &[String],
+    pos: Vec<Value>,
+    named: Vec<(String, Value)>,
+) -> Result<Value, Flow> {
+    if fields.is_empty() {
+        require_args(variant, &pos, &named, arity)?;
+        return Ok(Value::EnumVariant {
+            enum_name: enum_name.to_string(),
+            variant: variant.to_string(),
+            payload: pos,
+        });
+    }
+    let payload =
+        require_named_variant_args(&format!("{enum_name}.{variant}"), &pos, &named, fields)?;
+    Ok(Value::EnumVariant {
+        enum_name: enum_name.to_string(),
+        variant: variant.to_string(),
+        payload,
+    })
+}
+
+/// RFC-0007：命名载荷变体构造，按字段声明序重排为位置载荷
+fn require_named_variant_args(
+    full: &str,
+    pos: &[Value],
+    named: &[(String, Value)],
+    fields: &[String],
+) -> Result<Vec<Value>, Flow> {
+    if !pos.is_empty() {
+        return Err(Flow::Panic(format!(
+            "变体 {full} 使用命名字段，构造请写字段名"
+        )));
+    }
+    let mut slots: Vec<Option<Value>> = vec![None; fields.len()];
+    for (name, v) in named {
+        match fields.iter().position(|f| f == name) {
+            Some(i) => {
+                if slots[i].is_some() {
+                    return Err(Flow::Panic(format!("变体 {full} 字段 {name} 重复赋值")));
+                }
+                slots[i] = Some(v.clone());
+            }
+            None => {
+                return Err(Flow::Panic(format!("变体 {full} 没有字段 {name}")));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(fields.len());
+    for (i, f) in fields.iter().enumerate() {
+        match slots[i].take() {
+            Some(v) => out.push(v),
+            None => return Err(Flow::Panic(format!("变体 {full} 缺少字段 {f}"))),
+        }
+    }
+    Ok(out)
 }
 
 /// `*` 任意串、`?` 单字符 的文件名通配

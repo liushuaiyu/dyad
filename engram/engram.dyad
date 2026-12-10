@@ -19,6 +19,13 @@ use episodic.{EpisodicLog, ep_open, ep_commit_turn, ep_query, ep_vector}
 
 use api.{Context, Role}
 
+# 形态二入口纳入包编译与测试范围（T-DM1-11）：未导入的模块不会被 dyad check/test 加载。
+# 模块文件命名为 httpd 而非 http：http 是内建前缀（modules v0 NON_LOCAL），同名本地模块不可导入
+use httpd.{HttpState, http_state, http_serve, http_bind_ok}
+
+# 性能基准模块（T-DM1-12）：同样纳入包编译范围
+use perf.{PerfStats, PerfBundle, perf_run}
+
 fn test_entry_cross_file_imports():
     # 跨文件导入可用性冒烟：等价于依赖方向可编译性验证（T-DM1-01 验收）
     let mid = MemoryId(prefix: 1, layer: 3, seq: 9)
@@ -28,7 +35,7 @@ fn test_entry_cross_file_imports():
         case CapacityExceeded() => assert(false)
         case InvalidQuery(msg) => assert_eq(msg, "unreachable")
         case Storage(path) => assert_eq(path, "unreachable")
-        case EmbedderMismatch(expected, actual) => assert_eq(expected, -1)
+        case EmbedderMismatch(expected: expected, actual: actual) => assert_eq(expected, -1)
 
 fn test_storage_wired_in():
     # storage 模块并入程序的可编译性冒烟（T-DM1-02）
@@ -75,7 +82,7 @@ fn test_calibrate_wired_in():
 
 fn test_tc23_fingerprint_mismatch_with_embedder():
     # TC-23 联验：dim=64 段（段头指纹由 embedder 派发函数供给）+ dim=128 嵌入器启动
-    # → EmbedderMismatch(64, 128)，recall 被拒
+    # → EmbedderMismatch(expected: 64, actual: 128)，recall 被拒
     let e64 = expect_embedder(64)
     let e128 = expect_embedder(128)
     let meta = SegmentMeta(format: 1, embedder_id: id(e64), embedder_dim: dim(e64), calibration: default_calibration(), max_seq: 0)
@@ -88,7 +95,7 @@ fn test_tc23_fingerprint_mismatch_with_embedder():
     # 换 128 维嵌入器：指纹不符，召回被拒
     match verify_fingerprint(meta, id(e128), dim(e128)):
         case Ok(_) => assert(false)
-        case Err(EmbedderMismatch(expected, actual)):
+        case Err(EmbedderMismatch(expected: expected, actual: actual)):
             assert_eq(expected, 64)
             assert_eq(actual, 128)
         case Err(_) => assert(false)

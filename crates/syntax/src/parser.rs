@@ -307,7 +307,9 @@ impl Parser {
     fn parse_use(&mut self, doc: Vec<String>) -> Result<UseDecl, ParseError> {
         let sp = self.span_here();
         self.expect(Tk::Use)?;
-        if self.at(Tk::Dot) && self.peek2_kind() == Tk::Slash {
+        // `use ./x`：显式相对导入（rel=true 保留信息，本地文件模块优先于内建前缀）
+        let rel = self.at(Tk::Dot) && self.peek2_kind() == Tk::Slash;
+        if rel {
             self.bump(); // Dot
             self.bump(); // Slash
         }
@@ -350,6 +352,7 @@ impl Parser {
             doc,
             span: sp,
             is_py,
+            rel,
             path,
             alias,
             selective,
@@ -360,31 +363,44 @@ impl Parser {
         let sp = self.span_here();
         self.expect(Tk::Struct)?;
         let name = self.expect(Tk::Ident)?.text;
-        self.expect(Tk::Colon)?;
-        let fields = self.indented_block(|p| {
-            let fdoc = p.collect_docs();
-            let fsp = p.span_here();
-            let fname = p.expect(Tk::Ident)?.text;
-            p.expect(Tk::Colon)?;
-            let ty = p.parse_type()?;
-            let mut constraints = Vec::new();
-            while p.eat(Tk::Must) {
-                constraints.push(p.parse_constraint()?);
+        // RFC-0008：类型参数（镜像 enum/fn），如 `struct Box[T]:`
+        let type_params = self.parse_type_params()?;
+        // 无冒号形态 = 空 struct（unit struct），如 `struct Marker`
+        let fields = if self.eat(Tk::Colon) {
+            self.indented_block(|p| {
+                let fdoc = p.collect_docs();
+                let fsp = p.span_here();
+                let fname = p.expect(Tk::Ident)?.text;
+                p.expect(Tk::Colon)?;
+                let ty = p.parse_type()?;
+                let mut constraints = Vec::new();
+                while p.eat(Tk::Must) {
+                    constraints.push(p.parse_constraint()?);
+                }
+                p.end_of_stmt(false)?;
+                Ok(Field {
+                    doc: fdoc,
+                    name: fname,
+                    ty,
+                    constraints,
+                    span: fsp,
+                })
+            })?
+        } else {
+            // `struct Marker` 后必须是行尾（避免吞掉后续声明）
+            if !matches!(self.peek().kind, Tk::Newline | Tk::Dedent | Tk::Eof) {
+                return Err(self.err_here(
+                    "空 struct 声明应为 `struct 名称`（无冒号）；带字段请写 `struct 名称:`",
+                ));
             }
-            p.end_of_stmt(false)?;
-            Ok(Field {
-                doc: fdoc,
-                name: fname,
-                ty,
-                constraints,
-                span: fsp,
-            })
-        })?;
+            Vec::new()
+        };
         Ok(StructDef {
             doc,
             span: sp,
             is_pub: s_pub,
             name,
+            type_params,
             fields,
         })
     }
@@ -416,18 +432,42 @@ impl Parser {
             let vdoc = p.collect_docs();
             let vsp = p.span_here();
             let vname = p.expect(Tk::Ident)?.text;
-            let payload = if p.eat(Tk::LParen) {
-                let ts = p.parse_type_list()?;
-                p.expect(Tk::RParen)?;
-                ts
+            let (payload, fields) = if p.eat(Tk::LParen) {
+                if p.eat(Tk::RParen) {
+                    (Vec::new(), Vec::new())
+                } else if p.at(Tk::Ident) && p.at2(Tk::Colon) {
+                    // RFC-0007 命名载荷：V(limit: Int, got: Int)
+                    let mut fields = Vec::new();
+                    loop {
+                        let fsp = p.span_here();
+                        let fname = p.expect(Tk::Ident)?.text;
+                        p.expect(Tk::Colon)?;
+                        let fty = p.parse_type()?;
+                        fields.push(VariantField {
+                            name: fname,
+                            span: fsp,
+                            ty: fty,
+                        });
+                        if !p.eat(Tk::Comma) {
+                            p.expect(Tk::RParen)?;
+                            break;
+                        }
+                    }
+                    (Vec::new(), fields)
+                } else {
+                    let ts = p.parse_type_list()?;
+                    p.expect(Tk::RParen)?;
+                    (ts, Vec::new())
+                }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             p.end_of_stmt(false)?;
             Ok(Variant {
                 name: vname,
                 span: vsp,
                 payload,
+                fields,
                 doc: vdoc,
             })
         })?;
@@ -856,23 +896,47 @@ impl Parser {
                         self.bump();
                         path.push(self.expect(Tk::Ident)?.text);
                     }
+                    let mut named = None;
                     let payloads = if self.eat(Tk::LParen) {
-                        let mut ps = Vec::new();
-                        loop {
-                            if self.eat(Tk::RParen) {
-                                break;
+                        if self.eat(Tk::RParen) {
+                            Some(Vec::new())
+                        } else if self.at(Tk::Ident) && self.at2(Tk::Colon) {
+                            // RFC-0007 命名载荷模式：V(limit: n, got: g)
+                            let mut ns = Vec::new();
+                            loop {
+                                let fname = self.expect(Tk::Ident)?.text;
+                                self.expect(Tk::Colon)?;
+                                let fp = self.parse_pattern(true)?;
+                                ns.push((fname, fp));
+                                if !self.eat(Tk::Comma) {
+                                    self.expect(Tk::RParen)?;
+                                    break;
+                                }
                             }
-                            ps.push(self.parse_pattern(true)?);
-                            if !self.eat(Tk::Comma) {
-                                self.expect(Tk::RParen)?;
-                                break;
+                            named = Some(ns);
+                            None
+                        } else {
+                            let mut ps = Vec::new();
+                            loop {
+                                if self.eat(Tk::RParen) {
+                                    break;
+                                }
+                                ps.push(self.parse_pattern(true)?);
+                                if !self.eat(Tk::Comma) {
+                                    self.expect(Tk::RParen)?;
+                                    break;
+                                }
                             }
+                            Some(ps)
                         }
-                        Some(ps)
                     } else {
                         None
                     };
-                    Ok(Pattern::Variant { path, payloads })
+                    Ok(Pattern::Variant {
+                        path,
+                        payloads,
+                        named,
+                    })
                 } else {
                     match text.as_str() {
                         "_" => Ok(Pattern::Wildcard),
@@ -1063,11 +1127,34 @@ impl Parser {
                     self.expect(Tk::RParen)?;
                     e = Expr::Call {
                         callee: Box::new(e),
+                        type_args: Vec::new(),
                         args,
                         span: sp,
                     };
                 }
                 Tk::LBracket => {
+                    // `Name[T, ...](args)`：显式类型实参调用（如 `Channel[Int](1)`）。
+                    // 仅当左值为单段名字、`[...]` 可按类型解析且紧跟 `(` 时启用；
+                    // 否则回退为下标表达式（xs[i]），不改变既有语义。
+                    if matches!(&e, Expr::Path { segs, .. } if segs.len() == 1) {
+                        let save = self.pos;
+                        self.bump(); // '['
+                        if let Ok(ts) = self.parse_type_list() {
+                            if !ts.is_empty() && self.eat(Tk::RBracket) && self.at(Tk::LParen) {
+                                self.bump();
+                                let args = self.parse_args()?;
+                                self.expect(Tk::RParen)?;
+                                e = Expr::Call {
+                                    callee: Box::new(e),
+                                    type_args: ts,
+                                    args,
+                                    span: sp,
+                                };
+                                continue;
+                            }
+                        }
+                        self.pos = save; // 还原：按普通下标解析
+                    }
                     self.bump();
                     let idx = self.parse_expr()?;
                     self.expect(Tk::RBracket)?;
@@ -1191,6 +1278,8 @@ impl Parser {
                     span: sp,
                 })
             }
+            // RFC-0009：Map 字面量 `{"k": v, ...}`（表达式起始位置的 `{` 此后不再报错）
+            Tk::LBrace => self.parse_map_literal(),
             Tk::Fn => self.parse_closure(),
             Tk::Match => self.parse_match(),
             Tk::Spawn => {
@@ -1280,6 +1369,52 @@ impl Parser {
             }
         }
         Ok(args)
+    }
+
+    /// Map 字面量（RFC-0009）：`{}` 或 `{"key": value, ...}`。
+    /// v1 键仅字符串字面量（不允许插值/计算键）；重复键保留源序，运行期后写覆盖。
+    /// 括号内换行已被词法抑制（depth > 0），故支持多行布局。
+    fn parse_map_literal(&mut self) -> Result<Expr, ParseError> {
+        let sp = self.span_here();
+        self.expect(Tk::LBrace)?;
+        let mut entries = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.eat(Tk::RBrace) {
+                break;
+            }
+            let key_tok = self.peek().clone();
+            if key_tok.kind != Tk::Str {
+                return Err(
+                    self.err_code("D0006", "Map 字面量的键必须是字符串字面量，如 {\"a\": 1}")
+                );
+            }
+            self.bump();
+            let mut key = String::new();
+            for p in self.split_interp(&key_tok.text)? {
+                match p {
+                    StrPart::Lit(s) => key.push_str(&s),
+                    StrPart::Interp(_) => {
+                        return Err(ParseError {
+                            code: "D0006",
+                            line: key_tok.line,
+                            col: key_tok.col,
+                            msg: "Map 字面量的键不支持插值：先计算字符串再使用 m[key] = value"
+                                .into(),
+                        });
+                    }
+                }
+            }
+            self.expect(Tk::Colon)?;
+            let value = self.parse_expr()?;
+            entries.push((key, value));
+            if self.eat(Tk::Comma) {
+                continue; // 允许尾随逗号
+            }
+            self.expect(Tk::RBrace)?;
+            break;
+        }
+        Ok(Expr::Map { entries, span: sp })
     }
 
     /// match 表达式（规格 §7.4）

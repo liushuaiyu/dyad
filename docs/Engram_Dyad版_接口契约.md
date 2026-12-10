@@ -62,8 +62,8 @@ enum MemoryError {
     InvalidQuery(String),                  // 参数非法/权限拒绝/同源校验失败，载荷含 user_id 或 MemoryId 之一
     Storage(String),                       // 磁盘层失败，载荷含路径与动作
     CorruptedRecord(Int),                  // Int = 段内行号（原 u64 段内偏移的 Dyad 形态）
-    EmbedderMismatch(Int, Int),            // (expected, actual)：段头指纹维度 vs 当前 Embedder dim
-}                                          // Dyad enum 仅支持元组载荷（engram/error.dyad 实测），命名字段形态不可用
+    EmbedderMismatch(expected: Int, actual: Int),  // 段头指纹维度 vs 当前 Embedder dim
+}                                          // RFC-0007 命名字段载荷（2026-12-10 回改，构造 `EmbedderMismatch(expected: .., actual: ..)`）
 ```
 
 ### 2.4 类型级约束（引用 Engram 03 §2.1，仅列 Dyad 差异与补充）
@@ -72,7 +72,7 @@ enum MemoryError {
 |---|---|---|
 | `MemoryLayer` | SRS §5.1 | 5 个变体与 `MemoryId.layer` 1~5 一一对应；`layers` 列表为空视为全部层 |
 | `Role` | SRS §5.1（User/Assistant） | 仅由 commit_turn 写入，外部不可指定 |
-| `MemoryError` | 本文 §2.3 | `CorruptedRecord` 载荷为 JSONL 段内行号；`EmbedderMismatch.expected` 为段头维度 |
+| `MemoryError` | 本文 §2.3 | `CorruptedRecord` 载荷为 JSONL 段内行号；`EmbedderMismatch` 为命名字段 `expected`（段头维度）/`actual`（当前 dim） |
 | `Context` / `ContextOwned` | SRS §5.1 | `now` 由调用方提供（Unix 毫秒），内核不自取时钟；Dyad 无借用，形态层跨线程投递统一用 Owned 版本 |
 | `RetrievalQuery` | SRS §6.3 | `top_k` 上限 100（must）；`min_similarity` 须与当前嵌入器配对（来源 calibrate 或上层覆盖） |
 | `RetrievalHit` | SRS §6.3 | `embedding` 恒可取（INV-3）；`is_critical` 仅 L3 Fact 命中可能为 true；`recall_token` 由内核填充，调用方只读 |
@@ -207,3 +207,4 @@ fn calibrate(e: Embedder) -> Float      // 建议召回阈值；placeholder-v1 �
 | 2026-12-09 | T-DM1-01 落地修正：EmbedderMismatch 改元组载荷（Dyad enum 无命名字段载荷）；RecallReceipt 改留存向量副本（query_embedding_hash→query_embedding）；Float 字段暂不加 must range（支持未验证，校验走写入路径，T-DM2-02 回填） | engram/error.dyad、engram/api.dyad 编译实测 |
 | 2026-12-09 | T-DM1-02 落地修正：§3 写路径 `Result[Unit, MemoryError]` 全部改 `Result[Bool, MemoryError]`（7 处：clear_user/end_session/pin/rollback/rollback_experience/upsert_relation/delete_relation；`Ok` 返回 true） | Dyad 无法字面构造 Unit 值（`()` 是空元组类型），且 `Ok(())` 的 E 推断缺陷（得 `Result[(), ?]`，注解绑定无效）；engram/storage.dyad 实测定案 |
 | 2026-12-10 | C14 批回写：§3 上述 7 处写路径恢复 `Result[Unit, MemoryError]`（撤销上一行绕行）；engram 内部写路径同步（storage append_* 家族/verify_fingerprint、working wm_put 改 `Ok(())`） | Dyad C14 批落地：`()` 即 Unit 字面量，`Ok(())` 在 `Result[Unit, E]` 注解下 E 可推断（2026-12-09，全量测试绿）；engram 48/48 双后端回归通过 |
+| 2026-12-10 | 最新能力回改批：§2.3 `EmbedderMismatch` 改 RFC-0007 命名字段 `EmbedderMismatch(expected:, actual:)`；鉴权改 RFC-0010 `Headers` 形参（`Authorization: Bearer <token>` 优先，query token 兼容）；路由改 RFC-0011 段内后缀 `/v1/memories/:id:pin` 等；错误体改 RFC-0012 递归 JSON `{"error": <value>}` | Dyad RFC-0007/0010/0011/0012 与 Map 字面量/Channel 类型实参/try_send 均落地；engram 65/65 双后端绿 |

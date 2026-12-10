@@ -170,7 +170,7 @@ fn test_builtin_token_counter_rules():
     assert_eq(builtin_token_counter("  "), 0)
 
 fn test_tc01_cache_hit_32_turns():
-    # TC-01：32 轮满载 → 第 2 次同上下文命中；mono_ms 差值 < 1 ms；返回条数 1
+    # TC-01：32 轮满载 → 第 2 次同上下文命中；mono_us 差值 < 1 ms；返回条数 1
     let wm = wm_new("alice", 1)
     let mut i = 0
     for j in 0..32:
@@ -183,10 +183,10 @@ fn test_tc01_cache_hit_32_turns():
     match wm_hit(wm, query):
         case Some(e):
             assert_eq(e.norm_key, "第7轮对话：部署方案要点7")
-            let t0 = time.mono_ms()
+            let t0 = time.mono_us()
             let _ = wm_hit(wm, query)
-            let t1 = time.mono_ms()
-            assert(t1 - t0 < 1)
+            let t1 = time.mono_us()
+            assert(t1 - t0 < 1000)
         case None() => assert(false)
     # 未命中 → None；"返回条数 1" = 命中恰返回单条
     match wm_hit(wm, "不存在的内容"):

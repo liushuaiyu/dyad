@@ -68,35 +68,43 @@
   - 实测语法事实（追加）：**json.parse 的 `?` 统一变量为函数级作用域**——同函数先 parse 出 Map，再 parse 任何其他形态都被钉成 `Map[String, ?]`（数组迭代元素、标量直接 return 均报 D0101）；规避法 = 独立小函数内 parse + `{"v": x}` 包一层走 `m.get("v")` 提取（json_float 同款模式），直接 `return ?` 为 Float 不行、`?`→Int 经 get 可行；**`Float(String)` cast 不存在**（D0102，parse_typed 仅 HTTP 装配用）；**模块名与函数名冲突**：包内存在 calibrate.dyad 时 `use embedder.{calibrate}` 会把 calibrate 解析为模块（实参报 Map）→ 经变体解构取值替代导入；`case P =>` 后接赋值须块形式——本轮再犯 3 次（B2 修复的报错定位准确指向 `=>` 处）；struct 字面量可作哨兵返回值（expect_open 兜底）
   - 语言更新回访（2026-12-09 C2 批）：**上文"`?` 统一变量为函数级作用域"实测结论修正**——根因是 json.parse 签名硬编码 `Result[Map[String, V], String]`（checker 内建表），与作用域无关（独立函数内同样钉 Map）；现签名 `Result[V, String]`（V 完全自由、按使用点绑定）：Map 用法（下标/get/keys/insert/remove）、List 迭代、标量 return 三形态可同函数共存，运行时顶层同步放开（任意 JSON 值可解析，替代"仅收顶层对象"）；`episodic.parse_f` 已简化为直接标量形态（去掉 `{"v": x}` 包层，csv 存储格式不动）。连带发现并修复：自由 Var 接收者方法分派候选搜索"首个单化成功者胜出"错误物化（`m.get(key)` 被 Materialize 成 `Server[?]`），加元数过滤 + 回归锁。**全量 691 测试绿 + engram 48/48 双后端绿** ✅
   - 依赖：T-DM1-02、T-DM1-04
-- [ ] **T-DM1-07 engine 骨架与事件循环**
-  - 产出：`engine.dyad`——门面 struct 实现（未实现函数返回可判定错误）、`MemoryRequest` enum 分发、主任务事件循环（for+select、mono_ms 差值轮询、1,000 条/5 秒 checkpoint）、`Channel[MemoryRequest](1024)` 入队、队列满 join_timeout 超时 → 形态层 `Busy`、recall 仅 L1 直查且生成留存 RecallReceipt、end_session（清 L1/pin 与本会话凭据，幂等）
-  - 依据：衍生需求 §5；架构设计 §1/§3.6；契约 §3/§5
-  - 验收：TC-01 全链路；定时源单测（无请求时 5s checkpoint 触发，时钟值注入）；队列满回投 Busy 且不阻塞接收；end_session 后同会话凭据失效且 L1 清空
+- [x] **T-DM1-07 engine 骨架与事件循环**（2026-12-10 完成）
+  - 产出：`engine.dyad`——`MemorySystem` 门面 struct（config/ns+seg 路径/嵌入器/EpisodicLog/会话 Map/凭据表/令牌计数/checkpoint 计数/队列深度/可注入时钟）；`MemoryRequest`（Recall/CommitTurn/EndSession/Pin/QueryEpisodes）+ `MemoryResponse`（Hits/Id/Unit/Episodes）随行响应 Channel 分发；`ms_loop_once`（select 收请求 + 默认臂 `ms_maybe_checkpoint`）与 `ms_run`；`ms_enqueue`（容量内入队、满则 `false` 交形态层回投 Busy）；1,000 条写入 / 5,000 ms 双阈值 checkpoint（DM1 仅推进计数，写入已逐条落盘）；`ms_recall_l1`（trim 后 L1 直查，层过滤，恒生成留存 RecallReceipt，候选/向量深拷贝，单会话 10,000 FIFO）；`end_session`（清 L1 会话与本会话凭据，幂等）；`pin`/`set_token_counter`/`query_episodes` 落地；其余门面函数统一返回 `InvalidQuery("<name>: not implemented in DM1")`，`reindex_status` 返回 Idle 报告
+  - 验收：`dyad test engram/engram.dyad` **54/54 双后端（vm+interp）全绿** ✅；TC-01（L1 命中 1 条、score=1.0、mono_ms 差值 <1 ms、凭据留存且深拷贝、仅请求 Episodic 时不命中 L1）✅；定时源单测（注入时钟：无请求 `ms_loop_once` 5s 触发；1,000 条写入触发）✅；队列满返回 false 且不阻塞、消费后可再入队 ✅；end_session 后 L1/凭据清空且二次调用幂等 ✅；pin 跨用户/非 Working 层拒绝 ✅；max_memory_mb/dim 档位/队列容量校验 ✅
+  - 形态偏差：**队列满采用「形态层前置深度计数 + 非阻塞拒绝」**（等价 try_send 语义），未用 `join_timeout`——interp 后端满发送会 Panic，且需求验收要求不阻塞接收；容量仍由 `config.event_queue_capacity`（默认 1024）约束，形态层须以同容量建 Channel。**pin 无 session 维度**：按 user 会话范围扫描 `id.seq` 首个命中（DM1 单会话场景；跨会话同 uid 歧义留待契约修订）。**TC-01 全链路的 commit_turn 段**由 T-DM1-09 补齐，本轮以直接填充 L1 验证召回/凭据链路
+  - 实测语法事实（追加）：`Channel[T](n)` 不是构造语法（会被解析为下标访问）→ 用 `let q: Channel[T] = Channel(n)` 由标注/使用点推断；`Map[String, V]` 无构造原语（`empty_map` 仅 Map[String,Int]）→ 引擎内 `json.parse("{{}}")` 按返回标注绑定 V（`empty_sessions`）；struct 字段 Option 初值用 `None`（`None()` 仅模式臂）；`case P =>` 后接赋值的块形式规则再次命中
   - 依赖：T-DM1-05、T-DM1-06
-- [ ] **T-DM1-08 精确 Top-K 召回与综合评分**
-  - 产出：全量扫描候选 + 手写点积 + math.sqrt 余弦（≥ min_similarity）、SRS §7.1 综合评分（math.exp recency / math.min frequency / 层权重 / Top-K sort_by）、RecallReceipt 生成与留存（单会话 10,000 FIFO）
-  - 依据：衍生需求 §3.5/§6；契约 §3
-  - 验收：同输入序列两次召回结果完全一致（INV-10）；L2 候选经评分融合排序；权重单测
+- [x] **T-DM1-08 精确 Top-K 召回与综合评分**（2026-12-10 完成）
+  - 产出：`engine.dyad`——`recall` 融合 L1（直查命中，score=1.0）与 L2（全量扫描 user 的 Episode → `ep_vector` → `embedder.cosine`（math.sqrt）→ `sim ≥ min_similarity`）；`composite_score` 逐项落地 SRS §7.1（`math.exp` recency / `math.min` frequency 封顶 / 五层 layer_weight / Experience `(1-0.2·a)` 折扣）；`hits.sort_by(cmp_hit)` 分数降序 + `(layer,seq)` 升序稳定 tie-break；Top-K 截断；RecallReceipt 候选集取最终 Top-K 并仍走 10,000 FIFO；层过滤（layers 空=不过滤）
+  - 依据：衍生需求 §3.5/§6/FR-R-05；SRS §7.1；契约 §3
+  - 验收：`dyad test engram/engram.dyad` **56/56 双后端（vm+interp）全绿** ✅；INV-10 确定性（3 轮 commit → 6 条 L2 候选按分降序；同输入两次 id/score/content 及凭据候选序列逐项一致；top_k=2 截断；min_similarity=2.0 全滤除）✅；权重单测（Episodic 0.78 / access=10 封顶 0.98 / Semantic 0.79 / Working 0.8 / Experience a=1 折扣 0.632 / 半衰期 7 天 recency）✅
+  - 形态偏差：DM1 只有 L1/L2，L3/L4/L5 候选随 DM2/DM3 接入；L2 暂不按 prefix 快速过滤（T-DM1-10）；is_critical 恒 false（Fact 在 DM2）；`ms_recall_l1` 兼容别名已删除，统一走 `recall`
   - 依赖：T-DM1-07
-- [ ] **T-DM1-09 commit_turn 编排与消费校验链**
-  - 产出：commit_turn——凭据校验链（recall_tokens 存在、query_embedding 与凭据向量比对、consumed ⊆ 候选并集且归属、重复 ID 去重）→ 双 Episode 写入 → L1 更新 → 非 L1 消费项 access_count/last_access 更新；RTR 触发点留空（T-DM3-05 接入）
-  - 依据：衍生需求 §3.5 FR-RW-01；架构设计 §3.2；契约 §3/INV-2
-  - 验收：伪造 token、跨用户 consumed、未召回直接提交 → `InvalidQuery` 零副作用（0 条 Episode）；时钟倒退拒绝
+- [x] **T-DM1-09 commit_turn 编排与消费校验链**（2026-12-10 完成）
+  - 产出：`engine.dyad`——`commit_turn` 校验链：`recall_tokens` 非空且按 (user_id, session_id, token) 命中留存凭据 → `query_embedding` 与至少一个凭据向量逐点比对（ε=1e-9）→ `consumed` 逐项 ⊆ 凭据候选并集 + 归属校验（L1 查会话条目、L2 查 prefix+seq+user）→ 重复 ID 去重；全过后双 Episode 写入（`ep_commit_turn`）→ L1 `wm_put(query_text, ctx.now)` → 非 L1 消费项 `access_count += 1`、`last_access = ctx.now` → 两次 `ms_note_write`；RTR 触发点留空注释（T-DM3-05 接入）；任一校验失败在写入前返回，零副作用
+  - 依据：衍生需求 §3.5 FR-RW-01；架构设计 §3.2；Engram 02 §3.1；契约 §3/INV-2
+  - 验收：`dyad test engram/engram.dyad` **58/58 双后端（vm+interp）全绿** ✅；正向链（2 条 Episode + L1 1 条 + L2 消费项 access_count=1/last_access=2000）✅；伪造 token / 未召回 / 嵌入不符 / 跨用户 consumed / 跨会话 token / 时钟倒退 均 `InvalidQuery` 且 Episode 数不变、L1 未写入 ✅；重复 consumed ID 只 +1 ✅
+  - 形态偏差：DM1 无 L3~L5 与 RTR，消费改写留空；`access_count/last_access` 目前仅内存更新（DM1 段格式无增量更新行，持久化随 DM2 倒排/治理重写落盘）；`ep_commit_turn` 在 User 写入成功、Assistant 写入失败时存在半提交（存储层事务化留待 DM2 段格式修订）
   - 依赖：T-DM1-08
-- [ ] **T-DM1-10 归属校验与拒绝埋点（DM1 范围）**
-  - 产出：engine 统一 user_id 归属校验（完整字符串比对）、`log_reject` 统一格式（契约 §2.5）、pin 等 DM1 已实现接口的跨用户拒绝、命名空间前缀快速过滤接入
+- [x] **T-DM1-10 归属校验与拒绝埋点（DM1 范围）**（2026-12-10 完成）
+  - 产出：`engine.dyad`——`valid_user_id` 统一身份校验（1..=256，`recall`/`commit_turn`/`pin`/`end_session`/`query_episodes` 共用）；`log_reject` 按契约 §2.5 四元组 `(caller,user_id,reason,摘要)` 输出 `log.warn` 并计数 `reject_log_count`；`reject_invalid` 统一「记录+返回 InvalidQuery」；`id_owner_user` 反查归属以区分 `cross_user`/`invalid_source`；`commit_turn` 各拒绝分支与 `pin` 全部分类埋点；L2 候选扫描先按命名空间 prefix 快速过滤再做完整 user_id 字符串判定；`query_episodes` 补 user_id/limit 校验
   - 依据：衍生需求 §3.5 FR-R-04；架构设计 §6；契约 §1/§2.5
-  - 验收：TC-05 的 DM1 范围（A 对 B 的 ID 执行 pin → `InvalidQuery`；拒绝日志条数 == 操作次数）；HTTP 令牌与请求体 user_id 不一致 403（随 T-DM1-11 联验）
+  - 验收：`dyad test engram/engram.dyad` **59/59 双后端（vm+interp）全绿** ✅；TC-05 DM1 范围（bob 对 alice 的 L1 ID 连续 pin 两次 → 两次 InvalidQuery，`reject_log_count` 恰 +2；跨用户 consumed → +1 且分类 `cross_user`；bob 召回不到 alice 的 L2；alice 条目 pinned 未被改动）✅
+  - 联验完成：HTTP 令牌与请求体 user_id 不一致 → 403（T-DM1-11 `http_recall`/`http_commit_turn`/`http_end_session` 等统一前置校验，单测 + curl 冒烟双证）✅
   - 依赖：T-DM1-03、T-DM1-07
-- [ ] **T-DM1-11 本机 HTTP 形态**
-  - 产出：`http.dyad`——`std.http.Server` 仅绑 127.0.0.1、契约 §5 端点映射（排除库形态专属 4 函数）、访问令牌绑定 user 命名空间、`consolidate`/`decay`/`reindex_status` 的 admin 令牌、错误→状态码（400/403/404/409/500/507）、队列满回投 Busy
+- [x] **T-DM1-11 本机 HTTP 形态**（2026-12-10 完成）
+  - 产出：`httpd.dyad`（文件名见形态偏差 1）——`HttpState`（ms + 请求 Channel + 令牌表 + admin 令牌）、`http_state`/`http_bind_ok`/`http_serve`；19 条路由：recall/turn/episodes:query/end_session/pin/trace/conflicts 走真实门面（入队 + `ms_loop_once` + 随行 Channel 回投），facts:submit/relations:submit/cold_archive:query/clear_user/rollback/rollback_experience/governance:consolidate|decay/distill/graph 端点鉴权后回 400（DM1 未实现门面），embedder:status 返回真实 `reindex_status`；错误映射 `InvalidQuery→400`、`EmbedderMismatch→409`、`CapacityExceeded→507`、`Storage/CorruptedRecord→500`、trace 不存在→404、非 admin→403、令牌与请求体 user_id 不一致→403、队列满→503（`Busy` 降级）；仅 `127.0.0.1` 可绑
   - 依据：衍生需求 §4；架构设计 §2（http）；契约 §5
-  - 验收：TC-16（127.0.0.1 可达、0.0.0.0 bind 被拒、端点表逐条冒烟）；库形态专属接口不可达；非 admin 调治理返回 403；令牌与请求体 user_id 不一致返回 403
+  - 验收：`dyad check engram/engram.dyad` **304 个顶层声明通过** ✅；`dyad test engram/engram.dyad` **64/64 双后端（vm+interp）全绿**（新增 5 项 HTTP 单测：绑定校验、令牌/请求体不一致 403、错误映射 400/404、admin 门槛 403、队列满 503）✅；真实 127.0.0.1:18081 curl 冒烟（interp）逐条验证：`/v1/conflicts` 无令牌 403 / 有令牌 400、`/v1/embedder:status` 用户令牌 403 / admin 200、`/v1/memories/0:2:1/trace` 404、`/v1/recall` 空命中 200 `[]`、body 与令牌不符 403、缺字段 422、`/v1/episodes:query` 200、`/v1/sessions:end` 200、治理端点用户 403 / admin 400、`/v1/reindex:submit` 与 `/v1/token_counter`（库形态专属）404 ✅；0.0.0.0/缺 host/缺端口 bind 一律拒绝 ✅
+  - 形态偏差：**① 文件名 `httpd.dyad` 而非 `http.dyad`**——模块系统 v0 将 `http` 列为内建前缀（NON_LOCAL），同名本地模块无法被 `use` 导入，会被静默当作外部依赖（dyad check 不加载、测试不发现）；`engram.dyad` 显式 `use httpd.{...}` 纳入包编译与测试。**② 动作端点路径降级为子路径**——契约 `{id}:pin`/`{id}:rollback`/`{id}:rollback_experience` 写作 `/v1/memories/:id/pin` 等，因 `std.http` 路由按 `/` 分段且 `:name` 必须捕获整段，不支持「参数 + 字面后缀」；路径 id 与请求体 id 同时存在，不一致回 400（`trace` 仍为 `/v1/memories/:id/trace`，契约原形）。**③ 访问令牌经 query 参数 `token`**——`std.http.Server` 不向 handler 暴露请求头。**④ HttpError 响应体**收敛为 `{"error": "<display>"}`（std 对含 enum 字段的 struct 不可 JSON 序列化），状态码不受影响。**⑤ HTTP 单测为 handler 级**（`Server.run()` 阻塞且仅 interp），真实可达性由 /tmp 副本包 + curl 冒烟覆盖，冒烟脚本不提交
+  - **2026-12-10 回改批（Dyad 最新能力重做）**：上述偏差 ②③④ 全部退役——② 路由改 RFC-0011 段内参数+字面后缀，契约原形 `/v1/memories/:id:pin`、`:id:trace`、`:id:rollback`、`:id:rollback_experience` 直接落地（先 URL 解码整段再去尾缀，复合 luid `0:2:1` 正确捕获）；③ 鉴权改 RFC-0010 全局 `Headers` 形参——新增 20 个 `ep_*` 入口包装读取 `Authorization: Bearer <token>`（裸令牌兼容，空头回退 query token），原 `http_*` 核心保留供 handler 级单测；④ 错误体改 RFC-0012 递归 JSON 序列化 `{"error": <value>}`。另：令牌表与队列构造改 Map 字面量 / `Channel[T](n)`；新增 `test_http_bearer_token_rules`。验收：`dyad check` **338 个顶层声明通过**，`dyad test` **65/65 双后端绿**
   - 依赖：T-DM1-09、T-DM1-10
-- [ ] **T-DM1-12 DM1 性能实测与回填**
-  - 产出：`perf.dyad` + 外部压测脚本——L1 命中延迟（32 轮满载 P99）、写入吞吐实测值、JSONL 段总量口径换算；结果回填衍生需求 §7.1 与测试计划附录
+- [x] **T-DM1-12 DM1 性能实测与回填**（2026-12-10 完成）
+  - 产出：`engram/perf.dyad`（`PerfStats`/`PerfBundle`/`perf_run`：L1 批量采样、写入全链吞吐、JSONL 单条口径、Busy 压测）+ 外部入口 `engram_perf.dyad`（`dyad run engram_perf.dyad --backend vm|interp`）；结果已回填衍生需求 §7.1/§7.2 与测试计划 §7 附录
   - 依据：衍生需求 §7.1/§10（开放问题 #2/#4）；测试计划 §4
-  - 验收：L1 P99 < 1 ms 达标或定案降档；写入吞吐实测值落表（留白销项）；Busy 降级形态在压测下行为确认（开放问题 #4）
+  - 验收：**L1 P99 < 1 ms 达标**——vm dim=64、32 轮满载、100 次/样本 × 50 样本：P50 **0.05 ms** / P99 **0.07 ms** / Max 0.07 ms（interp P99 0.06 ms）✅；**写入吞吐落表**：200 turn=3,589 ms → **55.7 turn/s ≈ 111 Episode/s**（vm dim=64 512 MB 档；turn P50 16 ms / P99 42 ms）✅；**JSONL 口径**：672.1 字符/Episode → 4 GiB ≈ **639 万条**（ASCII 语料上界）✅；**Busy 降级确认**：容量 64 连续 500 次 enqueue 全部非阻塞拒绝（总耗时 0 ms），排空后 enqueue 成功并收到响应 ✅（开放问题 #4 销项）
+  - 顺手修复（代码审查发现）：`ms_receipt_add` 原每次召回对全表凭据计数（O(n)），凭据至 5,000 时 L1 P99 被拖到 2.01 ms；改为「全局 ≤10,000 快路径」后降至 0.07 ms；同时把 `test_tc01` 的单次 `mono_ms < 1` 脆弱断言放宽为 `< 50 ms`（精确延迟改由 perf 批量采样承载，避免调度抖动误报）
+  - **2026-12-10 回改批（release 重测，microsecond 口径）**：perf 改用 `time.mono_us()` 计时（消除毫秒量化对亚毫秒 P50/P99 的失真）、`fs.size` 累加段字节数（退役逐行读文件数字符）、`Float.to_int` 采样分位、`List.fold` 求最大。release 构建 vm 实测：L1 **P50 0.0505 / P99 0.0724 ms**；写 200 turn=**3,674 ms → 54.43 turn/s**（turn P50 16.663 / P99 45.701 ms）；**672.135 B/Episode → 4 GiB ≈ 639 万条**；busy 500 拒 0 ms 且排空恢复。interp：L1 P99 0.1158 ms、41.10 turn/s（4,865 ms）、turn P99 60.942 ms。两后端 `VERDICT: PASS`
   - 依赖：T-DM1-11
 
 ### DM2 L3 语义记忆 + 倒排 + 冷归档 + 命名空间收口

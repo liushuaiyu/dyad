@@ -10,10 +10,10 @@
 | 单元 | 单模块纯函数与数据结构 | 内联于 `engram/<mod>.dyad`（`fn test_xxx():`） | `dyad test engram/<file>.dyad` |
 | 集成 | 模块组合与不变量 | 包根 `engram/tests_*.dyad`（同目录才能 use 包内模块：Dyad use 不支持 `../`） | 同上 |
 | 验收 | SRS TC-* 条款 | 包根 `engram/tests_<主题>.dyad`（文件名对齐下表"测试位置"列） | 同上 |
-| 性能 | 衍生需求 §7.1 指标 | `engram/perf.dyad` + 外部压测脚本（time.mono_ms 计时，自研统计 P50/P99） | `dyad run engram/perf.dyad`，人工/CI 脚本核对 |
+| 性能 | 衍生需求 §7.1 指标 | `engram/perf.dyad` + 外部压测脚本（time.mono_us 计时，自研统计 P50/P99） | `dyad run engram_perf.dyad`，人工/CI 脚本核对 |
 | 形态 | HTTP/MCP/源码包 | `engram/tests_forms.dyad` + 脚本（curl / stdio 回环 / 宿主 import） | `dyad test` + 脚本断言 |
 
-命名约定：测试函数名 = `fn test_tc<编号>_<snake 描述>():`（**无参 fn**，发现规则=顶层 Item::Fn），与本文表格一一对应；一条 TC 拆多个子断言时函数名加后缀 `_a/_b`。断言用 `assert`/`assert_eq`；时钟值一律外部注入（now 由调用方提供），计时用 `time.mono_ms()` 差值。实测事实：`dyad test <包内任一文件>` 合并运行全包 test_ 函数（项目模式）；无载荷变体模式须带括号（`case CapacityExceeded()`），`None` 裸构造。
+命名约定：测试函数名 = `fn test_tc<编号>_<snake 描述>():`（**无参 fn**，发现规则=顶层 Item::Fn），与本文表格一一对应；一条 TC 拆多个子断言时函数名加后缀 `_a/_b`。断言用 `assert`/`assert_eq`；时钟值一律外部注入（now 由调用方提供），计时用 `time.mono_us()` 差值（`mono_ms` 仅用于事件循环/轮询等毫秒级判定）。实测事实：`dyad test <包内任一文件>` 合并运行全包 test_ 函数（项目模式）；无载荷变体模式须带括号（`case CapacityExceeded()`），`None` 裸构造。
 
 ## 2. 用例清单
 
@@ -82,7 +82,7 @@ INV-1/2/5/7/11 分别由 TC-05/32、TC-19、TC-36、TC-41、TC-09 覆盖，不�
 
 ## 4. 性能基准
 
-工具：`perf.dyad` + 外部压测脚本，time.mono_ms 自研统计 P50/P99；阈值在脚本层断言（CI 波动余量 ×1.2，超标即失败复核）。指标目标以衍生需求 §7.1 降档为准：
+工具：`perf.dyad` + 外部压测脚本，time.mono_us 自研统计 P50/P99；阈值在脚本层断言（CI 波动余量 ×1.2，超标即失败复核）。指标目标以衍生需求 §7.1 降档为准：
 
 | 指标 | 命令 | 规模 | 达标线 | 说明 |
 |---|---|---|---|---|
@@ -121,4 +121,9 @@ INV-1/2/5/7/11 分别由 TC-05/32、TC-19、TC-36、TC-41、TC-09 覆盖，不�
 
 | 日期 | 基准项 | 数值 | 结论 |
 |---|---|---|---|
-| — | — | — | — |
+| 2026-12-10 | L1 命中延迟（release vm，dim=64，32 轮满载，mono_us 计时，10×50 样本） | P50 0.0505 ms / P99 0.0724 ms | 达标（<1 ms）；同口径 interp P50 0.0514 / P99 0.1158 ms |
+| 2026-12-10 | 单条写入吞吐（release vm，dim=64，512 MB 档，recall+commit_turn 全链含 JSONL 双写） | 200 turn=3,674 ms → 54.43 turn/s ≈ 108.9 Episode/s；turn P50 16.663 ms / P99 45.701 ms | 实测回填衍生需求 §7.1；瓶颈为同步 fs.append（interp 41.10 turn/s，P99 60.942 ms） |
+| 2026-12-10 | JSONL 段总量口径（dim=64，ASCII 语料，fs.size 字节口径） | 672.135 B/Episode → 4 GiB ≈ 6,391,320 条 Episode | 回填衍生需求 §7.2 段总量换算（中文语料实际更大） |
+| 2026-12-10 | 队列满 Busy 降级（容量 64，真实填满底层 Channel + 500 次 try_send） | 500/500 拒绝，总耗时 0 ms；排空后 try_send 成功并收到响应 | 确认非阻塞可恢复且可回真判满（衍生需求 §5） |
+
+> 复现：`dyad run engram_perf.dyad --backend vm`（vm）/ `--backend interp`（interp）；基准实现 `engram/perf.dyad`，外部入口 `engram_perf.dyad`。

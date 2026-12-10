@@ -103,7 +103,19 @@ pub struct Vm {
 }
 
 impl Vm {
+    /// RFC-0007：把 enum 命名字段登记到 Display 元数据（vm/native/wasm 共用）
+    fn register_display_meta(prog: &CompiledProgram) {
+        for (enum_name, variants) in &prog.enums {
+            for (variant, _, fields) in variants {
+                if !fields.is_empty() {
+                    dyad_interp::register_enum_fields(enum_name, variant, fields);
+                }
+            }
+        }
+    }
+
     pub fn new(prog: Rc<CompiledProgram>) -> Self {
+        Self::register_display_meta(&prog);
         Vm {
             prog,
             stack: Vec::new(),
@@ -120,6 +132,7 @@ impl Vm {
 
     /// 带 .dyi 注册表构造（as[T]() 运行时类名解析）
     pub fn with_dyi(prog: Rc<CompiledProgram>, dyi: Rc<DyiRegistry>) -> Self {
+        Self::register_display_meta(&prog);
         Vm {
             prog,
             stack: Vec::new(),
@@ -1372,6 +1385,15 @@ impl Vm {
                     self.stack.push(Value::Tuple(items));
                 }
             }
+            Instr::MakeMap { keys } => {
+                // RFC-0009：按源序配对；BTreeMap 键有序，重复键后写覆盖
+                let values = self.pop_n(keys.len());
+                let mut m = std::collections::BTreeMap::new();
+                for (k, v) in keys.iter().zip(values) {
+                    m.insert(self.const_str(*k), v);
+                }
+                self.stack.push(Value::Map(Rc::new(RefCell::new(m))));
+            }
             Instr::MakeRange { inclusive } => {
                 let t = self.stack.pop().expect("VM 内部错误：栈下溢");
                 let f = self.stack.pop().expect("VM 内部错误：栈下溢");
@@ -1416,8 +1438,8 @@ impl Vm {
                     .prog
                     .enums
                     .get(&ename)
-                    .and_then(|vs| vs.iter().find(|(v, _)| v == &vname))
-                    .map(|(_, a)| *a)
+                    .and_then(|vs| vs.iter().find(|(v, _, _)| v == &vname))
+                    .map(|(_, a, _)| *a)
                     .unwrap_or(argc as usize);
                 if payload.len() != arity {
                     return Err(Flow::Panic(format!(
@@ -2066,21 +2088,30 @@ impl Vm {
                 need(0, args.len())?;
                 Ok(Some(self.dump_tasks()))
             }
-            "time.mono_ms" | "time.unix_ms" => {
-                // 基础内建广度 P0：时钟值不做 parity 等值（vm 侧实现，语义对齐 interp：
-                // mono_ms 进程内单调毫秒 OnceLock 记起点；unix_ms epoch 毫秒）
+            "time.mono_ms" | "time.unix_ms" | "time.mono_us" | "time.unix_us" => {
+                // 基础内建广度 P0 + T-DM1-12 微秒版：时钟值不做 parity 等值
+                // （vm 侧实现，语义对齐 interp；mono 进程内单调，unix 为 epoch）
                 need(0, args.len())?;
-                Ok(Some(Value::Int(if path == "time.mono_ms" {
+                let us = path.ends_with("_us");
+                Ok(Some(Value::Int(if path.starts_with("time.mono") {
                     static START: std::sync::OnceLock<std::time::Instant> =
                         std::sync::OnceLock::new();
-                    START
-                        .get_or_init(std::time::Instant::now)
-                        .elapsed()
-                        .as_millis() as i64
+                    let e = START.get_or_init(std::time::Instant::now).elapsed();
+                    if us {
+                        e.as_micros() as i64
+                    } else {
+                        e.as_millis() as i64
+                    }
                 } else {
                     std::time::SystemTime::UNIX_EPOCH
                         .elapsed()
-                        .map(|d| d.as_millis() as i64)
+                        .map(|d| {
+                            if us {
+                                d.as_micros() as i64
+                            } else {
+                                d.as_millis() as i64
+                            }
+                        })
                         .unwrap_or(0)
                 })))
             }
@@ -2287,7 +2318,7 @@ impl Vm {
                 Ok(Some(Value::Bool(std::path::Path::new(p).exists())))
             }
             "fs.read" | "fs.write" | "fs.append" | "fs.mkdir" | "fs.mkdir_all" | "fs.remove"
-            | "fs.remove_all" | "fs.list" | "fs.rename" => {
+            | "fs.remove_all" | "fs.list" | "fs.rename" | "fs.size" => {
                 // 签名契约见 docs/标准库_v1.md §3：错误统一 Err(String) 沿 `?` 传播
                 // （复用 interp fs_io，双后端一致）
                 let op = path.strip_prefix("fs.").unwrap();
@@ -2387,7 +2418,16 @@ impl Vm {
             }
         }
         match (&recv, name) {
+            // Float.to_int（2026-12-10）：截断向零（Rust `as i64`：NaN→0，溢出饱和）
+            (Value::Float(x), "to_int") => {
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("to_int 不需要参数".into()));
+                }
+                Ok(MethodOut::Value(Value::Int(*x as i64)))
+            }
             (Value::Str(s), "len") => Ok(MethodOut::Value(Value::Int(s.chars().count() as i64))),
+            // T-DM1-12：UTF-8 字节数（len 为字符数；体积口径用本方法）
+            (Value::Str(s), "byte_len") => Ok(MethodOut::Value(Value::Int(s.len() as i64))),
             // String 方法广度（待办 #22）：find 下标为字符语义（同 len）；
             // split 空分隔符 / replace 空 from → Panic（程序员 bug）
             (Value::Str(s), "contains") => {
@@ -2535,6 +2575,54 @@ impl Vm {
                 let v = it.next().unwrap();
                 l.borrow_mut().insert(idx as usize, v);
                 Ok(MethodOut::Value(Value::Unit))
+            }
+            (Value::List(l), "fold") => {
+                // 2026-12-10：泛型累加 fold(init, f)，f(acc, x) -> acc；空表返回 init
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("fold 需要 2 个参数（init, f）".into()));
+                }
+                let mut it = pos.into_iter();
+                let mut acc = it.next().unwrap();
+                let f = it.next().unwrap();
+                let items = l.borrow().clone();
+                for item in items {
+                    acc = self.invoke_now(f.clone(), vec![acc, item], Vec::new())?;
+                }
+                Ok(MethodOut::Value(acc))
+            }
+            (Value::List(l), "sum") => {
+                // 2026-12-10：数值求和（Int/Float；混合按 Float）；空表 → Int 0；
+                // 非数值元素 → Panic（与 interp 文案逐字一致）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("sum 不需要参数".into()));
+                }
+                let items = l.borrow().clone();
+                let mut int_sum: i64 = 0;
+                let mut float_sum: f64 = 0.0;
+                let mut has_float = false;
+                for v in &items {
+                    match v {
+                        Value::Int(n) => {
+                            int_sum = int_sum.wrapping_add(*n);
+                            float_sum += *n as f64;
+                        }
+                        Value::Float(x) => {
+                            float_sum += *x;
+                            has_float = true;
+                        }
+                        other => {
+                            return Err(Flow::Panic(format!(
+                                "List.sum 仅支持 Int/Float 元素，得到 {}",
+                                display(other)
+                            )))
+                        }
+                    }
+                }
+                Ok(MethodOut::Value(if has_float {
+                    Value::Float(float_sum)
+                } else {
+                    Value::Int(int_sum)
+                }))
             }
             (Value::List(l), "map") => {
                 if pos.len() != 1 {
@@ -2845,6 +2933,35 @@ impl Vm {
                     ch.borrow_mut().waiting.push(me);
                     return Err(Flow::Blocked);
                 }
+            }
+            (Value::Channel(ch), "try_send") => {
+                // T-DM1-07：非阻塞发送尝试（参考 send 的就绪判定，但不阻塞/不登记等待）；
+                // 已关闭 → Panic（与 send 同契约，文案双后端一致）
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("try_send 需要 1 个参数（v）".into()));
+                }
+                let v = pos[0].clone();
+                let ok = {
+                    let mut st = ch.borrow_mut();
+                    if st.closed {
+                        return Err(Flow::Panic(
+                            "向已关闭的 Channel 发送（close 后不可再 send）".into(),
+                        ));
+                    }
+                    let ok = if st.cap == 0 {
+                        st.recv_waiting > 0 && st.buf.is_empty()
+                    } else {
+                        st.buf.len() < st.cap
+                    };
+                    if ok {
+                        st.buf.push_back(v);
+                    }
+                    ok
+                };
+                if ok {
+                    self.wake_channel(&ch);
+                }
+                Ok(MethodOut::Value(Value::Bool(ok)))
             }
             (Value::Channel(ch), "recv") => {
                 // 决策 #12：空且未关闭 → 阻塞等待。rendezvous 在开始等待前登记

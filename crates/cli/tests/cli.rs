@@ -574,3 +574,18 @@ fn lsp_publishes_diagnostics_on_open() {
     send(&mut child, r#"{"jsonrpc":"2.0","method":"exit"}"#);
     child.wait().unwrap();
 }
+
+#[test]
+fn explicit_call_type_args_pin_generic() {
+    // Channel[Int](1) 的类型实参必须钉住 T：随后 send(String) 应报 D0101
+    let path = temp_src(
+        "dyad_type_args_pin.dyad",
+        "fn main():\n    let q = Channel[Int](1)\n    q.send(\"x\")\n",
+    );
+    let o = dyad(&["check", &path]);
+    let (out, err) = str_out(&o);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(code(&o), 1, "{out}{err}");
+    let combined = format!("{out}{err}");
+    assert!(combined.contains("D0101"), "{combined}");
+}

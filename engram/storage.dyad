@@ -1,6 +1,6 @@
 # 行形态 = 校验信封 {"_c": checksum, "body": <记录 JSON 文本>}，记录整体二次 JSON 编码。
-# 为什么嵌一层信封：Dyad 无 Map 字面量与键赋值，无法对已 stringify 的记录"追加校验字段"；
-# 信封让 checksum 可对 body 原文独立复算，"失败跳行 + log.warn、不崩溃"语义（衍生需求 §2.4）不受影响。
+# 为什么嵌一层信封：校验和针对记录 body 原文计算，信封把 body 与其校验字段分离，
+# 使 checksum 可独立复算，"失败跳行 + log.warn、不崩溃"语义（衍生需求 §2.4）不受影响。
 # checksum = 内容码点加和，% 取模 M=2^31（C5 批 % 落地；码点求和恒非负，商差法等价性由回归测试锁定）。
 # 类型规则（C2 批定案 + 2026-12-10 探针复核）：json.parse 标量结果按使用点绑定（单次 parse
 # 单使用点直接 return 可用，{"v": x} 包层退役）；同一 Map 跨语句混型访问仍钉函数级 V。
@@ -189,11 +189,11 @@ pub fn recover_next_seq(path: String) -> Result[Int, MemoryError]:
             return Ok(top + 1)
 
 # 校验失败行跳过（跳行重同步语义），不计 seq
-## 指纹校验（FR-G-04）：id 或 dim 不一致即 EmbedderMismatch(expected, actual)；
+## 指纹校验（FR-G-04）：id 或 dim 不一致即 EmbedderMismatch(expected:, actual:)；
 ## 校验通过即完成（无返回值），Result[Unit]（Ok(true) 布尔形态同为 Unit 陷阱遗留，一并恢复）
 pub fn verify_fingerprint(meta: SegmentMeta, embedder_id: String, embedder_dim: Int) -> Result[Unit, MemoryError]:
     if meta.embedder_id != embedder_id or meta.embedder_dim != embedder_dim:
-        return Err(MemoryError.EmbedderMismatch(meta.embedder_dim, embedder_dim))
+        return Err(MemoryError.EmbedderMismatch(expected: meta.embedder_dim, actual: embedder_dim))
     return Ok(())
 
 ## ── 命名空间表（T-DM1-03 落于 engine，T-DM1-06 起移入 storage：episodic 等记忆层
@@ -208,13 +208,6 @@ fn ns_rec(user_id: String, prefix: Int) -> Result[Map[String, V], MemoryError]:
         case Ok(rec) => return Ok(rec)
         case Err(reason) => return Err(MemoryError.Storage("ns record build failed: {reason}"))
 
-## 空 Map 构造：Dyad 无 Map 字面量（也无构造原语），空表走 "{}" parse（恒成功）
-pub fn empty_map() -> Map[String, Int]:
-    match json.parse("{{}}"):
-        case Ok(m) => return m
-        case Err(_) => assert(false)
-    return empty_map()   # "{}" 恒可解析，分支不可达
-
 ## 加载命名空间表：读 ns 段 → 解码每行 → user_id → prefix 映射
 ## （C1 批 Map.insert 落地后回归架构设计 §2 原口径 Map[String, Int]，替代 T-DM1-03
 ##   期间的 List[(String, Int)] 降级；keys 迭代仍按键升序，确定性不变）；
@@ -223,7 +216,7 @@ pub fn ns_load(path: String) -> Result[Map[String, Int], MemoryError]:
     match fs.read(path):
         case Err(e) => return Err(MemoryError.Storage("{path}: read failed: {e}"))
         case Ok(text):
-            let table = empty_map()
+            let table: Map[String, Int] = {}
             let mut line_no = 0
             for line in text.split("\n"):
                 line_no = line_no + 1
@@ -387,7 +380,7 @@ fn test_fingerprint_mismatch():
     let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
     match verify_fingerprint(meta, "placeholder-v1", 128):
         case Ok(_) => assert(false)
-        case Err(EmbedderMismatch(expected, actual)):
+        case Err(EmbedderMismatch(expected: expected, actual: actual)):
             assert_eq(expected, 64)
             assert_eq(actual, 128)
         case Err(_) => assert(false)

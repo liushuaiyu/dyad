@@ -1434,6 +1434,92 @@ fn main():
     assert!(matches!(out, Out::Done(_)));
 }
 
+// ── time 微秒版 + String.byte_len + fs.size + Channel.try_send（T-DM1-12 衍生批）──
+
+#[test]
+fn time_us_builtins_monotonic_parity() {
+    let src = "\
+fn main():
+    let a = time.unix_us()
+    let b = time.unix_us()
+    assert(b >= a)
+    assert(a > 0)
+    let m1 = time.mono_us()
+    let mut i = 0
+    for _ in 0..200000:
+        i += 1
+    let m2 = time.mono_us()
+    assert(m2 > m1)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn string_byte_len_parity() {
+    let src = "\
+fn main():
+    assert_eq(\"中文\".len(), 2)
+    assert_eq(\"中文\".byte_len(), 6)
+    assert_eq(\"abc\".byte_len(), 3)
+    assert_eq(\"\".byte_len(), 0)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn fs_size_parity() {
+    let src = "\
+fn main() -> Result[Unit, String]:
+    let p = \"/tmp/dyad_parity_fs_size_9f3c.txt\"
+    fs.write(p, \"hello\")?
+    let n = fs.size(p)?
+    assert_eq(n, 5)
+    fs.write(p, \"中\")?
+    assert_eq(fs.size(p)?, 3)
+    fs.remove(p)?
+    return Ok(())
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn channel_try_send_parity() {
+    let src = "\
+fn main():
+    let q: Channel[Int] = Channel(1)
+    assert(q.try_send(1))
+    assert(!q.try_send(2))
+    match q.recv():
+        case Ok(v):
+            assert_eq(v, 1)
+        case Err(_):
+            assert(false)
+    assert(q.try_send(3))
+    match q.recv():
+        case Ok(v):
+            assert_eq(v, 3)
+        case Err(_):
+            assert(false)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn channel_try_send_closed_panics_parity() {
+    let src = "\
+fn main():
+    let q: Channel[Int] = Channel(1)
+    q.close()
+    let _ok = q.try_send(1)
+";
+    let msg = parity_panic(src);
+    assert!(msg.contains("已关闭"), "{msg}");
+}
+
 // ── math 内建（P0）：Float 数值必须 parity 锁定（Float bug 前车之鉴）──
 
 #[test]
@@ -1772,4 +1858,155 @@ fn main():
 ";
     let (_, logs) = parity(src);
     assert_eq!(logs, vec!["[info] ()", "[info] 1"]);
+}
+
+// ── 2026-12-10 无争议小项：Float.to_int / List.fold+sum / Channel[T](n) ──
+
+#[test]
+fn float_to_int_truncates_parity() {
+    let src = "\
+fn main():
+    assert_eq(2.9.to_int(), 2)
+    assert_eq(2.1.to_int(), 2)
+    let neg = -2.9
+    assert_eq(neg.to_int(), -2)
+    assert_eq(0.0.to_int(), 0)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn list_fold_and_sum_parity() {
+    let src = "\
+fn main():
+    let xs = [1, 2, 3, 4]
+    assert_eq(xs.fold(0, fn(acc, x) { acc + x }), 10)
+    assert_eq(xs.fold(1, fn(acc, x) { acc * x }), 24)
+    assert_eq(xs.sum(), 10)
+    let fs = [1.5, 2.5]
+    assert_eq(fs.sum(), 4.0)
+    assert_eq([].fold(0, fn(a, x) { a + x }), 0)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+// ── RFC-0007：enum 命名字段载荷（interp / vm 逐字一致）──
+
+#[test]
+fn enum_named_fields_display_and_match_parity() {
+    let src = "\
+enum Capacity:
+    Exceeded(limit: Int, got: Int)
+    Fine
+
+fn describe(e: Capacity) -> String:
+    return match e:
+        case Exceeded(limit: l, got: g) => \"limit={l} got={g}\"
+        case Fine => \"fine\"
+
+fn main():
+    let e = Capacity.Exceeded(got: 12, limit: 10)
+    log.info(\"{e}\")
+    log.info(describe(e))
+    let f = Capacity.Fine
+    log.info(describe(f))
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(
+        logs,
+        vec![
+            "[info] Exceeded(limit: 10, got: 12)",
+            "[info] limit=10 got=12",
+            "[info] fine",
+        ]
+    );
+}
+
+#[test]
+fn enum_named_nested_pattern_parity() {
+    let src = "\
+enum Inner:
+    A(x: Int)
+    B
+
+enum Outer:
+    V(inner: Inner)
+
+fn main():
+    for o in [Outer.V(inner: Inner.A(x: 7)), Outer.V(inner: Inner.B)]:
+        match o:
+            case V(inner: A(x: n)) => log.info(\"A {n}\")
+            case V(inner: B) => log.info(\"B\")
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(logs, vec!["[info] A 7", "[info] B"]);
+}
+
+#[test]
+fn channel_explicit_type_args_parity() {
+    let src = "\
+fn main():
+    let q = Channel[Int](1)
+    q.send(7)
+    match q.recv():
+        case Ok(v):
+            assert_eq(v, 7)
+        case Err(_):
+            assert(false)
+";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+}
+
+#[test]
+fn generic_and_unit_struct_parity() {
+    // RFC-0008：泛型 struct（类型实参运行时擦除）+ 空 struct，四端行为一致
+    let src = "\
+struct Box[T]:
+    value: T
+
+struct Marker
+
+impl Box[T]:
+    fn get(self) -> T:
+        return self.value
+
+fn main():
+    let a = Box[Int](value: 1)
+    let b = Box(value: \"hi\")
+    let m = Marker()
+    log.info(\"{a} {b} {a.get()} {b.get()} {m}\")
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(
+        logs,
+        vec!["[info] Box(value: 1) Box(value: hi) 1 hi Marker()"]
+    );
+}
+
+#[test]
+fn map_literal_and_key_assignment_parity() {
+    // RFC-0009：Map 字面量 + 键赋值 + 空表（上下文推断），interp/vm 一致
+    let src = "\
+fn main() -> Int:
+    let mut m = {\"a\": 1, \"a\": 2, \"b\": 3}
+    m[\"a\"] = 10
+    m[\"c\"] = 5
+    let n = {\"x\": {\"y\": 7}}
+    let e: Map[String, Int] = {}
+    let a = m[\"a\"]
+    let c = m[\"c\"]
+    let y = n[\"x\"][\"y\"]
+    log.info(\"{a}-{c}-{y}\")
+    return a + c + y
+";
+    let (out, logs) = parity(src);
+    // 重复键后写覆盖：{\"a\": 1, \"a\": 2} 最终为 2，再被 m[\"a\"] = 10 覆盖
+    assert!(matches!(&out, Out::Done(s) if s == "22"), "{out:?}");
+    assert_eq!(logs, vec!["[info] 10-5-7"]);
 }

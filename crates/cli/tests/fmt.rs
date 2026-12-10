@@ -218,3 +218,44 @@ fn fmt_check_roundtrip_all_examples() {
         assert_eq!(code(&o), 0, "{name} 二次 fmt --check 失败: {out}");
     }
 }
+
+#[test]
+fn fmt_preserves_explicit_relative_import_marker() {
+    let path = temp_src(
+        "dyad_fmt_rel_use.dyad",
+        "use ./http.{ping}\n\nfn main():\n    log.info(\"{ping()}\")\n",
+    );
+    let o = dyad(&["fmt", &path]);
+    assert_eq!(code(&o), 0);
+    let s = std::fs::read_to_string(&path).unwrap();
+    cleanup(&path);
+    assert!(s.starts_with("use ./http.{ping}"), "fmt 丢失 ./：{s}");
+}
+
+#[test]
+fn fmt_preserves_hash_line_comments() {
+    let path = temp_src(
+        "dyad_fmt_hash_comments.dyad",
+        "# 顶部行注释\nfn main():\n    # 块内注释\n    log.info(\"x\") # 尾注释\n",
+    );
+    let o = dyad(&["fmt", &path]);
+    assert_eq!(code(&o), 0);
+    let s = std::fs::read_to_string(&path).unwrap();
+    cleanup(&path);
+    assert!(s.contains("# 顶部行注释"), "顶部注释丢失：{s}");
+    assert!(s.contains("# 块内注释"), "块内注释丢失：{s}");
+    assert!(s.contains("# 尾注释"), "尾注释丢失：{s}");
+}
+
+#[test]
+fn fmt_preserves_explicit_call_type_args() {
+    let path = temp_src(
+        "dyad_fmt_call_type_args.dyad",
+        "fn main():\n    let q = Channel[Int](1)\n    q.send(1)\n",
+    );
+    let o = dyad(&["fmt", &path]);
+    assert_eq!(code(&o), 0);
+    let s = std::fs::read_to_string(&path).unwrap();
+    cleanup(&path);
+    assert!(s.contains("Channel[Int](1)"), "fmt 丢失类型实参：{s}");
+}

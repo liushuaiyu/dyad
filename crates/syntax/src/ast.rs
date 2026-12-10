@@ -76,6 +76,9 @@ pub struct UseDecl {
     /// use 关键字起始位置（fmt 注释锚点用）
     pub span: Span,
     pub is_py: bool,
+    /// 显式相对导入 `use ./x`：跳过内建前缀判定，强制按本地文件模块解析
+    /// （D0119：本地文件与内建前缀同名时的显式逃生口）
+    pub rel: bool,
     pub path: Vec<String>,
     pub alias: Option<String>,
     pub selective: Option<Vec<String>>,
@@ -89,6 +92,8 @@ pub struct StructDef {
     /// 模块可见性（模块系统 v0）：pub 前缀 = 跨文件可导入
     pub is_pub: bool,
     pub name: String,
+    /// 类型参数（RFC-0008）：`struct Box[T]`；空 = 非泛型
+    pub type_params: Vec<String>,
     pub fields: Vec<Field>,
 }
 
@@ -126,9 +131,21 @@ pub struct Variant {
     pub name: String,
     /// 变体名起始位置（跳转定义用）
     pub span: Span,
+    /// 位置载荷形态 `V(T1, T2)`（与 fields 互斥）
     pub payload: Vec<Type>,
+    /// 命名载荷形态 `V(limit: Int, got: Int)`（RFC-0007；空 = 位置形态）
+    pub fields: Vec<VariantField>,
     /// 文档注释（`##` 行，附着于变体；dyad doc 生成用）
     pub doc: Vec<String>,
+}
+
+/// enum 变体命名字段（RFC-0007）
+#[derive(Debug, Clone)]
+pub struct VariantField {
+    pub name: String,
+    /// 字段名起始位置（诊断用）
+    pub span: Span,
+    pub ty: Type,
 }
 
 #[derive(Debug, Clone)]
@@ -310,6 +327,8 @@ pub enum Pattern {
     Variant {
         path: Vec<String>,
         payloads: Option<Vec<Pattern>>,
+        /// 命名载荷模式 `V(limit: n, got: g)`（RFC-0007；与 payloads 互斥）
+        named: Option<Vec<(String, Pattern)>>,
     },
     Literal(Lit),
 }
@@ -358,6 +377,12 @@ pub enum Expr {
         items: Vec<Expr>,
         span: Span,
     },
+    /// Map 字面量（RFC-0009）：键为字符串字面量（已反转义），值为任意表达式。
+    /// 空表 `{}` 需类型上下文推断值类型；重复键保留源序，运行期后写覆盖
+    Map {
+        entries: Vec<(String, Expr)>,
+        span: Span,
+    },
     /// 路径：a.b.c（无调用的点链；span 起点为首段 Ident）
     Path {
         segs: Vec<String>,
@@ -378,6 +403,8 @@ pub enum Expr {
     },
     Call {
         callee: Box<Expr>,
+        /// 显式类型实参 `Channel[Int](1)`；空 = 常规调用
+        type_args: Vec<Type>,
         args: Vec<Arg>,
         span: Span,
     },
@@ -450,6 +477,7 @@ impl Expr {
             | Expr::Str { span, .. }
             | Expr::List { span, .. }
             | Expr::Tuple { span, .. }
+            | Expr::Map { span, .. }
             | Expr::Path { span, .. }
             | Expr::Field { span, .. }
             | Expr::Method { span, .. }

@@ -66,7 +66,7 @@ fn kb() -> Result[List[Map[String, String]], AgentError]:
     return Ok(m["rows"])
 
 fn make_msg(role: String, content: String) -> Result[Map[String, String], AgentError]:
-    let m = json.parse("{{}}")?
+    let mut m = json.parse("{{}}")?
     m["role"] = role
     m["content"] = content
     return Ok(m)
@@ -93,14 +93,14 @@ fn run_tool(pyh: Py, action: String, ainput: String) -> Result[String, AgentErro
 
 # ── LLM 层：内建 http client 直连（#21）───────────────────────
 fn llm_call(key: String, payload: String) -> Result[String, AgentError]:
-    let hs: Map[String, String] = json.parse("{{}}")?
+    let mut hs: Map[String, String] = json.parse("{{}}")?
     hs["Authorization"] = "Bearer {key}"
     let resp = http.post("https://api.deepseek.com/chat/completions", payload, hs)?
     let m = resp.json()?
     return Ok(m["choices"][0]["message"]["content"])
 
 fn llm_step(key: String, msgs: List[Map[String, String]]) -> Result[Map[String, String], AgentError]:
-    let body = json.parse("{{\"model\": \"deepseek-chat\", \"temperature\": 0, \"response_format\": {{\"type\": \"json_object\"}}, \"messages\": []}}")?
+    let mut body = json.parse("{{\"model\": \"deepseek-chat\", \"temperature\": 0, \"response_format\": {{\"type\": \"json_object\"}}, \"messages\": []}}")?
     body["messages"] = msgs
     let reply = llm_call(key, json.stringify(body))?
     match json.parse(reply):

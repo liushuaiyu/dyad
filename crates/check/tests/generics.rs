@@ -84,6 +84,79 @@ fn impl_generic_method() {
     assert_eq!(b["main.s"], "String");
 }
 
+// ── RFC-0008：泛型 struct / 空 struct ──
+
+#[test]
+fn generic_struct_explicit_and_inferred() {
+    // 显式类型实参 Box[Int](...) 与从字段实参推断 Box(value: "hi")
+    let (diags, b) = check_src(
+        "struct Box[T]:\n    value: T\n\nfn main():\n    let a = Box[Int](value: 1)\n    let s = Box(value: \"hi\")\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["main.a"], "Box[Int]");
+    assert_eq!(b["main.s"], "Box[String]");
+}
+
+#[test]
+fn generic_struct_annotation() {
+    // 注解 Box[Float] 钉住类型实参
+    let (diags, b) = check_src(
+        "struct Box[T]:\n    value: T\n\nfn main():\n    let c: Box[Float] = Box(value: 1.5)\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["main.c"], "Box[Float]");
+}
+
+#[test]
+fn generic_struct_field_unify_conflict() {
+    // 多字段共享 T：Int 与 String 冲突 → D0101（而非任选其一）
+    let (diags, _) = check_src(
+        "struct Pair[T]:\n    a: T\n    b: T\n\nfn main():\n    let p = Pair(a: 1, b: \"x\")\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn generic_struct_explicit_arg_conflict() {
+    // 显式类型实参与字段实参不一致 → D0101
+    let (diags, _) = check_src(
+        "struct Box[T]:\n    value: T\n\nfn main():\n    let a = Box[Int](value: \"s\")\n",
+    );
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn unit_struct_construct_and_impl() {
+    // 空 struct：无冒号声明、Marker() 构造、可挂 impl
+    let (diags, b) = check_src(
+        "struct Marker\n\nimpl Marker:\n    fn ok(self) -> Bool:\n        return true\n\nfn main():\n    let m = Marker()\n    let x = m.ok()\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["main.m"], "Marker");
+}
+
+#[test]
+fn generic_unit_struct_explicit_arg() {
+    // 空泛型 struct 无法从字段推断 → 显式实参或注解
+    let (diags, b) = check_src(
+        "struct Tag[T]\n\nfn main():\n    let t = Tag[Int]()\n    let u: Tag[String] = Tag()\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["main.t"], "Tag[Int]");
+    assert_eq!(b["main.u"], "Tag[String]");
+}
+
+#[test]
+fn impl_generic_struct_method_uses_t() {
+    // impl Box[T] 方法体内可用 T（按实例化检查）；同一方法在两个实例上分别求值
+    let (diags, b) = check_src(
+        "struct Box[T]:\n    value: T\n\nimpl Box[T]:\n    fn get(self) -> T:\n        return self.value\n\nfn main():\n    let a = Box[Int](value: 1)\n    let s = Box(value: \"hi\")\n    let n = a.get()\n    let m = s.get()\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["main.n"], "Int");
+    assert_eq!(b["main.m"], "String");
+}
+
 // ── 泛型名与内建名互不干扰 ──
 
 #[test]

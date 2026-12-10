@@ -60,6 +60,24 @@ fn match_enum_with_payload() {
 }
 
 #[test]
+fn map_literal_duplicate_key_last_wins() {
+    // RFC-0009：字面量重复键后写覆盖
+    let (out, _) =
+        run("fn main() -> Int:\n    let m = {\"a\": 1, \"a\": 2}\n    return m[\"a\"]\n").unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "2"));
+}
+
+#[test]
+fn map_literal_nested_and_empty() {
+    let (out, logs) = run(
+        "fn main() -> Int:\n    let n = {\"user\": {\"id\": 7}}\n    let e: Map[String, Int] = {}\n    let id = n[\"user\"][\"id\"]\n    log.info(\"id={id}\")\n    return id\n",
+    )
+    .unwrap();
+    assert!(matches!(out, Out::Done(s) if s == "7"));
+    assert_eq!(logs, vec!["[info] id=7"]);
+}
+
+#[test]
 fn guard_let_unwraps_and_else_diverges() {
     let (out, _) = run(
         "fn find(id: Int) -> String?:\n    if id == 1:\n        return Some(\"Ada\")\n    return None\n\nfn name_of(id: Int) -> String:\n    guard let s = find(id) else:\n        return \"unknown\"\n    return s\n\nfn main() -> String:\n    return name_of(1) + \"/\" + name_of(2)\n",
@@ -1139,4 +1157,83 @@ fn main():
     let (out, logs) = run(src).unwrap();
     assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
     assert_eq!(logs, vec!["[info] ()", "[info] 1"]);
+}
+
+// ── RFC-0007：enum 命名字段载荷 ─────────────────────────────
+
+#[test]
+fn enum_named_fields_display_and_match() {
+    // 命名构造（乱序）→ payload 按声明序存放；Display 带字段名；命名模式按名绑定
+    let src = "\
+enum Capacity:
+    Exceeded(limit: Int, got: Int)
+    Fine
+
+fn describe(e: Capacity) -> String:
+    return match e:
+        case Exceeded(limit: l, got: g) => \"limit={l} got={g}\"
+        case Fine => \"fine\"
+
+fn main():
+    let e = Capacity.Exceeded(got: 12, limit: 10)
+    log.info(\"{e}\")
+    log.info(describe(e))
+";
+    let (out, logs) = run(src).unwrap();
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+    assert_eq!(
+        logs,
+        vec![
+            "[info] Exceeded(limit: 10, got: 12)",
+            "[info] limit=10 got=12"
+        ]
+    );
+}
+
+#[test]
+fn enum_positional_payload_unchanged() {
+    // 位置载荷完全保留：构造/解构/Display 行为与 RFC-0007 之前一致
+    let src = "\
+enum E:
+    P(Int, String)
+    Empty
+
+fn main():
+    let e = E.P(1, \"x\")
+    log.info(\"{e}\")
+    match e:
+        case P(n, s) => log.info(\"{n}-{s}\")
+        case Empty => log.info(\"empty\")
+";
+    let (out, logs) = run(src).unwrap();
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+    assert_eq!(logs, vec!["[info] P(1, x)", "[info] 1-x"]);
+}
+
+#[test]
+fn generic_struct_and_unit_struct() {
+    // RFC-0008：泛型 struct 构造（显式/推断）+ impl Box[T] 方法 + 空 struct。
+    // Display 不显示类型实参（Box(value: 1)），空 struct 序列化为 `Marker()`。
+    let src = "\
+struct Box[T]:
+    value: T
+
+struct Marker
+
+impl Box[T]:
+    fn get(self) -> T:
+        return self.value
+
+fn main():
+    let a = Box[Int](value: 1)
+    let b = Box(value: \"hi\")
+    let m = Marker()
+    log.info(\"{a} {b} {a.get()} {b.get()} {m}\")
+";
+    let (out, logs) = run(src).unwrap();
+    assert!(matches!(out, Out::Done(_)), "{}", dbg_out(&out));
+    assert_eq!(
+        logs,
+        vec!["[info] Box(value: 1) Box(value: hi) 1 hi Marker()"]
+    );
 }

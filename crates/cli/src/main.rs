@@ -17,7 +17,7 @@
 //! 退出码：0 = 通过 / main 正常返回；1 = 诊断错误或运行失败或未按规范格式；
 //!         main 内 exit(n) → n；2 = 用法错误
 //!
-//! 已知限制：fmt 基于 AST 渲染，`#` 行注释与空行不保留（## 文档注释保留）
+//! 已知限制：fmt 基于 AST 渲染，空行不保留（`#` 行注释与 `##` 文档注释保留）
 
 mod doc;
 mod modules;
@@ -316,6 +316,7 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         .items
         .iter()
         .any(|it| matches!(it, dyad_syntax::ast::Item::Use(u) if modules::is_local_use(u)));
+    let module_diags: Vec<dyad_diagnostics::Diagnostic>;
     let scope = if has_local {
         let input = modules::ModuleInput {
             name: std::path::Path::new(path)
@@ -339,28 +340,28 @@ fn run(args: &[String]) -> Result<u8, CliError> {
                     .join("\n")
             }));
         }
-        if !json && !ms.diags.is_empty() {
-            println!(
-                "{}",
-                ms.diags
-                    .iter()
-                    .map(|d| d.render())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-        }
+        // 模块层告警（D0119 等）随最终诊断一并输出（JSON 信封/人读统一在此后处理）
+        module_diags = ms.diags;
         prog = ms.program;
         Some(ms.scope)
     } else {
+        // 单文件：本地存在与内建前缀同名文件 → D0119 告警（不阻断）
+        module_diags = modules::builtin_shadow_diags(
+            &prog,
+            std::path::Path::new(path)
+                .parent()
+                .unwrap_or(std::path::Path::new(".")),
+        );
         None
     };
 
     // 类型检查（HM 推断原型，crates/check）；.dyi 注册表与源文件同目录（FFI 接口）
     let dyi = dyad_syntax::dyi::registry_for_source(std::path::Path::new(path));
-    let tdiags = match &scope {
+    let mut tdiags = match &scope {
         Some(s) => dyad_check::check_detailed_scoped(&prog, &dyi, s.clone()).0,
         None => dyad_check::check_detailed_with_dyi(&prog, &dyi).0,
     };
+    tdiags.extend(module_diags);
     if !tdiags.is_empty() {
         let out = if json {
             json_envelope(false, path, None, &tdiags)
@@ -555,10 +556,52 @@ fn run_project(
     backend_set: bool,
     json: bool,
 ) -> Result<u8, CliError> {
-    let p = project::load_project(mdir).map_err(CliError::Diagnostics)?;
-    let entry = mdir.join(&p.manifest.entry);
+    let p = {
+        // 项目模式尊重传入的 .dyad 文件：作为主程序加载（依赖仍按 manifest 发现）
+        let passed = std::path::Path::new(path);
+        let override_main =
+            if passed.is_file() && passed.extension().and_then(|s| s.to_str()) == Some("dyad") {
+                Some(passed)
+            } else {
+                None
+            };
+        let p =
+            project::load_project_with_main(mdir, override_main).map_err(CliError::Diagnostics)?;
+        (p, override_main.map(|f| f.to_path_buf()))
+    };
+    let (p, override_main) = p;
+    let entry = match &override_main {
+        Some(f) => f.clone(),
+        None => mdir.join(&p.manifest.entry),
+    };
     let dyi = dyad_syntax::dyi::registry_for_source(&entry);
-    let tdiags = project::check_project(&p, &dyi);
+    let mut tdiags = project::check_project(&p, &dyi);
+    // D0120：按 manifest 入口加载时（含传入入口文件的常见写法），对入口不可达的
+    // 包内模块告警；显式指定其他文件时不告警（其余文件本就不在本次范围内）
+    let as_default_entry = match &override_main {
+        Some(f) => {
+            let a = f.canonicalize().ok();
+            let b = mdir.join(&p.manifest.entry).canonicalize().ok();
+            a.is_some() && a == b
+        }
+        None => true,
+    };
+    if as_default_entry && matches!(cmd, "check" | "test") {
+        for f in project::orphan_sources(mdir, &p.loaded) {
+            let rel = f.strip_prefix(mdir).unwrap_or(&f).display().to_string();
+            let mut d = dyad_diagnostics::diagnostic(
+                "D0120",
+                1,
+                1,
+                format!(
+                    "{rel} 未被任何模块导入：check/test 只覆盖入口可达模块，本文件（含 test_*）不会被检查/运行"
+                ),
+            );
+            d.file = rel;
+            d.severity = dyad_diagnostics::Severity::Warning;
+            tdiags.push(d);
+        }
+    }
     if !tdiags.is_empty() {
         let out = if json {
             json_envelope(false, path, None, &tdiags)

@@ -1,1 +1,214 @@
-# perf — 性能基准入口，T-DM1-12 填充；time.mono_ms 计时，自研 P50/P99 统计
+# perf — DM1 性能实测（衍生需求 §7.1；测试计划 §4、T-DM1-12）
+#
+# 口径（全部单线程、占位嵌入器、服务器档 512 MB / dim=64）：
+#   L1 命中      ：32 轮装载后的满载 L1，按 10 次/样本 × 50 样本测每查延迟 P50/P99
+#   写入吞吐     ：recall + commit_turn 全链（含 JSONL 双写），N 轮实测 turns/s 与每轮延迟
+#   JSONL 口径   ：写入后段文件字节总量（fs.size，不读内容）÷ Episode 条数，
+#                  再按 4 GiB ÷ 单条估算条数
+#   Busy 降级    ：Channel.try_send 填满队列后连续 500 次入队，确认全拒且可恢复
+#
+# 时钟：time.mono_us 微秒分辨率（T-DM1-12 能力），样本统一换算为毫秒输出。
+
+use api.{MemorySystemConfig, RetrievalQuery, Context, MemoryLayer, RecallReceipt, MemoryId}
+
+use embedder.{Embedder, new_placeholder, embed}
+
+use engine.{MemorySystem, MsReceipt, MemoryRequest, MemoryResponse, ms_new, recall, commit_turn, ms_enqueue, ms_loop_once}
+
+## 一组样本的统计量（毫秒）
+pub struct PerfStats:
+    samples: Int
+    p50_ms: Float
+    p99_ms: Float
+    max_ms: Float
+
+## DM1 基准结果（一次性回填 §7.1 / 测试计划附录）
+pub struct PerfBundle:
+    l1: PerfStats
+    write_latency: PerfStats
+    turn_total_ms: Int
+    turns_per_sec: Float
+    bytes_per_episode: Float
+    episodes_per_4gb: Int
+    busy_rejects: Int
+    busy_total_ms: Int
+    busy_nonblocking: Bool
+    busy_recovered: Bool
+
+fn perf_cmp(a: Float, b: Float) -> Int:
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+## 升序采样：Float.to_int 截断定位（T-DM1-12 能力）
+fn perf_pct(sorted: List[Float], ratio: Float) -> Float:
+    if sorted.len() == 0:
+        return 0.0
+    let mut idx = (sorted.len() * ratio).to_int()
+    if idx >= sorted.len():
+        idx = sorted.len() - 1
+    return sorted[idx]
+
+fn perf_max(a: Float, b: Float) -> Float:
+    if b > a:
+        return b
+    return a
+
+fn perf_stats(values: List[Float]) -> PerfStats:
+    let mut s = values
+    s.sort_by(perf_cmp)
+    let mx = s.fold(0.0, perf_max)
+    return PerfStats(samples: s.len(), p50_ms: perf_pct(s, 0.5), p99_ms: perf_pct(s, 0.99), max_ms: mx)
+
+fn perf_cfg(dir: String, cap: Int) -> MemorySystemConfig:
+    return MemorySystemConfig(data_dir: dir, max_memory_mb: 512, enable_rtr: true, enable_distillation: true, event_queue_capacity: cap)
+
+fn perf_embedder() -> Option[Embedder]:
+    match new_placeholder(64):
+        case Ok(e) => return Some(e)
+        case Err(_) => return None
+    return None
+
+fn perf_open(e: Embedder, dir: String) -> Result[MemorySystem, String]:
+    match ms_new(perf_cfg(dir, 64), e):
+        case Ok(v) => return Ok(v)
+        case Err(_) => return Err("ms_new failed")
+    return Err("unreachable")
+
+## 段目录字节总量（fs.size 元数据直取，不再整文件读入）
+fn perf_dir_bytes(dir: String) -> Int:
+    let mut total = 0
+    match fs.list(dir):
+        case Ok(names):
+            for n in names:
+                match fs.size(dir + "/" + n):
+                    case Ok(sz):
+                        total = total + sz
+                    case Err(_):
+                        assert(true)
+        case Err(_):
+            assert(true)
+    return total
+
+## 一轮完整写入：recall（拿到凭据）→ commit_turn（双 Episode 落盘）
+fn perf_turn(ms: MemorySystem, text: String, reply: String, now: Int):
+    let q = RetrievalQuery(text: text, embedding: embed(ms.embedder, text), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [])
+    let _ = recall(ms, q)
+    let tok = ms.receipts[ms.receipts.len() - 1].receipt.token
+    let ctx = Context(user_id: "alice", session_id: 1, now: now, query_text: text, query_embedding: embed(ms.embedder, text), recall_tokens: [tok], consumed: [], reply_text: reply, reply_embedding: embed(ms.embedder, reply))
+    match commit_turn(ms, ctx):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+
+## 主入口：返回 None = 环境准备失败；成功则返回全部实测值
+pub fn perf_run(dir: String) -> Option[PerfBundle]:
+    let _ = fs.remove_all(dir)
+    match fs.mkdir_all(dir):
+        case Ok(_) => assert(true)
+        case Err(_) => return None
+    match perf_embedder():
+        case None() => return None
+        case Some(e):
+            match perf_open(e, dir + "/l1"):
+                case Err(_) => return None
+                case Ok(ms):
+                    # ── L1：32 轮装载（每轮 1 条 put）──────────────
+                    let mut i = 0
+                    while i < 32:
+                        perf_turn(ms, "turn {i} deploy with docker", "reply {i}", 1000 + i)
+                        i = i + 1
+                    let q_l1 = RetrievalQuery(text: "turn 31 deploy with docker", embedding: embed(ms.embedder, "turn 31 deploy with docker"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Working()])
+                    let mut l1_samples: List[Float] = []
+                    let batch = 10
+                    let mut s = 0
+                    while s < 50:
+                        let t0 = time.mono_us()
+                        let mut k = 0
+                        while k < batch:
+                            let _ = recall(ms, q_l1)
+                            k = k + 1
+                        let t1 = time.mono_us()
+                        l1_samples.push((t1 - t0) * 1.0 / (batch * 1000.0))
+                        s = s + 1
+                    let l1 = perf_stats(l1_samples)
+
+                    # ── Busy：try_send 真实填满 → 500 次拒绝 → 排空恢复 ──
+                    let cap = ms.config.event_queue_capacity
+                    let qch = Channel[MemoryRequest](cap)
+                    let reply_ch = Channel[MemoryResponse](1)
+                    let busy_req = MemoryRequest.Recall(q_l1, reply_ch)
+                    let mut f = 0
+                    while f < cap:
+                        if not qch.try_send(busy_req):
+                            assert(false)
+                        f = f + 1
+                    let mut rej = 0
+                    let bt0 = time.mono_us()
+                    let mut j = 0
+                    while j < 500:
+                        if not ms_enqueue(ms, qch, busy_req):
+                            rej = rej + 1
+                        j = j + 1
+                    let bt1 = time.mono_us()
+                    # 排空积压（丢弃请求、不执行业务），验证恢复路径
+                    let mut d = 0
+                    while d < cap:
+                        match qch.recv():
+                            case Ok(_) => assert(true)
+                            case Err(_) => assert(false)
+                        d = d + 1
+                    let mut recovered = false
+                    if ms_enqueue(ms, qch, busy_req):
+                        ms_loop_once(ms, qch)
+                        match reply_ch.recv():
+                            case Ok(_):
+                                recovered = true
+                            case Err(_) => assert(true)
+                    let busy_total = (bt1 - bt0) / 1000
+                    let busy_ok = rej == 500 and busy_total < 200
+
+                    # ── 写入吞吐：200 轮全链（独立目录，避开 L1 满载干扰）
+                    match perf_open(e, dir + "/write"):
+                        case Err(_) => return None
+                        case Ok(wms):
+                            let n = 200
+                            let mut w_samples: List[Float] = []
+                            let wt0 = time.mono_us()
+                            let mut w = 0
+                            while w < n:
+                                let t0 = time.mono_us()
+                                perf_turn(wms, "write {w} deploy with docker", "answer {w}", 10000 + w)
+                                let t1 = time.mono_us()
+                                w_samples.push((t1 - t0) * 1.0 / 1000.0)
+                                w = w + 1
+                            let wt1 = time.mono_us()
+                            let total_us = wt1 - wt0
+                            let mut safe_total = total_us
+                            if safe_total < 1:
+                                safe_total = 1
+                            let tps = (n * 1000000) * 1.0 / (safe_total * 1.0)
+                            let total = total_us / 1000
+                            let write_latency = perf_stats(w_samples)
+                            let bytes = perf_dir_bytes(dir + "/write/segments")
+                            let mut bpe = 0.0
+                            let mut per4 = 0
+                            if bytes > 0:
+                                bpe = bytes * 1.0 / (n * 2 * 1.0)
+                                let avg = bytes / (n * 2)
+                                if avg > 0:
+                                    per4 = 4294967296 / avg
+                            return Some(PerfBundle(
+                                l1: l1,
+                                write_latency: write_latency,
+                                turn_total_ms: total,
+                                turns_per_sec: tps,
+                                bytes_per_episode: bpe,
+                                episodes_per_4gb: per4,
+                                busy_rejects: rej,
+                                busy_total_ms: busy_total,
+                                busy_nonblocking: busy_ok,
+                                busy_recovered: recovered,
+                            ))
+    return None

@@ -412,6 +412,7 @@ fn real_args_wasm(idx: usize) -> usize {
         | h::SET_FIELD
         | h::MAKE_LIST
         | h::MAKE_TUPLE
+        | h::MAKE_MAP
         | h::PUSH_PY
         | h::AS_PY
         | h::SPAWN_CALL

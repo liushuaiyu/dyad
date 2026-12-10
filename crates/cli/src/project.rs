@@ -5,18 +5,19 @@
 //! use 条目校验：主程序 `use <pkg>.{item}` 的 pkg 须在依赖图或内建前缀中，
 //! item 须在该包顶层声明中。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-
-/// 内建两段路径前缀（use 行不按包名校验）
-const BUILTIN_PREFIXES: &[&str] = &["log", "env", "fs", "csv", "json", "zip"];
 
 /// 从 start（文件或目录）向上找含 dyad.toml 的目录
 pub fn find_manifest_dir(start: &Path) -> Option<PathBuf> {
     let mut dir = if start.is_dir() {
         start.to_path_buf()
     } else {
-        start.parent()?.to_path_buf()
+        // 相对路径位于当前目录时 parent() 为空串，统一用 "."（否则 read_dir("") 失败）
+        match start.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
     };
     loop {
         if dir.join("dyad.toml").is_file() {
@@ -36,8 +37,10 @@ pub struct Project {
     /// 模块系统 v0：主程序含本地 use 时为 Some（检查走作用域过滤器；
     /// 依赖包以 all_pub 模块参与，保持 `use pkg.{item}` 兼容）
     pub scope: Option<dyad_check::checker::ModuleScope>,
-    /// 模块层诊断（D0115 未导出等）
+    /// 模块层诊断（D0115 未导出等、D0119 内建前缀同名告警）
     pub module_diags: Vec<dyad_diagnostics::Diagnostic>,
+    /// 本次加载实际覆盖的源文件（CLI 孤儿模块告警用）
+    pub loaded: Vec<PathBuf>,
 }
 
 /// 项目统一检查：模块层诊断 + 类型检查（有作用域过滤器则走 scoped 入口）
@@ -88,6 +91,15 @@ fn flatten_items(prog: &dyad_syntax::Program) -> Vec<dyad_syntax::ast::Item> {
 }
 
 pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
+    load_project_with_main(manifest_dir, None)
+}
+
+/// 加载项目；`main_override` = 用户在命令行指定的 `.dyad` 文件（项目模式尊重传入路径）。
+/// 依赖发现仍按 manifest，主程序替换为 override（None → manifest entry）。
+pub fn load_project_with_main(
+    manifest_dir: &Path,
+    main_override: Option<&Path>,
+) -> Result<Project, String> {
     let (manifest, pkgs, _) = dyad_pkg::resolve_project(manifest_dir)?;
 
     // 依赖包先载入：拼接用 items，校验用 pkg_decls（两种模式共用）
@@ -122,10 +134,18 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
     }
 
     // 主程序先解析：有无本地 use 决定走模块语义还是拼接语义
-    let main_path = manifest_dir.join(&manifest.entry);
+    let main_path = match main_override {
+        Some(p) => p.to_path_buf(),
+        None => manifest_dir.join(&manifest.entry),
+    };
     let main_src = std::fs::read_to_string(&main_path)
         .map_err(|e| format!("E_MANIFEST: 读取入口 {} 失败：{e}", main_path.display()))?;
-    let main_prog = parse_src(&main_src, &manifest.entry, &main_path)?;
+    let main_stem = main_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .to_string();
+    let main_prog = parse_src(&main_src, &main_stem, &main_path)?;
     let has_local = main_prog
         .items
         .iter()
@@ -139,11 +159,11 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
                 continue;
             }
             let pkg_name = &u.path[0];
-            if BUILTIN_PREFIXES.contains(&pkg_name.as_str()) {
+            if crate::modules::is_builtin_prefix(pkg_name) {
                 continue;
             }
-            if pkg_name == &manifest.name {
-                continue; // 自引用（同包内 use）宽容
+            if pkg_name == &manifest.name || pkg_name == &main_stem {
+                continue; // 自引用（同包内 use / 指定文件即自身）宽容
             }
             match pkg_decls.get(pkg_name) {
                 Some(names) => {
@@ -160,7 +180,9 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
                 }
                 None => {
                     // 不在依赖中：本地文件模块且文件存在 → 模块解析器接管，否则报旧错
-                    let mut p = manifest_dir.to_path_buf();
+                    // （基准目录用主文件所在目录：项目模式可指向子目录中的文件）
+                    let base = main_path.parent().unwrap_or(manifest_dir);
+                    let mut p = base.to_path_buf();
                     for seg in &u.path {
                         p.push(seg);
                     }
@@ -194,7 +216,12 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
             });
         }
         inputs.push(crate::modules::ModuleInput {
-            name: manifest.name.clone(),
+            // 指定文件时入口模块名取文件 stem（默认入口沿用包名，保持既有语义）
+            name: if main_override.is_some() {
+                main_stem.clone()
+            } else {
+                manifest.name.clone()
+            },
             path: main_path,
             src: main_src,
             all_pub: false,
@@ -206,6 +233,7 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
             program: ms.program,
             scope: Some(ms.scope),
             module_diags: ms.diags,
+            loaded: ms.files,
         });
     }
 
@@ -215,6 +243,15 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
             return Err(format!("E_DUP: 顶层声明 {n} 重名：依赖包 {prev} 与主程序"));
         }
     }
+
+    // 扁平常量路径（无本地 use）：已加载 = 依赖入口 + 主程序；
+    // D0119 在此单独检查（有本地 use 时由 modules::resolve 覆盖）
+    let module_diags = crate::modules::builtin_shadow_diags(
+        &main_prog,
+        main_path.parent().unwrap_or(Path::new(".")),
+    );
+    let mut loaded: Vec<PathBuf> = pkgs.iter().map(|p| p.root.join(&p.entry)).collect();
+    loaded.push(main_path);
 
     let mut items = dep_items;
     items.extend(flatten_items(&main_prog));
@@ -226,8 +263,51 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
         pkgs,
         program: dyad_syntax::Program { items, orphan_docs },
         scope: None,
-        module_diags: Vec::new(),
+        module_diags,
+        loaded,
     })
+}
+
+/// 包内未被本次加载覆盖的 `.dyad` 源文件（递归；跳过隐藏目录/target/node_modules）。
+/// 项目模式 check/test 对入口不可达模块告警（D0120）：静默跳过会造成假绿。
+pub fn orphan_sources(manifest_dir: &Path, loaded: &[PathBuf]) -> Vec<PathBuf> {
+    let covered: HashSet<PathBuf> = loaded
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![manifest_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if name.starts_with('.') || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                stack.push(p);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("dyad") {
+                let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                if covered.contains(&canon) {
+                    continue;
+                }
+                // 仅含注释/空行的占位模块（如 DM3 预留 stub）不告警；
+                // 解析失败仍告警（无法确认其没有测试/声明）
+                let empty = std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|src| dyad_syntax::parse(&src).ok())
+                    .is_some_and(|prog| prog.items.is_empty());
+                if !empty {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// `dyad new <name>`：生成项目骨架

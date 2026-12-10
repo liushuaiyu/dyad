@@ -13,6 +13,6 @@ pub use interp::{
 };
 pub use interp::{value_eq, wildcard_match, Flow, Interp, RunOutcome, SnippetOut};
 pub use value::{
-    display, tags, ChannelState, HttpResponseState, HttpServerState, MutexHolder, MutexState,
-    Value, VmClosureVal,
+    display, register_enum_fields, tags, ChannelState, HttpResponseState, HttpServerState,
+    MutexHolder, MutexState, Value, VmClosureVal,
 };

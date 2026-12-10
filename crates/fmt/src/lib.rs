@@ -203,7 +203,8 @@ impl Fmt {
 
     fn use_decl(&mut self, u: &UseDecl) {
         self.docs(0, &u.doc);
-        let mut s = format!("use {}", u.path.join("."));
+        // 显式相对导入保留 `./`：否则 fmt 会把内建前缀同名模块的本地优先语义改坏
+        let mut s = format!("use {}{}", if u.rel { "./" } else { "" }, u.path.join("."));
         if let Some(sel) = &u.selective {
             s.push_str(&format!(".{{{}}}", sel.join(", ")));
         }
@@ -440,9 +441,21 @@ fn pattern(p: &Pattern) -> String {
             "({})",
             ps.iter().map(pattern).collect::<Vec<_>>().join(", ")
         ),
-        Pattern::Variant { path, payloads } => {
+        Pattern::Variant {
+            path,
+            payloads,
+            named,
+        } => {
             let mut s = path.join(".");
-            if let Some(ps) = payloads {
+            if let Some(ns) = named {
+                s.push_str(&format!(
+                    "({})",
+                    ns.iter()
+                        .map(|(n, p)| format!("{n}: {}", pattern(p)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            } else if let Some(ps) = payloads {
                 s.push_str(&format!(
                     "({})",
                     ps.iter().map(pattern).collect::<Vec<_>>().join(", ")
@@ -606,6 +619,17 @@ fn expr(e: &Expr) -> String {
                 items.iter().map(expr).collect::<Vec<_>>().join(", ")
             )
         }
+        // RFC-0009：Map 字面量规范形 `{"k": v, ...}`；空表 `{}`；保留键序
+        Expr::Map { entries, .. } => {
+            format!(
+                "{{{}}}",
+                entries
+                    .iter()
+                    .map(|(k, v)| format!("\"{}\": {}", escape_str_lit(k), expr(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         Expr::Path { segs, .. } => segs.join("."),
         Expr::Field { recv, name, .. } => format!("{}.{}", at_least(recv, 8), name),
         Expr::Method {
@@ -625,7 +649,23 @@ fn expr(e: &Expr) -> String {
             s.push_str(&format!("({})", args_str(args)));
             s
         }
-        Expr::Call { callee, args, .. } => format!("{}({})", at_least(callee, 8), args_str(args)),
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
+            // 显式类型实参（Channel[Int](1)）必须保留，否则 fmt 改变语义/类型推断
+            let mut s = at_least(callee, 8);
+            if !type_args.is_empty() {
+                s.push_str(&format!(
+                    "[{}]",
+                    type_args.iter().map(ty).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            s.push_str(&format!("({})", args_str(args)));
+            s
+        }
         Expr::Index { recv, idx, .. } => format!("{}[{}]", at_least(recv, 8), expr(idx)),
         Expr::Question { inner, .. } => format!("{}?", expr(inner)),
         Expr::UnaryNeg { inner, .. } => format!("-{}", at_least(inner, 8)),
@@ -710,10 +750,15 @@ impl Fmt {
 
 // ── 声明签名渲染（dyad doc 生成器复用；与 fmt 同源防"文档签名 ≠ 实际语法"漂移） ──
 
-/// struct 头行：`pub? struct Name:`
+/// struct 头行：`pub? struct Name[TP]:`；空 struct 无冒号 `pub? struct Name`
 pub fn struct_head(s: &StructDef) -> String {
     let pub_ = if s.is_pub { "pub " } else { "" };
-    format!("{pub_}struct {}:", s.name)
+    let head = format!("{pub_}struct {}{}", s.name, type_params(&s.type_params));
+    if s.fields.is_empty() {
+        head
+    } else {
+        format!("{head}:")
+    }
 }
 
 /// struct 字段行：`name: Type must ...`（不含缩进与文档注释）
@@ -731,9 +776,19 @@ pub fn enum_head(e: &EnumDef) -> String {
     format!("{pub_}enum {}{}:", e.name, type_params(&e.type_params))
 }
 
-/// enum 变体行：`Name(T, ...)`（无载荷变体无括号；不含缩进与文档注释）
+/// enum 变体行：`Name(limit: Int, got: Int)` / `Name(T, ...)` / 无载荷（不含缩进与文档注释）
 pub fn variant_line(v: &Variant) -> String {
-    if v.payload.is_empty() {
+    if !v.fields.is_empty() {
+        format!(
+            "{}({})",
+            v.name,
+            v.fields
+                .iter()
+                .map(|f| format!("{}: {}", f.name, ty(&f.ty)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else if v.payload.is_empty() {
         v.name.clone()
     } else {
         format!(

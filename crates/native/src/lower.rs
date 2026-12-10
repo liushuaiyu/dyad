@@ -81,6 +81,7 @@ pub fn buf_sizes(prog: &CompiledProgram) -> Vec<usize> {
                     Instr::IndexSet => -3,
                     Instr::Call { argc, .. } => 1 - *argc as i64,
                     Instr::MakeList(argc) | Instr::MakeTuple(argc) => 1 - *argc as i64,
+                    Instr::MakeMap { keys } => 1 - keys.len() as i64,
                     // 栈序 [f|recv, pos…, named…] → 结果
                     Instr::CallIndirect { argc, names } | Instr::CallMethod { argc, names, .. } => {
                         1 - (1 + *argc as i64 + names.len() as i64)
@@ -212,6 +213,7 @@ pub fn compile_all(prog: &Rc<CompiledProgram>) -> Result<Compiled, String> {
                     .collect(),
                 Instr::CallPy { names, .. } => names.clone(),
                 Instr::MakeStruct { fields, .. } => fields.clone(),
+                Instr::MakeMap { keys } => keys.clone(),
                 Instr::StrBuild { lits, .. } => lits.clone(),
                 Instr::MakeClosure { captures, .. } => captures.iter().map(|&s| s as u32).collect(),
                 // select 轮询（示例 4 / 决策 #12）：行 = [各臂接收者槽位…, has_default 标记]
@@ -761,6 +763,13 @@ fn lower_fn(
             Instr::MakeList(argc) => {
                 let ac = b.ins().iconst(types::I64, *argc as i64);
                 let call = b.ins().call(helpers[h::MAKE_LIST], &[rt_v, fbp, spv, ac]);
+                let res = b.inst_results(call)[0];
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
+            }
+            Instr::MakeMap { .. } => {
+                let tid = tids[i].expect("tables 构建遗漏 MakeMap");
+                let tv = b.ins().iconst(types::I64, tid as i64);
+                let call = b.ins().call(helpers[h::MAKE_MAP], &[rt_v, fbp, spv, tv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }

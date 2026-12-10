@@ -11,6 +11,22 @@ use std::rc::Rc;
 
 use dyad_syntax::ast::Block;
 
+thread_local! {
+    /// RFC-0007：enum 变体命名字段表（enum 名, 变体名）→ 字段名（空 = 位置载荷）
+    static ENUM_FIELD_NAMES: RefCell<HashMap<(String, String), Vec<String>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 登记 enum 变体字段名，供 [`display`] 输出 `V(field: value)`（RFC-0007）
+pub fn register_enum_fields(enum_name: &str, variant: &str, fields: &[String]) {
+    ENUM_FIELD_NAMES.with(|m| {
+        m.borrow_mut().insert(
+            (enum_name.to_string(), variant.to_string()),
+            fields.to_vec(),
+        );
+    });
+}
+
 /// 运行时值
 ///
 /// 布局契约（RFC-0004 native 后端，2026-11-12）：`#[repr(u64)]` + 显式判别值
@@ -62,6 +78,9 @@ pub enum Value {
     Mutex(Rc<RefCell<MutexState>>) = 22,
     /// MutexGuard[T]（Mutex.lock 返回；unlock 释放；`.v` 直取内值）
     MutexGuard(Rc<RefCell<MutexState>>) = 23,
+    /// http 请求头（RFC-0010）：保序、保留重复，名字保留原始大小写；
+    /// 仅由 interp 的 http server 装配产生
+    Headers(Rc<Vec<(String, String)>>) = 24,
 }
 
 /// http server 运行时状态：监听地址 + 注入 state + 已注册路由
@@ -160,6 +179,7 @@ pub mod tags {
     pub const CHANNEL: u64 = 21;
     pub const MUTEX: u64 = 22;
     pub const MUTEX_GUARD: u64 = 23;
+    pub const HEADERS: u64 = 24;
 }
 
 /// 闭包：参数 + 单表达式体 + 定义时的作用域快照（仅可捕获不可变绑定，快照共享 Rc）
@@ -337,21 +357,46 @@ pub fn display(v: &Value) -> String {
                     return s;
                 }
             }
-            let inner: Vec<String> = fields
+            // RFC-0012：HashMap 迭代序不确定 → 按字段名字典序输出，保证 Display 稳定
+            let mut items: Vec<(String, String)> = fields
                 .borrow()
                 .iter()
-                .map(|(k, v)| format!("{k}: {}", display(v)))
+                .map(|(k, v)| (k.clone(), display(v)))
+                .collect();
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            let inner: Vec<String> = items
+                .into_iter()
+                .map(|(k, v)| format!("{k}: {v}"))
                 .collect();
             format!("{name}({})", inner.join(", "))
         }
         Value::EnumVariant {
-            variant, payload, ..
+            enum_name,
+            variant,
+            payload,
         } => {
             if payload.is_empty() {
                 variant.clone()
             } else {
-                let inner: Vec<String> = payload.iter().map(display).collect();
-                format!("{variant}({})", inner.join(", "))
+                let names = ENUM_FIELD_NAMES.with(|m| {
+                    m.borrow()
+                        .get(&(enum_name.clone(), variant.clone()))
+                        .cloned()
+                });
+                match names {
+                    Some(ns) if !ns.is_empty() && ns.len() == payload.len() => {
+                        let inner: Vec<String> = ns
+                            .iter()
+                            .zip(payload)
+                            .map(|(n, v)| format!("{n}: {}", display(v)))
+                            .collect();
+                        format!("{variant}({})", inner.join(", "))
+                    }
+                    _ => {
+                        let inner: Vec<String> = payload.iter().map(display).collect();
+                        format!("{variant}({})", inner.join(", "))
+                    }
+                }
             }
         }
         Value::Closure(_) | Value::FnRef(_) | Value::VmClosure(_) => "<fn>".into(),
@@ -364,5 +409,7 @@ pub fn display(v: &Value) -> String {
         Value::PyHandle(_) => crate::py::repr_display(v),
         Value::HttpServer(_) => "<http server>".into(),
         Value::HttpResponse(_) => "<http response>".into(),
+        // RFC-0010：稳定文本，不展开头值（避免 Authorization 等敏感头进日志）
+        Value::Headers(_) => "<headers>".into(),
     }
 }

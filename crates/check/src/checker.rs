@@ -74,10 +74,12 @@ pub struct Checker {
     frame_dep_warned: std::collections::HashSet<String>,
     /// 具名函数与内建函数方案
     fns: HashMap<String, Vec<Scheme>>,
-    /// struct 字段表
-    structs: HashMap<String, Vec<(String, TyRef)>>,
+    /// struct 定义表（RFC-0008：泛型参数 + AST 字段类型，按类型实参惰性实例化）
+    structs: HashMap<String, StructInfo>,
     /// 用户声明的 enum 变体表（内建 Result/Option/JoinError 在模式匹配中特判）
     enums: HashMap<String, Vec<(String, Vec<TyRef>)>>,
+    /// enum 名 → 变体名 → 命名字段（RFC-0007；空 = 位置载荷变体）
+    enum_fields: HashMap<String, HashMap<String, Vec<String>>>,
     /// 用户 fn / impl 方法的泛型参数作用域栈（决策 #9 无界定案）：
     /// type_params 名 → 类型变量；conv_type 遇到这些名 → 变量（可实例化统一）
     gen_scopes: Vec<HashMap<String, TyRef>>,
@@ -104,6 +106,9 @@ pub struct Checker {
     pub bindings: HashMap<String, TyRef>,
     /// 宽容降级的记录（非诊断）
     pub notes: Vec<String>,
+    /// RFC-0009：空 Map 字面量 `{}` 的待判值类型变量（span, 变量, 所在函数）——
+    /// check_program 收尾时仍未绑定 → 无类型上下文，报 D0122
+    empty_maps: Vec<(dyad_syntax::Span, TyRef, String)>,
     /// D0106 去重：原型无 span，声明收集与函数体检查会对同一类型 conv 两次，
     /// 按内层类型显示串去重避免重复报告
     stack_option_seen: std::collections::HashSet<String>,
@@ -138,6 +143,15 @@ pub struct Checker {
 /// 模块作用域表：顶层函数最终名（含 impl 方法）→ 该文件可见符号集合
 pub type ModuleScope = HashMap<String, Rc<std::collections::HashSet<String>>>;
 
+/// struct 定义摘要（RFC-0008）：泛型参数 + AST 形式的字段类型。
+/// 字段类型在每次使用时按具体类型实参实例化（conv_type + gen_scope），
+/// 因此同一份定义可产出 `Box[Int]` / `Box[Float]` 等不同实例。
+#[derive(Debug, Clone)]
+struct StructInfo {
+    type_params: Vec<String>,
+    fields: Vec<(String, Type)>,
+}
+
 impl Checker {
     pub fn new() -> Self {
         let mut c = Checker {
@@ -154,6 +168,7 @@ impl Checker {
             fns: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
+            enum_fields: HashMap::new(),
             enum_spans: HashMap::new(),
             gen_scopes: Vec::new(),
             methods: HashMap::new(),
@@ -167,6 +182,7 @@ impl Checker {
             hover: HashMap::new(),
             bindings: HashMap::new(),
             notes: Vec::new(),
+            empty_maps: Vec::new(),
             stack_option_seen: std::collections::HashSet::new(),
             dyi: std::rc::Rc::new(dyad_syntax::dyi::DyiRegistry::default()),
             std_dyi: std::rc::Rc::new(dyad_syntax::dyi::DyiRegistry::stdlib().clone()),
@@ -207,6 +223,7 @@ impl Checker {
             "PyError",
             "Server",
             "Response",
+            "Headers",
             "None",
             "Failed",
             "Elapsed",
@@ -381,6 +398,33 @@ impl Checker {
         has_self: bool,
         f: impl FnOnce(&mut Checker, &[TyRef]) -> TyRef,
     ) {
+        self.def_method_reg(recv, name, n_gens, has_self, true, f);
+    }
+
+    /// 仅注册精确类型分派（不进入 method_index 候选池）：用于不透明注入类型。
+    /// 自由 Var 接收者按方法名 + 元数在候选池搜索（C2），若把该类方法放进去，
+    /// 会与同名同元数的通用方法争抢（如 `Headers.get` 与 `Map.get` 均为 1 元，
+    /// `json.parse` 结果上的 `m.get(k)` 会被错误物化为 Headers）。
+    fn def_method_exact(
+        &mut self,
+        recv: &str,
+        name: &str,
+        n_gens: usize,
+        has_self: bool,
+        f: impl FnOnce(&mut Checker, &[TyRef]) -> TyRef,
+    ) {
+        self.def_method_reg(recv, name, n_gens, has_self, false, f);
+    }
+
+    fn def_method_reg(
+        &mut self,
+        recv: &str,
+        name: &str,
+        n_gens: usize,
+        has_self: bool,
+        index: bool,
+        f: impl FnOnce(&mut Checker, &[TyRef]) -> TyRef,
+    ) {
         let gens: Vec<u32> = (0..n_gens).map(|_| self.new_var_id()).collect();
         let vars: Vec<TyRef> = gens.iter().map(|g| Rc::new(Ty::Var(*g))).collect();
         let ty = f(self, &vars);
@@ -392,7 +436,9 @@ impl Checker {
                 has_self,
             },
         );
-        self.method_index.entry(name.into()).or_default().push(sch);
+        if index {
+            self.method_index.entry(name.into()).or_default().push(sch);
+        }
     }
 
     /// 内建标准预导入（规格 §1.3）：覆盖三示例用到的部分
@@ -496,6 +542,10 @@ impl Checker {
                 named("Result", vec![named("List", vec![tstring()]), tstring()]),
             )
         });
+        // T-DM1-12：文件字节数（元数据，不读内容）
+        self.def_fn("fs.size", 0, |_c, _v| {
+            fn_ty(vec![tstring()], named("Result", vec![tint(), tstring()]))
+        });
         // fs.rename（P0）：文件/目录重命名/移动；跟随 fs 家族 Err(String) 风格
         self.def_fn("fs.rename", 0, |_c, _v| {
             fn_ty(
@@ -508,6 +558,9 @@ impl Checker {
         // 时钟值两后端各自读取（时间不可 parity 等值），类型/单调性由 parity 测
         self.def_fn("time.mono_ms", 0, |_c, _v| fn_ty(vec![], tint()));
         self.def_fn("time.unix_ms", 0, |_c, _v| fn_ty(vec![], tint()));
+        // T-DM1-12：微秒分辨率（<1 ms 性能门禁）；语义同毫秒版，仅单位不同
+        self.def_fn("time.mono_us", 0, |_c, _v| fn_ty(vec![], tint()));
+        self.def_fn("time.unix_us", 0, |_c, _v| fn_ty(vec![], tint()));
         // math 模块（P0）：除 pow/min/max 双参外全部 Float→Float；ln x≤0 / sqrt x<0
         // 运行时 Panic（文案两后端逐字一致 → parity 锁）
         for m in [
@@ -557,6 +610,13 @@ impl Checker {
         });
         self.def_method("Channel", "close", 1, true, |_c, v| {
             fn_ty(vec![named("Channel", vec![v[0].clone()])], tunit())
+        });
+        // T-DM1-07：非阻塞发送尝试（满/无就绪接收方 → false；已关闭 → Panic）
+        self.def_method("Channel", "try_send", 1, true, |_c, v| {
+            fn_ty(
+                vec![named("Channel", vec![v[0].clone()]), v[0].clone()],
+                tbool(),
+            )
         });
 
         // Mutex[T]（决策 #13，docs/标准库_v1.md §5.2）：guard 模式——
@@ -614,6 +674,30 @@ impl Checker {
         self.def_method("Server", "run", 1, true, |_c, v| {
             fn_ty(vec![named("Server", vec![v[0].clone()])], tnever())
         });
+        // RFC-0010：请求头不透明视图（handler 形参类型）。get 大小写不敏感，
+        // 重复头返回首个；all 保序返回全部同名值；names 按首次出现去重。
+        // 仅精确分派：Headers 只能由装配注入，不参与自由 Var 候选搜索（见 def_method_exact）
+        self.def_method_exact("Headers", "get", 0, true, |_c, _v| {
+            fn_ty(
+                vec![named("Headers", vec![]), tstring()],
+                named("Option", vec![tstring()]),
+            )
+        });
+        self.def_method_exact("Headers", "has", 0, true, |_c, _v| {
+            fn_ty(vec![named("Headers", vec![]), tstring()], tbool())
+        });
+        self.def_method_exact("Headers", "all", 0, true, |_c, _v| {
+            fn_ty(
+                vec![named("Headers", vec![]), tstring()],
+                named("List", vec![tstring()]),
+            )
+        });
+        self.def_method_exact("Headers", "names", 0, true, |_c, _v| {
+            fn_ty(
+                vec![named("Headers", vec![])],
+                named("List", vec![tstring()]),
+            )
+        });
 
         // http client（docs/标准库_v1.md §4.4）：连接失败/DNS → Err(String)；
         // 非 2xx 不是错误（status() 是数据）。Status 枚举本体由用户程序声明（§4.3）。
@@ -667,6 +751,15 @@ impl Checker {
 
         // 方法表
         self.def_method("String", "len", 0, true, |_c, _v| {
+            fn_ty(vec![tstring()], tint())
+        });
+        // Float.to_int（2026-12-10）：截断向零（对齐 Rust `as i64`；NaN → 0，
+        // 溢出饱和），不引入新语法，故按无争议小项直接定案
+        self.def_method("Float", "to_int", 0, true, |_c, _v| {
+            fn_ty(vec![tfloat()], tint())
+        });
+        // T-DM1-12：UTF-8 字节数（len 为字符数）
+        self.def_method("String", "byte_len", 0, true, |_c, _v| {
             fn_ty(vec![tstring()], tint())
         });
         // String 方法广度（待办 #22，2026-12-02）：find 下标为字符语义（同 len）
@@ -736,6 +829,21 @@ impl Checker {
                 vec![named("List", vec![v[0].clone()]), tint()],
                 named("List", vec![named("List", vec![v[0].clone()])]),
             )
+        });
+        // List.fold / sum（2026-12-10，无争议小项）：fold 泛型累加器 U；
+        // sum 仅 Int/Float 元素（混合按 Float，空表 → Int 0，非数值 → Panic）
+        self.def_method("List", "fold", 2, true, |_c, v| {
+            fn_ty(
+                vec![
+                    named("List", vec![v[0].clone()]),
+                    v[1].clone(),
+                    fn_ty(vec![v[1].clone(), v[0].clone()], v[1].clone()),
+                ],
+                v[1].clone(),
+            )
+        });
+        self.def_method("List", "sum", 1, true, |_c, v| {
+            fn_ty(vec![named("List", vec![v[0].clone()])], v[0].clone())
         });
         // List.sort / sort_by（P0）：就地升序稳定排序（Int/Float/String/Bool 元素，
         // 混合不可比较 → 运行时 Panic，文案 parity 锁）；cmp 返回负数 → a 在前
@@ -851,16 +959,38 @@ impl Checker {
     }
 
     /// AST 类型表达式 → Ty
+    /// 显式类型实参：与调用结果中同名类型的参数逐位统一（如 `Channel[Int](1)`）。
+    /// 仅当结果为具名类型且实参数量吻合时生效；否则保持既有推断行为。
+    fn apply_explicit_type_args(&mut self, t: TyRef, type_args: &[Type]) -> TyRef {
+        if type_args.is_empty() {
+            return t;
+        }
+        let tr = self.resolve(&t);
+        if let Ty::Named { args: targs, .. } = &*tr {
+            if targs.len() == type_args.len() {
+                for (a, ta) in targs.iter().zip(type_args) {
+                    let want = self.conv_type(ta);
+                    if let Err((got, exp)) = self.sub.unify(a, &want) {
+                        self.mismatch("显式类型实参与推断结果不一致", &exp, &got);
+                    }
+                }
+            }
+        }
+        t
+    }
+
     fn conv_type(&mut self, t: &Type) -> TyRef {
         match t {
             Type::Path { path, args } => {
                 let args: Vec<TyRef> = args.iter().map(|a| self.conv_type(a)).collect();
                 if path.len() == 1 && args.is_empty() {
-                    // 用户 fn 泛型参数名（决策 #9 无界）：优先于内建名表 → 类型变量
+                    // 泛型参数名（决策 #9 无界 / RFC-0008 impl 级）：由内向外查找，
+                    // 方法级 type_params 可遮蔽 impl / struct 的类型参数
                     if let Some(v) = self
                         .gen_scopes
-                        .last()
-                        .and_then(|s| s.get(&path[0]).cloned())
+                        .iter()
+                        .rev()
+                        .find_map(|s| s.get(&path[0]).cloned())
                     {
                         return v;
                     }
@@ -913,6 +1043,7 @@ impl Checker {
                             | "PyError"
                             | "Server"
                             | "Response"
+                            | "Headers"
                             | "Unit"
                     ) || self.declared_types.contains(n)
                         || self.externals.contains(n)
@@ -1045,12 +1176,23 @@ impl Checker {
         for item in &prog.items {
             match item {
                 Item::Struct(s) => {
-                    let fields = s
-                        .fields
-                        .iter()
-                        .map(|f| (f.name.clone(), self.conv_type(&f.ty)))
-                        .collect();
-                    self.structs.insert(s.name.clone(), fields);
+                    self.structs.insert(
+                        s.name.clone(),
+                        StructInfo {
+                            type_params: s.type_params.clone(),
+                            fields: s
+                                .fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.ty.clone()))
+                                .collect(),
+                        },
+                    );
+                    // 字段类型静态校验（D0102 等）：类型参数入作用域，避免误报未知类型
+                    let _ = self.push_gen_scope(&s.type_params);
+                    for f in &s.fields {
+                        self.conv_type(&f.ty);
+                    }
+                    self.gen_scopes.pop();
                     // must 约束定义校验（D0109）：名字与参数个数、format 格式名；
                     // 有约束的 struct 记入 must_structs（http 装配的 body 判据）
                     let saved_fn = self.cur_fn.clone();
@@ -1073,14 +1215,40 @@ impl Checker {
                         .variants
                         .iter()
                         .map(|v| {
-                            (
-                                v.name.clone(),
-                                v.payload.iter().map(|t| self.conv_type(t)).collect(),
-                            )
+                            let tys = if v.fields.is_empty() {
+                                v.payload.iter().map(|t| self.conv_type(t)).collect()
+                            } else {
+                                v.fields.iter().map(|f| self.conv_type(&f.ty)).collect()
+                            };
+                            (v.name.clone(), tys)
                         })
                         .collect();
                     self.enums.insert(e.name.clone(), variants);
                     self.enum_spans.insert(e.name.clone(), e.span);
+                    // RFC-0007：登记命名字段；检重复字段名（D0101）
+                    let saved_span = self.cur_span;
+                    self.cur_span = e.span;
+                    let mut field_map = HashMap::new();
+                    for v in &e.variants {
+                        if !v.fields.is_empty() {
+                            let mut names = Vec::new();
+                            for f in &v.fields {
+                                if names.iter().any(|n| n == &f.name) {
+                                    self.report(
+                                        "D0101",
+                                        format!(
+                                            "enum {} 变体 {} 字段名重复：{}",
+                                            e.name, v.name, f.name
+                                        ),
+                                    );
+                                }
+                                names.push(f.name.clone());
+                            }
+                            field_map.insert(v.name.clone(), names);
+                        }
+                    }
+                    self.cur_span = saved_span;
+                    self.enum_fields.insert(e.name.clone(), field_map);
                 }
                 Item::Fn(f) => {
                     self.cur_span = f.span;
@@ -1100,7 +1268,7 @@ impl Checker {
                         );
                         self.cur_fn = String::new();
                     }
-                    let sch = self.fn_scheme(f, None);
+                    let sch = self.fn_scheme(f, None, None, &[]);
                     // 用户 fn 重定义覆盖（REPL 语义）：整表 insert
                     self.fns.insert(f.name.clone(), vec![sch]);
                     // http server 装配校验（D0112）需要形参名/类型/默认值（Ty 不保名）
@@ -1145,24 +1313,55 @@ impl Checker {
         // 第二遍：逐函数检查函数体
         for item in &prog.items {
             match item {
-                Item::Fn(f) => self.check_fn(f, None),
+                Item::Fn(f) => self.check_fn(f, None, None),
                 Item::Impl(im) => {
-                    let self_ty = match &im.target {
-                        ImplTarget::Inherent { name, .. } => Some(named(name, vec![])),
-                        ImplTarget::From { .. } => None,
+                    let (self_ty, scope) = match &im.target {
+                        ImplTarget::Inherent { name, type_args } => {
+                            let (t, s, _) = self.impl_self_ty(name, type_args);
+                            (Some(t), Some(s))
+                        }
+                        ImplTarget::From { .. } => (None, None),
                     };
                     for f in &im.fns {
-                        self.check_fn(f, self_ty.clone());
+                        self.check_fn(f, self_ty.clone(), scope.as_ref());
                     }
                 }
                 _ => {}
             }
         }
+        // RFC-0009：空 Map 字面量 `{}` 的值类型变量在收尾时仍未绑定
+        // → 缺类型上下文（注解/实参/返回类型），报 D0122 并给出改写建议
+        for (sp, v, fname) in std::mem::take(&mut self.empty_maps) {
+            if matches!(&*self.resolve(&v), Ty::Var(_)) {
+                let saved_span = self.cur_span;
+                let saved_fn = self.cur_fn.clone();
+                self.cur_span = sp;
+                self.cur_fn = fname;
+                self.report(
+                    "D0122",
+                    "空 Map 字面量 `{}` 缺少类型上下文：请写 `let m: Map[String, V] = {}`，或作为带 Map 参数的实参/返回值",
+                );
+                self.cur_span = saved_span;
+                self.cur_fn = saved_fn;
+            }
+        }
     }
 
-    fn fn_scheme(&mut self, f: &FnDef, self_ty: Option<&TyRef>) -> Scheme {
+    fn fn_scheme(
+        &mut self,
+        f: &FnDef,
+        self_ty: Option<&TyRef>,
+        impl_scope: Option<&HashMap<String, TyRef>>,
+        impl_gens: &[u32],
+    ) -> Scheme {
+        // impl 级类型参数（RFC-0008）：`impl Box[T]` 的 T 在方法签名中可见
+        if let Some(sc) = impl_scope {
+            self.gen_scopes.push(sc.clone());
+        }
         // 用户 fn 泛型（决策 #9 无界定案）：type_params → 类型变量，签名实例化统一
-        let gens = self.push_gen_scope(&f.type_params);
+        let mut gens = self.push_gen_scope(&f.type_params);
+        // impl 隐式泛型变量并入 gens：每次调用实例化出新变量
+        gens.extend_from_slice(impl_gens);
         let params = f
             .params
             .iter()
@@ -1176,10 +1375,61 @@ impl Checker {
             .collect();
         let ret = f.ret.as_ref().map_or_else(tunit, |t| self.conv_type(t));
         self.gen_scopes.pop();
+        if impl_scope.is_some() {
+            self.gen_scopes.pop();
+        }
         Scheme {
             gens,
             ty: fn_ty(params, ret),
         }
+    }
+
+    /// impl 自类型与隐式泛型作用域（RFC-0008）：
+    /// `impl Box[T]` 中与 struct 类型参数同名的裸类型名视为隐式泛型变量；
+    /// `impl Box[Int]` 等具体实参照常转换。返回 (自类型, 类型参数作用域, 隐式泛型变量 id)，
+    /// 后者须并入方法方案 gens，调用点每次实例化才会换成新变量（多实例复用同一方法）。
+    fn impl_self_ty(
+        &mut self,
+        name: &str,
+        type_args: &[Type],
+    ) -> (TyRef, HashMap<String, TyRef>, Vec<u32>) {
+        let params = self
+            .structs
+            .get(name)
+            .map(|i| i.type_params.clone())
+            .unwrap_or_default();
+        let mut scope = HashMap::new();
+        let mut args = Vec::new();
+        let mut impl_gens = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let ty = match type_args.get(i) {
+                Some(Type::Path { path, args: ta })
+                    if ta.is_empty() && path.len() == 1 && &path[0] == p =>
+                {
+                    let v = self.fresh_var();
+                    if let Ty::Var(id) = &*v {
+                        impl_gens.push(*id);
+                    }
+                    scope.insert(p.clone(), v.clone());
+                    v
+                }
+                Some(ta) => self.conv_type(ta),
+                None => {
+                    let v = self.fresh_var();
+                    if let Ty::Var(id) = &*v {
+                        impl_gens.push(*id);
+                    }
+                    scope.insert(p.clone(), v.clone());
+                    v
+                }
+            };
+            args.push(ty);
+        }
+        // 多余实参：照常转换以产生诊断
+        for ta in type_args.iter().skip(params.len()) {
+            let _ = self.conv_type(ta);
+        }
+        (named(name, args), scope, impl_gens)
     }
 
     /// 建立泛型名作用域：每个 type_param 一个新变量；返回变量 id（供实例化）
@@ -1202,13 +1452,16 @@ impl Checker {
     }
 
     fn collect_impl(&mut self, im: &ImplDef) {
-        let (target, is_from) = match &im.target {
-            ImplTarget::Inherent { name, .. } => (name.clone(), false),
-            ImplTarget::From { for_name, .. } => (for_name.clone(), true),
+        let (target, self_ty, scope, impl_gens, is_from) = match &im.target {
+            ImplTarget::Inherent { name, type_args } => {
+                let (t, s, g) = self.impl_self_ty(name, type_args);
+                (name.clone(), Some(t), Some(s), g, false)
+            }
+            ImplTarget::From { for_name, .. } => (for_name.clone(), None, None, vec![], true),
         };
         for f in &im.fns {
             let has_self = f.params.first().map_or(false, |p| p.self_);
-            let sch = self.fn_scheme(f, Some(&named(&target, vec![])));
+            let sch = self.fn_scheme(f, self_ty.as_ref(), scope.as_ref(), &impl_gens);
             self.methods.entry(target.clone()).or_default().insert(
                 f.name.clone(),
                 MethodSig {
@@ -1222,9 +1475,18 @@ impl Checker {
         }
     }
 
-    fn check_fn(&mut self, f: &FnDef, self_ty: Option<TyRef>) {
+    fn check_fn(
+        &mut self,
+        f: &FnDef,
+        self_ty: Option<TyRef>,
+        impl_scope: Option<&HashMap<String, TyRef>>,
+    ) {
         self.cur_fn = f.name.clone();
         self.cur_span = f.span;
+        // impl 级类型参数（RFC-0008）：方法体内可引用 T（按实例化检查）
+        if let Some(sc) = impl_scope {
+            self.gen_scopes.push(sc.clone());
+        }
         // 泛型名作用域：函数体检查时 type_params 名 → 变量（与 fn_scheme 一致，
         // 单态化检查：T 作为未知类型变量参与统一，不做界约束——决策 #9 无界定案）
         let _gens = self.push_gen_scope(&f.type_params);
@@ -1255,6 +1517,9 @@ impl Checker {
         self.scopes.pop();
         self.mut_scopes.pop();
         self.gen_scopes.pop();
+        if impl_scope.is_some() {
+            self.gen_scopes.pop();
+        }
     }
 
     fn bind_local(&mut self, name: &str, ty: TyRef, mutable: bool) {
@@ -1277,6 +1542,33 @@ impl Checker {
         for (i, s) in self.scopes.iter().enumerate().rev() {
             if let Some(t) = s.get(name) {
                 return Some((i, t.clone()));
+            }
+        }
+        None
+    }
+
+    /// RFC-0009：赋值目标的根绑定名（`a` / `a.b[k]` / `a[i][j]` → `a`）；
+    /// 非绑定接收者（调用结果等）返回 None
+    fn assign_root_name(target: &Expr) -> Option<&str> {
+        match target {
+            Expr::Path { segs, .. } => segs.first().map(|s| s.as_str()),
+            Expr::Field { recv, .. } => Self::assign_root_name(recv),
+            Expr::Index { recv, .. } => Self::assign_root_name(recv),
+            _ => None,
+        }
+    }
+
+    /// 根绑定是否可变；None = 非局部绑定（宽容放行）
+    fn root_mutability(&self, name: &str) -> Option<bool> {
+        for (i, s) in self.scopes.iter().enumerate().rev() {
+            if s.contains_key(name) {
+                return Some(
+                    self.mut_scopes
+                        .get(i)
+                        .and_then(|m| m.get(name))
+                        .copied()
+                        .unwrap_or(false),
+                );
             }
         }
         None
@@ -1558,6 +1850,20 @@ impl Checker {
                 if let Err((a, _)) = self.sub.unify(&vt, &tt) {
                     self.mismatch("赋值类型不匹配", &tt, &a);
                 }
+                // RFC-0009：键/下标赋值要求根绑定可变（写入与 `m = ...` 口径一致）。
+                // 非局部绑定（外部/未知）宽容放行
+                if matches!(target, Expr::Index { .. }) {
+                    if let Some(root) = Self::assign_root_name(target) {
+                        if self.root_mutability(root) == Some(false) {
+                            self.report(
+                                "D0121",
+                                format!(
+                                    "不能写入不可变绑定 {root}：键/下标赋值需要 `let mut {root}`"
+                                ),
+                            );
+                        }
+                    }
+                }
                 // D0110：spawn 赋给简单变量 → 登记跟踪（覆盖旧绑定）
                 if let (Expr::Path { segs, .. }, Expr::Spawn { .. }) = (target, value) {
                     if segs.len() == 1 {
@@ -1667,8 +1973,12 @@ impl Checker {
                     }
                 }
             }
-            Pattern::Variant { path, payloads } => {
-                self.bind_variant_pattern(path, payloads.as_deref(), ty, mutable);
+            Pattern::Variant {
+                path,
+                payloads,
+                named,
+            } => {
+                self.bind_variant_pattern(path, payloads.as_deref(), named.as_deref(), ty, mutable);
             }
             Pattern::Literal(l) => {
                 let lt = match l {
@@ -1685,9 +1995,20 @@ impl Checker {
     }
 
     /// 载荷未知时按未知变量绑定子模式（避免级联误报）
-    fn bind_unknown_payload(&mut self, payloads: Option<&[Pattern]>, mutable: bool) {
+    fn bind_unknown_payload(
+        &mut self,
+        payloads: Option<&[Pattern]>,
+        named: Option<&[(String, Pattern)]>,
+        mutable: bool,
+    ) {
         if let Some(ps) = payloads {
             for p in ps {
+                let v = self.fresh_var();
+                self.bind_pattern(p, &v, mutable);
+            }
+        }
+        if let Some(ns) = named {
+            for (_, p) in ns {
                 let v = self.fresh_var();
                 self.bind_pattern(p, &v, mutable);
             }
@@ -1699,6 +2020,7 @@ impl Checker {
         &mut self,
         path: &[String],
         payloads: Option<&[Pattern]>,
+        named: Option<&[(String, Pattern)]>,
         ty: &TyRef,
         mutable: bool,
     ) {
@@ -1707,12 +2029,7 @@ impl Checker {
             Ty::Named { name, args } => (name.clone(), args.clone()),
             Ty::Var(_) | Ty::Unknown => {
                 // scrutinee 未知：载荷按未知变量绑定
-                if let Some(ps) = payloads {
-                    for p in ps {
-                        let v = self.fresh_var();
-                        self.bind_pattern(p, &v, mutable);
-                    }
-                }
+                self.bind_unknown_payload(payloads, named, mutable);
                 return;
             }
             _ => {
@@ -1740,7 +2057,7 @@ impl Checker {
                 _ => {
                     if path.len() == 1 {
                         self.report("D0101", format!("枚举 Result 没有变体 {last}"));
-                        self.bind_unknown_payload(payloads, mutable);
+                        self.bind_unknown_payload(payloads, named, mutable);
                         return;
                     }
                     vec![]
@@ -1752,7 +2069,7 @@ impl Checker {
                 _ => {
                     if path.len() == 1 {
                         self.report("D0101", format!("枚举 Option 没有变体 {last}"));
-                        self.bind_unknown_payload(payloads, mutable);
+                        self.bind_unknown_payload(payloads, named, mutable);
                         return;
                     }
                     vec![]
@@ -1764,7 +2081,7 @@ impl Checker {
                 _ => {
                     if path.len() == 1 {
                         self.report("D0101", format!("枚举 JoinError 没有变体 {last}"));
-                        self.bind_unknown_payload(payloads, mutable);
+                        self.bind_unknown_payload(payloads, named, mutable);
                         return;
                     }
                     vec![]
@@ -1796,40 +2113,117 @@ impl Checker {
                             self.report("D0101", format!("枚举 {en} 没有变体 {last}"));
                         }
                         // 外部枚举 / FFI：宽容，载荷按未知变量绑定
-                        self.bind_unknown_payload(payloads, mutable);
+                        self.bind_unknown_payload(payloads, named, mutable);
                         return;
                     }
                 }
             }
         };
-        match payloads {
-            Some(ps) => {
-                if ps.len() != payload.len() {
-                    self.report(
-                        "D0101",
-                        format!(
-                            "变体 {} 载荷数量不匹配：期望 {} 个，实际 {} 个",
-                            path.join("."),
-                            payload.len(),
-                            ps.len()
-                        ),
-                    );
-                    for p in ps {
-                        let v = self.fresh_var();
-                        self.bind_pattern(p, &v, mutable);
-                    }
-                } else {
-                    for (p, t) in ps.iter().zip(&payload) {
-                        self.bind_pattern(p, t, mutable);
-                    }
-                }
-            }
-            None => {
+        let field_key = if path.len() == 2 {
+            path[0].clone()
+        } else {
+            enum_name.clone()
+        };
+        let field_names = self
+            .enum_fields
+            .get(&field_key)
+            .and_then(|m| m.get(&last))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(ns) = named {
+            // RFC-0007 命名载荷模式
+            if field_names.is_empty() {
                 if !payload.is_empty() {
                     self.report(
                         "D0101",
-                        format!("变体 {} 需要载荷模式，如 {}(...)", path.join("."), last),
+                        format!("变体 {} 使用位置载荷，请按位置解构", path.join(".")),
                     );
+                }
+                for (_, p) in ns {
+                    let v = self.fresh_var();
+                    self.bind_pattern(p, &v, mutable);
+                }
+            } else {
+                let mut seen = vec![false; field_names.len()];
+                for (fname, p) in ns {
+                    match field_names.iter().position(|f| f == fname) {
+                        Some(i) => {
+                            if seen[i] {
+                                self.report(
+                                    "D0101",
+                                    format!("变体 {} 字段 {} 重复绑定", path.join("."), fname),
+                                );
+                            }
+                            seen[i] = true;
+                            if let Some(t) = payload.get(i) {
+                                self.bind_pattern(p, t, mutable);
+                            } else {
+                                let v = self.fresh_var();
+                                self.bind_pattern(p, &v, mutable);
+                            }
+                        }
+                        None => {
+                            self.report(
+                                "D0101",
+                                format!("变体 {} 没有字段 {}", path.join("."), fname),
+                            );
+                            let v = self.fresh_var();
+                            self.bind_pattern(p, &v, mutable);
+                        }
+                    }
+                }
+                for (i, f) in field_names.iter().enumerate() {
+                    if !seen[i] {
+                        self.report("D0101", format!("变体 {} 缺少字段 {}", path.join("."), f));
+                    }
+                }
+            }
+        } else if !field_names.is_empty() {
+            self.report(
+                "D0101",
+                format!(
+                    "变体 {} 使用命名字段，请按字段名解构，如 {}({}: ...)",
+                    path.join("."),
+                    last,
+                    field_names[0]
+                ),
+            );
+            if let Some(ps) = payloads {
+                for p in ps {
+                    let v = self.fresh_var();
+                    self.bind_pattern(p, &v, mutable);
+                }
+            }
+        } else {
+            match payloads {
+                Some(ps) => {
+                    if ps.len() != payload.len() {
+                        self.report(
+                            "D0101",
+                            format!(
+                                "变体 {} 载荷数量不匹配：期望 {} 个，实际 {} 个",
+                                path.join("."),
+                                payload.len(),
+                                ps.len()
+                            ),
+                        );
+                        for p in ps {
+                            let v = self.fresh_var();
+                            self.bind_pattern(p, &v, mutable);
+                        }
+                    } else {
+                        for (p, t) in ps.iter().zip(&payload) {
+                            self.bind_pattern(p, t, mutable);
+                        }
+                    }
+                }
+                None => {
+                    if !payload.is_empty() {
+                        self.report(
+                            "D0101",
+                            format!("变体 {} 需要载荷模式，如 {}(...)", path.join("."), last),
+                        );
+                    }
                 }
             }
         }
@@ -1906,12 +2300,32 @@ impl Checker {
                         wildcard = true;
                     }
                 }
-                Pattern::Variant { path, payloads } => {
+                Pattern::Variant {
+                    path,
+                    payloads,
+                    named,
+                } => {
                     let last = path.last().cloned().unwrap_or_default();
                     if let Some(i) = variants.iter().position(|(n, _)| *n == last) {
                         covered[i] = true;
                         let tys = &variants[i].1;
-                        if let Some(ps) = payloads {
+                        if let Some(ns) = named {
+                            let enum_key = match &*self.resolve(ty) {
+                                Ty::Named { name, .. } => Some(name.clone()),
+                                _ => None,
+                            };
+                            let field_names = enum_key
+                                .and_then(|en| self.enum_fields.get(&en).cloned())
+                                .and_then(|m| m.get(&last).cloned())
+                                .unwrap_or_default();
+                            for (fname, sp) in ns {
+                                if let Some(j) = field_names.iter().position(|f| f == fname) {
+                                    if j < tys.len() {
+                                        sub_pats[i][j].push(sp);
+                                    }
+                                }
+                            }
+                        } else if let Some(ps) = payloads {
                             if ps.len() == tys.len() {
                                 for (j, sp) in ps.iter().enumerate() {
                                     sub_pats[i][j].push(sp);
@@ -2027,6 +2441,39 @@ impl Checker {
                     tuple_ty(items.iter().map(|x| self.infer_expr(x)).collect())
                 }
             }
+            Expr::Map { entries, .. } => {
+                // RFC-0009：键恒 String；值建 fresh 变量并统一（异型值 D0101）。
+                // 空字面量 `{}` 的值类型待上下文绑定，收尾时未绑定 → D0122
+                let mut vty: Option<TyRef> = None;
+                for (_, ve) in entries {
+                    let t = self.infer_expr(ve);
+                    vty = Some(match vty {
+                        None => t,
+                        Some(prev) => {
+                            if self.sub.unify(&prev, &t).is_err() {
+                                self.report(
+                                    "D0101",
+                                    format!(
+                                        "Map 字面量值类型不一致：{} 与 {}",
+                                        ty_display(&self.resolve(&prev)),
+                                        ty_display(&t)
+                                    ),
+                                );
+                            }
+                            prev
+                        }
+                    });
+                }
+                match vty {
+                    Some(v) => named("Map", vec![tstring(), v]),
+                    None => {
+                        let v = self.fresh_var();
+                        self.empty_maps
+                            .push((self.cur_span, v.clone(), self.cur_fn.clone()));
+                        named("Map", vec![tstring(), v])
+                    }
+                }
+            }
             Expr::Path { segs, .. } => self.infer_path(segs),
             Expr::Field { recv, name, .. } => {
                 let rt = self.infer_expr(recv);
@@ -2053,7 +2500,12 @@ impl Checker {
                 };
                 self.infer_method_call(&rt, name, args, recv_var)
             }
-            Expr::Call { callee, args, .. } => match &**callee {
+            Expr::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } => match &**callee {
                 Expr::Path { segs, span: psp } => {
                     // hover：首段（接收者/被调函数名）类型记在首段列；
                     // 多段路径的调用结果类型记在末段列（段列 = 前段长 + 1 逐段推算）
@@ -2066,6 +2518,9 @@ impl Checker {
                         self.hover.entry((psp.line, psp.col)).or_insert(first);
                     }
                     let t = self.infer_call_path(segs, args);
+                    // 显式类型实参（Channel[Int](1)）：与调用结果中的类型参数统一，
+                    // 用于在无绑定注解时钉住泛型（如 `let q = Channel[Int](1)`）
+                    let t = self.apply_explicit_type_args(t, type_args);
                     if psp.line != 0 && segs.len() >= 2 {
                         let last_col = psp.col
                             + segs[..segs.len() - 1]
@@ -2366,6 +2821,30 @@ impl Checker {
         }
     }
 
+    /// 泛型参数 → 类型实参作用域；实参不足时补推断变量（RFC-0008）
+    fn struct_scope(&mut self, params: &[String], targs: &[TyRef]) -> HashMap<String, TyRef> {
+        let mut scope = HashMap::new();
+        for (i, p) in params.iter().enumerate() {
+            let t = match targs.get(i) {
+                Some(t) => t.clone(),
+                None => self.fresh_var(),
+            };
+            scope.insert(p.clone(), t);
+        }
+        scope
+    }
+
+    /// 取 struct 字段类型并按类型实参实例化（RFC-0008：运行时擦除，仅检查层替换）
+    fn struct_field_ty(&mut self, sname: &str, targs: &[TyRef], field: &str) -> Option<TyRef> {
+        let info = self.structs.get(sname)?.clone();
+        let fty = info.fields.iter().find(|(n, _)| n == field)?.1.clone();
+        let scope = self.struct_scope(&info.type_params, targs);
+        self.gen_scopes.push(scope);
+        let out = self.conv_type(&fty);
+        self.gen_scopes.pop();
+        Some(out)
+    }
+
     /// 字段访问（struct 字段；未知类型宽容，FFI 句柄属性 → Py）
     fn field_access(&mut self, ty: &TyRef, name: &str) -> TyRef {
         let tr = self.resolve(ty);
@@ -2397,11 +2876,7 @@ impl Checker {
             return self.fresh_var();
         }
         let field: Option<TyRef> = match &*tr {
-            Ty::Named { name: n, .. } => self
-                .structs
-                .get(n)
-                .and_then(|fs| fs.iter().find(|(fn_, _)| fn_ == name))
-                .map(|(_, t)| t.clone()),
+            Ty::Named { name: n, args } => self.struct_field_ty(n, args, name),
             _ => None,
         };
         match field {
@@ -2550,10 +3025,9 @@ impl Checker {
         }
         if segs.len() == 1 {
             let name = &segs[0];
-            // struct 字面量
-            let fields = self.structs.get(name).cloned();
-            if let Some(fields) = fields {
-                return self.check_struct_lit(name, &fields, args);
+            // struct 字面量（RFC-0008：泛型按字段实参推断类型实参）
+            if self.structs.contains_key(name) {
+                return self.check_struct_lit(name, args);
             }
             // 变量被调用：Py 句柄 / .dyi 类值（FFI，声明 throws）→ Result[Py, PyError]；
             // 函数值按签名检查实参；其余完全已知类型不可调用
@@ -2646,7 +3120,26 @@ impl Checker {
                 match vs.iter().find(|(n, _)| *n == segs[1]) {
                     Some((_, payload)) => {
                         let payload = payload.clone();
-                        self.check_call_args(args, &payload);
+                        let fields = self
+                            .enum_fields
+                            .get(&segs[0])
+                            .and_then(|m| m.get(&segs[1]))
+                            .cloned()
+                            .unwrap_or_default();
+                        if fields.is_empty() {
+                            if args.iter().any(|a| a.name.is_some()) {
+                                self.report(
+                                    "D0101",
+                                    format!(
+                                        "变体 {} 使用位置载荷，构造不支持命名实参",
+                                        segs.join(".")
+                                    ),
+                                );
+                            }
+                            self.check_call_args(args, &payload);
+                        } else {
+                            self.check_named_variant_args(&segs, &fields, args, &payload);
+                        }
                         return named(&segs[0], vec![]);
                     }
                     None => {
@@ -2706,7 +3199,23 @@ impl Checker {
         }
     }
 
-    fn check_struct_lit(&mut self, sname: &str, fields: &[(String, TyRef)], args: &[Arg]) -> TyRef {
+    /// struct 字面量构造（RFC-0008）：每个类型参数一个推断变量，字段实参按
+    /// 实例化后的字段类型统一；显式 `Box[Int](...)` 由 apply_explicit_type_args 钉住
+    fn check_struct_lit(&mut self, sname: &str, args: &[Arg]) -> TyRef {
+        let (type_params, field_defs) = self
+            .structs
+            .get(sname)
+            .cloned()
+            .map(|i| (i.type_params, i.fields))
+            .unwrap_or_default();
+        let targs: Vec<TyRef> = type_params.iter().map(|_| self.fresh_var()).collect();
+        let scope = self.struct_scope(&type_params, &targs);
+        self.gen_scopes.push(scope);
+        let fields: Vec<(String, TyRef)> = field_defs
+            .iter()
+            .map(|(n, t)| (n.clone(), self.conv_type(t)))
+            .collect();
+        self.gen_scopes.pop();
         for (i, a) in args.iter().enumerate() {
             let t = self.infer_expr(&a.value);
             let fty = match &a.name {
@@ -2737,7 +3246,7 @@ impl Checker {
                 ),
             }
         }
-        named(sname, vec![])
+        named(sname, targs)
     }
 
     fn infer_method_call(
@@ -2773,12 +3282,14 @@ impl Checker {
         // 方法调用语法按字段函数签名检查（运行时同序：impl 方法优先，字段回退）；
         // 字段非 fn 值则落回原 D0101 路径，文案不变
         if !exact_exists {
-            if let Ty::Named { name: tn, .. } = &*rtr {
+            if let Ty::Named {
+                name: tn,
+                args: targs,
+            } = &*rtr
+            {
                 let ft = self
-                    .structs
-                    .get(tn)
-                    .and_then(|fs| fs.iter().find(|(fn_, _)| fn_ == name))
-                    .map(|(_, t)| self.resolve(t));
+                    .struct_field_ty(tn, targs, name)
+                    .map(|t| self.resolve(&t));
                 if let Some(Ty::Fn { params, ret }) = ft.map(|t| (*t).clone()) {
                     self.check_call_args(args, &params);
                     return ret;
@@ -2882,10 +3393,27 @@ impl Checker {
         let Some(params) = self.fn_params.get(&handler_name).cloned() else {
             return; // 未知名/内建由常规调用检查报错
         };
-        let route_params: Vec<String> = route
-            .split('/')
-            .filter_map(|s| s.strip_prefix(':').map(|n| n.to_string()))
-            .collect();
+        // RFC-0011：段内「参数名 + 字面后缀」（`:id:pin` / `:file.json`）按同一解析函数
+        // 提取参数名；后缀不进入形参名。`:` 开头但参数名非法或尾冒号后缀 → D0112
+        let mut route_params: Vec<String> = Vec::new();
+        for seg in route.split('/') {
+            if let Some((name, suffix)) = dyad_syntax::parse_route_segment(seg) {
+                if suffix == ":" {
+                    self.report(
+                        "D0112",
+                        format!(
+                            "路由段 `{seg}` 的尾冒号后缀无意义：请写 `:name` 或 `:name:suffix`"
+                        ),
+                    );
+                }
+                route_params.push(name.to_string());
+            } else if seg.starts_with(':') {
+                self.report(
+                    "D0112",
+                    format!("路由段 `{seg}` 的参数名非法：须为 `[A-Za-z_][A-Za-z0-9_]*`"),
+                );
+            }
+        }
         for rp in &route_params {
             let Some((_, ty, _)) = params.iter().find(|(n, _, _)| n == rp) else {
                 self.report(
@@ -2906,8 +3434,10 @@ impl Checker {
                 );
             }
         }
-        // 非 :name 且无默认值的形参分类：must struct → body（§4.1 第 4 行），其余 → state
+        // 非 :name 且无默认值的形参分类：must struct → body（§4.1 第 4 行）、
+        // Headers → 请求头（RFC-0010，至多一个），其余 → state
         let mut body_names: Vec<String> = Vec::new();
+        let mut header_names: Vec<String> = Vec::new();
         let mut state_names: Vec<String> = Vec::new();
         let mut state_tys: Vec<Type> = Vec::new();
         for (n, ty, d) in &params {
@@ -2917,6 +3447,10 @@ impl Checker {
             if let Type::Path { path, args } = ty {
                 if args.is_empty() && path.len() == 1 && self.must_structs.contains(&path[0]) {
                     body_names.push(n.clone());
+                    continue;
+                }
+                if args.is_empty() && path.len() == 1 && path[0] == "Headers" {
+                    header_names.push(n.clone());
                     continue;
                 }
             }
@@ -2932,11 +3466,20 @@ impl Checker {
                 ),
             );
         }
+        if header_names.len() > 1 {
+            self.report(
+                "D0112",
+                format!(
+                    "handler `{handler_name}` 有多个 Headers 形参（{}）：请求头至多装配一个（docs/标准库_v1.md §4.1）",
+                    header_names.join(", ")
+                ),
+            );
+        }
         if state_names.len() > 1 {
             self.report(
                 "D0112",
                 format!(
-                    "handler `{handler_name}` 有多个无法装配的形参（{}）：至多一个 state 形参，其余须为路径参数、must struct（body）或有默认值（query）",
+                    "handler `{handler_name}` 有多个无法装配的形参（{}）：至多一个 state 形参，其余须为路径参数、must struct（body）、Headers（请求头）或有默认值（query）",
                     state_names.join(", ")
                 ),
             );
@@ -2983,6 +3526,7 @@ impl Checker {
                         | "PyError"
                         | "Server"
                         | "Response"
+                        | "Headers"
                 ) || self.structs.contains_key(name)
                     || self.enums.contains_key(name)
             }
@@ -3206,6 +3750,61 @@ impl Checker {
                         self.mismatch("实参类型不匹配", p, &x);
                     }
                 }
+            }
+        }
+    }
+
+    /// 命名载荷变体构造（RFC-0007）：按字段名对位、查缺失/重复/未知字段
+    fn check_named_variant_args(
+        &mut self,
+        path: &[String],
+        fields: &[String],
+        args: &[Arg],
+        payload: &[TyRef],
+    ) {
+        let mut provided = vec![false; fields.len()];
+        if args.iter().any(|a| a.name.is_none()) {
+            self.report(
+                "D0101",
+                format!("变体 {} 使用命名字段，构造请写字段名", path.join(".")),
+            );
+            for a in args {
+                self.infer_expr(&a.value);
+            }
+            return;
+        }
+        for a in args {
+            let Some(name) = &a.name else {
+                unreachable!("上面已处理位置实参");
+            };
+            match fields.iter().position(|f| f == name) {
+                Some(i) => {
+                    if provided[i] {
+                        self.report(
+                            "D0101",
+                            format!("变体 {} 字段 {} 重复赋值", path.join("."), name),
+                        );
+                    }
+                    provided[i] = true;
+                    let t = self.infer_expr(&a.value);
+                    if let Some(p) = payload.get(i) {
+                        if let Err((x, _)) = self.sub.unify(&t, p) {
+                            self.mismatch("变体字段类型不匹配", p, &x);
+                        }
+                    }
+                }
+                None => {
+                    self.report(
+                        "D0101",
+                        format!("变体 {} 没有字段 {}", path.join("."), name),
+                    );
+                    self.infer_expr(&a.value);
+                }
+            }
+        }
+        for (i, f) in fields.iter().enumerate() {
+            if !provided[i] {
+                self.report("D0101", format!("变体 {} 缺少字段 {}", path.join("."), f));
             }
         }
     }
