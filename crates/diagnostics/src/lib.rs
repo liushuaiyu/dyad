@@ -30,6 +30,7 @@
 //! | D0108  | Task 重复 join（结果一次性消费）        |
 //! | D0113  | select 臂操作须为 recv()/join() 方法调用 |
 //! | D0116  | 测试函数不应声明参数（dyad test 无参调用） |
+//! | D0117  | 裸标识符模式与 enum 变体同名（绑定模式误用，告警级不阻断） |
 
 /// 诊断严重度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,8 @@ pub struct Diagnostic {
     /// 错误码，如 "D0007"
     pub code: &'static str,
     pub severity: Severity,
+    /// 源文件名（C11 批：多文件项目诊断定位；空串 = 单文件/未知，渲染不带前缀）
+    pub file: String,
     /// 1 起始行号
     pub line: usize,
     /// 1 起始列号
@@ -85,13 +88,21 @@ impl Diagnostic {
     ///   → 用 and 显式连接：a < b and b < c
     ///   · 5:3: enum Status 定义于此
     /// ```
+    /// 带文件名时（C11 多文件项目）：
+    /// ```text
+    /// D0101 [error] engine.dyad:12:5: …
+    /// ```
     pub fn render(&self) -> String {
+        let pos = if self.file.is_empty() {
+            format!("{}:{}", self.line, self.col)
+        } else {
+            format!("{}:{}:{}", self.file, self.line, self.col)
+        };
         let mut s = format!(
-            "{} [{}] {}:{}: {}",
+            "{} [{}] {}: {}",
             self.code,
             self.severity.as_str(),
-            self.line,
-            self.col,
+            pos,
             self.message
         );
         if !self.hint.is_empty() {
@@ -118,7 +129,7 @@ impl Diagnostic {
 
     /// JSON 输出（手写转义，无 serde 依赖）
     /// ```json
-    /// {"code":"D0007","severity":"error","line":3,"col":9,"message":"…","hint":"…",
+    /// {"code":"D0007","severity":"error","file":"","line":3,"col":9,"message":"…","hint":"…",
     ///  "notes":[{"line":5,"col":3,"message":"…"}]}
     /// ```
     pub fn to_json(&self) -> String {
@@ -136,9 +147,10 @@ impl Diagnostic {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"code\":\"{}\",\"severity\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"hint\":\"{}\",\"notes\":[{}]}}",
+            "{{\"code\":\"{}\",\"severity\":\"{}\",\"file\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"hint\":\"{}\",\"notes\":[{}]}}",
             self.code,
             self.severity.as_str(),
+            json_escape(&self.file),
             self.line,
             self.col,
             json_escape(&self.message),
@@ -169,7 +181,7 @@ pub fn json_escape(s: &str) -> String {
 pub fn hint_for(code: &str) -> &'static str {
     match code {
         "D0001" => "Dyad 不支持此字符/语法。装饰器、宏、位运算等见规格 §9 不支持清单；如需元数据请用 doc 注释或显式声明",
-        "D0002" => "检查字符串引号是否配对；转义仅支持 \\\" 与 \\\\",
+        "D0002" => "检查字符串引号是否配对；转义支持 \\\" \\\\ \\n \\t \\r",
         "D0003" => "把制表符替换为空格（4 空格/层）。注意：带制表符的文件无法通过解析，需先修复再 fmt",
         "D0004" => "对齐到上级块的某个缩进层级；空行与纯注释行不影响缩进判定",
         "D0005" => "检查括号是否配对；括号内可自由换行，跨语句的未闭合括号会被拒绝",
@@ -192,11 +204,13 @@ pub fn hint_for(code: &str) -> &'static str {
         "D0110" => "spawn 得到的 Task 变量应消费：调用 join/join_timeout 收取结果与错误；若确不关心结果，直接 spawn 不绑定变量（结构化并发会在作用域收尾）",
         "D0113" => "select 臂只能监视 `ch.recv()` 或 `task.join()`（无实参方法调用）；其他逻辑移入臂体",
         "D0116" => "去掉测试函数的参数列表；测试需要的外部状态在函数体内自行构造（dyad test 以无参方式调用 test_ 前缀函数，每个测试用全新运行时实例隔离运行）",
+        "D0117" => "空载荷变体写成 `case X()`，带载荷变体写成 `case X(p)`（或带路径 `case T.X`）；若确要绑定同名变量请改名",
         _ => "详见 docs/语法规格_EBNF_v0.1.md",
     }
 }
 
-/// 便捷构造：按码生成完整诊断
+/// 便捷构造：按码生成完整诊断（file 默认空串 = 单文件/未知；多文件诊断
+/// 由 checker/modules 从 span.file 注入，C11 批）
 pub fn diagnostic(
     code: &'static str,
     line: usize,
@@ -206,6 +220,7 @@ pub fn diagnostic(
     Diagnostic {
         code,
         severity: Severity::Error,
+        file: String::new(),
         line,
         col,
         message: message.into(),

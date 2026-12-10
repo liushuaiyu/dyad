@@ -88,6 +88,40 @@ fn parens_grouped_recv_field() {
     assert!(out.contains("(-a).b"), "接收者括号丢失: {out}");
 }
 
+#[test]
+fn not_bang_normalize_and_rem() {
+    // C5 批：! 规范化为 not；% 同 */ 优先级；嵌套需括号还原
+    let out = assert_idempotent("fn f():\n    let a = !b\n    let c = d % e\n    let g = not (h and i)\n    let j = -(not k)\n");
+    assert!(out.contains("let a = not b"), "{out}");
+    assert!(out.contains("let c = d % e"), "{out}");
+    assert!(out.contains("let g = not (h and i)"), "{out}");
+    assert!(out.contains("let j = -(not k)"), "{out}");
+}
+
+#[test]
+fn control_chars_reescaped_on_writeback() {
+    // C7 批：AST 内真实换行/制表/回车写回必须重新转义（字面量禁跨行 D0002，
+    // 原样写回会撕裂源码），且 fmt 幂等
+    let out = assert_idempotent("fn f():\n    let s = \"a\\nb\\tc\"\n    return s\n");
+    assert!(
+        out.contains("let s = \"a\\nb\\tc\""),
+        "控制字符未转义: {out}"
+    );
+    // 每一物理行都完整（转义后的 \n 不撕裂 let 行）
+    assert!(
+        out.lines().any(|l| l.contains("let s = \"a\\nb\\tc\"")),
+        "写回撕裂了源码: {out}"
+    );
+}
+
+#[test]
+fn tuple_index_field_roundtrip() {
+    // C8 批：t.0 / xs[1].1 fmt 幂等
+    let out = assert_idempotent("fn f():\n    let a = t.0\n    let b = xs[1].1\n");
+    assert!(out.contains("let a = t.0"), "{out}");
+    assert!(out.contains("let b = xs[1].1"), "{out}");
+}
+
 // ── 渲染规则：关键语法形态 ─────────────────────────────────
 
 #[test]
@@ -390,4 +424,17 @@ fn comments_no_comments_source_unchanged() {
 fn orelse_operator_render() {
     let out = assert_idempotent("fn f(o: Int?):\n    return o orelse 1\n");
     assert!(out.contains("o orelse 1"), "{out}");
+}
+
+#[test]
+fn body_doc_comments_kept() {
+    // C12（T-DM1-01 残余缺口）：函数体内 `##` doc 注释无处附着声明——
+    // parser 降级 Program.orphan_docs，fmt 经旁路按原缩进复原（原先静默丢失）；
+    // 声明前 doc（顶层/字段）仍走 AST doc 通道，不受影响
+    let out = assert_idempotent(
+        "struct P:\n    ## 字段 doc\n    x: Int\n\nfn f(p: P) -> Int:\n    ## fn doc\n    if p.x > 0:\n        # 普通注释\n        return p.x\n    return 0\n",
+    );
+    assert!(out.contains("## 字段 doc"), "{out}");
+    assert!(out.contains("## fn doc"), "体 doc 被丢弃：{out}");
+    assert!(out.contains("# 普通注释"), "{out}");
 }

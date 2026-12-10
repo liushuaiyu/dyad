@@ -419,6 +419,7 @@ fn real_args_wasm(idx: usize) -> usize {
         | h::REGISTER_DEFER
         | h::ABORT_FRAME => 3, // (fb, sp, op/c)
         h::NEG
+        | h::NOT
         | h::RET_FN
         | h::RET_ERR_FN
         | h::ITER_MAKE

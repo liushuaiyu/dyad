@@ -73,7 +73,7 @@
       "patterns": [
         {
           "name": "keyword.control.dyad",
-          "match": "\\b(if|else|return|match|case|guard|defer|for|in|spawn|orelse)\\b"
+          "match": "\\b(if|else|return|match|case|guard|defer|for|in|spawn|orelse|not|while|break)\\b"
         },
         {
           "name": "keyword.declaration.dyad",
@@ -81,7 +81,7 @@
         },
         {
           "name": "keyword.operator.logical.dyad",
-          "match": "\\?|->|\\.\\.|\\.=|="
+          "match": "\\?|!|->|\\.\\.|\\.=|="
         }
       ]
     },

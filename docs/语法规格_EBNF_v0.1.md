@@ -28,18 +28,21 @@ DOC_COMMENT  = "##" 非换行字符* ;        文档注释，附着于紧随其�
                                             （仅允许空行间隔；进 LSP 与 AI 导出）
 ```
 
-### 1.3 保留字（24 个 + 保留命名空间）
+### 1.3 保留字（27 个 + 保留命名空间）
 
 ```
 keyword = "use" | "struct" | "must" | "enum" | "impl" | "fn" | "self"
         | "let" | "mut" | "guard" | "else" | "if" | "return" | "match"
-        | "case" | "in" | "and" | "or" | "orelse" | "as" | "defer" | "spawn" | "for"
+        | "case" | "in" | "and" | "or" | "orelse" | "not" | "as" | "defer" | "spawn" | "for"
+        | "while" | "break"
         | "select" ;
 ```
 
 > v0.1.1 修订：`for` 原漏列（§6 for_stmt 需要），补入。
 > v0.1.2 修订（示例 4 / 决策 #12）：补入 `select`（§10.8 select 语句，共 23 个）。
 > v0.1.3 修订（决策 #4，2026-11-27）：补入 `orelse`（共 24 个，§7.1 级 1）。
+> v0.1.4 修订（C4 批，2026-12-09）：补入 `while`/`break`（§6 while_stmt/break_stmt，共 26 个）。
+> v0.1.5 修订（C5 批，2026-12-09）：补入 `not`（§7.2 级 7，与 `!` 双形态，共 27 个）。
 
 | 附加保留 | 说明 |
 |----------|------|
@@ -168,15 +171,17 @@ literal_pat     = INT_LIT | FLOAT_LIT | STRING | "true" | "false" ;
 ```
 block       = ":" NEWLINE INDENT { stmt } DEDENT ;
 
-stmt        = let_stmt | guard_stmt | if_stmt | for_stmt | return_stmt
-            | defer_stmt | assign_stmt | select_stmt | expr_stmt ;
+stmt        = let_stmt | guard_stmt | if_stmt | for_stmt | while_stmt | break_stmt
+            | return_stmt | defer_stmt | assign_stmt | select_stmt | expr_stmt ;
 
 let_stmt    = "let" [ "mut" ] pattern [ ":" type ] "=" expr ;
             (* mut 显式可变（决策 #21）；v0.1.1 修订：补充可选类型标注，
                示例 2/3 使用（let mut out: List[Label] = []） *)
 guard_stmt  = "guard" [ "let" pattern "=" ] expr "else" block ;
 if_stmt     = "if" expr block [ "else" ( if_stmt | block ) ] ;
-for_stmt    = "for" pattern "in" expr block ;           (* 唯一循环结构（决策 #22） *)
+for_stmt    = "for" pattern "in" expr block ;           (* v0.1.4 前唯一循环结构（决策 #22） *)
+while_stmt  = "while" expr block ;                      (* C4 批 2026-12-09：条件循环；expr 应 Bool（D0104 同 if） *)
+break_stmt  = "break" ;                                 (* C4 批 2026-12-09：跳出一层循环；仅 while/for 体内合法（D0118） *)
 return_stmt = "return" [ expr ] ;
 defer_stmt  = "defer" expr ;                            (* 作用域退出 LIFO 执行（决策 #20） *)
 assign_stmt = lvalue ( "=" | "+=" | "-=" | "*=" | "/=" ) expr ;   (* 复合赋值仅数值类型（决策 #35） *)
@@ -238,10 +243,11 @@ and_expr    = cmp_expr { "and" cmp_expr } ;
 cmp_expr    = range_expr [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) range_expr ] ;
 range_expr  = add_expr [ ( ".." | "..=" ) add_expr ] ;
 add_expr    = mul_expr { ( "+" | "-" ) mul_expr } ;
-mul_expr    = unary { ( "*" | "/" ) unary } ;
-unary       = "-" unary | postfix ;
+mul_expr    = unary { ( "*" | "/" | "%" ) unary } ;
+unary       = "-" unary | "not" unary | "!" unary | postfix ;    (* not/! 同 AST：逻辑非，fmt 规范化为 not（C5 批）*)
 postfix     = primary { postfix_op } ;
 postfix_op  = "." IDENT [ type_args ] [ call_args ]     (* 方法带类型实参：.as[Tensor]() *)
+            | "." INT_LIT                               (* 元组下标字段：t.0 / t.1（C8 批） *)
             | "(" call_args ")"                          (* 调用 *)
             | "[" expr "]"                               (* 索引：row["text"] / enc["input_ids"] *)
             | "?" ;                                      (* Result 传播 *)
@@ -307,7 +313,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 
 **永久禁止**（定位声明主张 #3）：宏、装饰器/属性语法、运算符重载、隐式类型转换、隐式控制流、`import *`、一行多语句。
 
-**暂缓未定**（出现即报"尚未支持"编译错误）：`while`、`Map`/`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句——决策 #9 定案：无界泛型为 v0.x 正式答案，界语法等 trait 系统 RFC）、自定义 trait 定义、`not`/位运算、字符串格式化插值 `{x:.2f}`。
+**暂缓未定**（出现即报"尚未支持"编译错误）：~~`while`~~（✅ v0.1.4 C4 批已转正，见 §6 while_stmt）、`Map`/`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句——决策 #9 定案：无界泛型为 v0.x 正式答案，界语法等 trait 系统 RFC）、自定义 trait 定义、`not`/位运算、字符串格式化插值 `{x:.2f}`。
 
 ---
 
@@ -354,3 +360,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 | 13 | 词法层新增 `#` 行注释旁路表（`lex_tracked()`，`##` 文档注释不变仍走 token 流）；fmt 按语句/item 首行锚点插回：全行注释原缩进复原、行尾注释附回首行；UseDecl/ImplDef 补 span 作 item 锚点。语义零变化——注释仍非语法成分 | Phase 2 遗留销号（fmt 注释保留）；诊断码表同期新增 Severity::Hint，D0110 spawn 未 join 提示落地 |
 | 14 | 决策 #4 实现落地（2026-11-27）：§1.3 补入保留字 `orelse`（共 24 个）；§7.1 级 1 拆为 `or`（仅 Bool 短路）/ `orelse`（仅 Option 回退）；§7.2 or_expr 产生式同步；§6 `?` 注记改指 `orelse`。checker：Option 上用 `or` / Bool 上用 `orelse` 报 D0101 并互指正确写法；运行时拆指令 OrJump（Bool）/ OrElseJump（Option），interp/vm/native/wasm 四端同步 | 决策 #4 定案走实现：一种语义一种写法（定位主张 #3）；现有 Option 上 `or` 的用例与示例迁移至 `orelse` |
 | 15 | 模块系统 v0（2026-12-02）：§3 item 新增 `pub` 前缀（fn/struct/enum/impl 四种声明，`pub` 为上下文前缀而非保留字）；use_path 分隔符扩展为 `.` 或 `/`（`use ./sub/utils` 与 `use sub.utils` 同义，fmt 归一化点分段）。语义与诊断见《模块系统_v0.md》：默认文件私有，跨文件须 `pub` + 对方 `use`；新诊断码 D0115（模块符号未导出/不存在），循环导入报 E_CYCLE | 模块作用域落地：checker 作用域过滤器 + 模块解析器重命名链接，compile/interp/vm 消费展开后单 Program 零改动 |
+| 16 | while/break 落地（C4 批，2026-12-09）：§1.3 补入保留字 `while`/`break`（共 26 个）；§6 新增 while_stmt（`while expr block`，expr 应 Bool，D0104 同 if）与 break_stmt（仅 while/for 体内合法，新诊断码 D0118）；break 跳出最内层循环。实现：interp 加 Flow::Break（循环体执行处拦截）；compiler 用 Jump 组合（loop_start → cond → JumpIfFalse(kind=2) → body → Jump(loop_start)，break 编译为 Jump 占位、循环末统一 patch 到出口，for 体同步接入）；native/wasm 经既有 Jump/JumpIfFalse 指令自动支持，JumpIfFalse 的 guard:bool 升格为 kind:u8 文案选择（0=if 1=guard 2=while），四端 panic 文案逐字一致（parity 锁） | while/break 缺口是 DM1 实测最后的主要控制流降级点（差距分析 §3 #4）：FIFO 轮转/有界等待等模式靠递归或恒真 for 规避；决策 #22 "for 唯一循环结构"随之修订 |
+| 17 | 微语法三件套落地（C5 批，2026-12-09）：①§1.3 补入保留字 `not`（共 27 个）；§7.2 unary 新增 `"not" unary` 与 `"!" unary` 双形态（同 AST，fmt 规范化为 not；优先级高于比较——`not n >= 3` 即 `(not n) >= 3`，同 Rust `!n`）；操作数应 Bool，运行时非 Bool Panic「无法取非：…」四端逐字一致（parity 锁）。②`%` 运算符：mul_expr 补 `"%"`（与 `*` `/` 同级 6），Int 截断取余 / Float f64 rem 对齐 Rust（-7 % 3 == -1）；新增 Instr::Rem + native srem 快路径 + wasm I64RemS + 慢路径 h_binop op=10。③String.parse_float（标准库，见标准库_v1.md §6） | DM1 实测三缺口（T-DM1-02 商差法取模 / T-DM1-05 正分支取反 / T-DM1-06 逐段 json.parse）一并收口 |
+| 18 | 语言级换行转义落地（C7 批，2026-12-09）：字符串转义表 v0.2 扩展（原 `\" \\ {{ }}`）新增 `\n`（换行）`\t`（制表）`\r`（回车）；lexer 转义校验与 parser unescape_lit 同步（未知转义仍 D0002，hint 文案同步）；fmt 写回对控制字符强制重新转义（字面量禁跨行 D0002——AST 内真实换行原样写回会撕裂源码，fmt 幂等测试锁定）。反转义在 parser 层统一处理，interp/vm/native/wasm 四后端自动一致 | T-DM1-02 销号：换行此前只能走 JSON `"\\n"` 转义夹具（`str.chr(10)` 挂账随之取消）；DM4 MCP 行协议 `\uXXXX` 路径不受影响（`\\` → `\` 旧语义不变） |
+| 19 | 元组下标字段落地（C8 批，2026-12-09）：postfix_op 新增 `"." INT_LIT`（`t.0` / `t.1`；Field.name 存十进制文本）；checker field_access 按 Ty::Tuple 分派 → 元素类型（越界/非数字下标 D0101）；执行端 interp eval / vm GetField / h_get_field 三处各加 Tuple 臂（越界「下标越界：i（元组长度 n）」四端逐字一致 parity 锁；helper 单点覆盖 native+wasm）；fmt 幂等无需改动（Field 渲染按名直出） | T-DM1-03 销号：`List[(A, B)]` 消费此前只能 for-in 解构，按下标取元素的场景（reindex_submit 形态等）现可 `xs[i].1` 直取 |

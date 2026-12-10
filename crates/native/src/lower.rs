@@ -71,6 +71,7 @@ pub fn buf_sizes(prog: &CompiledProgram) -> Vec<usize> {
                     | Instr::Sub
                     | Instr::Mul
                     | Instr::Div
+                    | Instr::Rem
                     | Instr::Cmp(_)
                     | Instr::SetField(_)
                     | Instr::IndexGet
@@ -503,12 +504,14 @@ fn lower_fn(
                 b.def_var(sp, nsp);
                 b.ins().jump(next!(i), &[]);
             }
-            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div => {
+            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem => {
                 let op: i64 = match instr {
                     Instr::Add => 0,
                     Instr::Sub => 1,
                     Instr::Mul => 2,
-                    _ => 3,
+                    Instr::Div => 3,
+                    // C5 批：% 慢路径编码 10（binop_from 同表）
+                    _ => 10,
                 };
                 let a = slot_addr(&mut b, fbp, spv, -2 * VSZ);
                 let bb = slot_addr(&mut b, fbp, spv, -VSZ);
@@ -520,12 +523,14 @@ fn lower_fn(
                 let pa = b.ins().load(types::I64, memf(), a, 8);
                 let pb = b.ins().load(types::I64, memf(), bb, 8);
                 // wrap 语义对齐 interp release（见模块头注释）；
-                // 除零/溢出为进程级灾难（interp 侧同为 Rust panic），不设护栏
+                // 除零/溢出为进程级灾难（interp 侧同为 Rust panic），不设护栏；
+                // Rem：srem 即 Rust 截断取余，语义一致
                 let res = match instr {
                     Instr::Add => b.ins().iadd(pa, pb),
                     Instr::Sub => b.ins().isub(pa, pb),
                     Instr::Mul => b.ins().imul(pa, pb),
-                    _ => b.ins().sdiv(pa, pb),
+                    Instr::Div => b.ins().sdiv(pa, pb),
+                    _ => b.ins().srem(pa, pb),
                 };
                 let tag = b.ins().iconst(types::I64, tags::INT as i64);
                 b.ins().store(memf(), tag, a, 0);
@@ -555,6 +560,27 @@ fn lower_fn(
                 b.ins().jump(next!(i), &[]);
                 b.switch_to_block(slow);
                 let call = b.ins().call(helpers[h::NEG], &[rt_v, fbp, spv]);
+                let res = b.inst_results(call)[0];
+                protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
+            }
+            Instr::Not => {
+                // C5 批：逻辑非。Bool 快路径 payload xor 1 取反；非 Bool → h_not
+                let a = slot_addr(&mut b, fbp, spv, -VSZ);
+                let ta = b.ins().load(types::I64, memf(), a, 0);
+                let ok = b.ins().icmp_imm(IntCC::Equal, ta, tags::BOOL as i64);
+                let fast = b.create_block();
+                let slow = b.create_block();
+                b.ins().brif(ok, fast, &[], slow, &[]);
+                b.switch_to_block(fast);
+                let pa = b.ins().load(types::I64, memf(), a, 8);
+                let one = b.ins().iconst(types::I64, 1);
+                let res = b.ins().bxor(pa, one);
+                let tag = b.ins().iconst(types::I64, tags::BOOL as i64);
+                b.ins().store(memf(), tag, a, 0);
+                b.ins().store(memf(), res, a, 8);
+                b.ins().jump(next!(i), &[]);
+                b.switch_to_block(slow);
+                let call = b.ins().call(helpers[h::NOT], &[rt_v, fbp, spv]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);
             }
@@ -609,7 +635,7 @@ fn lower_fn(
             Instr::Jump(t) => {
                 b.ins().jump(blocks[*t as usize], &[]);
             }
-            Instr::JumpIfFalse { target, guard } => {
+            Instr::JumpIfFalse { target, kind } => {
                 let a = slot_addr(&mut b, fbp, spv, -VSZ);
                 let ta = b.ins().load(types::I64, memf(), a, 0);
                 let isb = b.ins().icmp_imm(IntCC::Equal, ta, tags::BOOL as i64);
@@ -626,7 +652,7 @@ fn lower_fn(
                     .brif(zero, blocks[*target as usize], &[], next!(i), &[]);
                 // 非 Bool → helper panic（VM 同文案）；按统一协议生成
                 b.switch_to_block(blk_slow);
-                let g = b.ins().iconst(types::I64, *guard as i64);
+                let g = b.ins().iconst(types::I64, *kind as i64);
                 let call = b.ins().call(helpers[h::JIF], &[rt_v, fbp, spv, g]);
                 let res = b.inst_results(call)[0];
                 protocol(&mut b, sp, res, next!(i), blk_err, blk_exit, blk_panic);

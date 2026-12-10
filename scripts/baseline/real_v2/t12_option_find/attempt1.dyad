@@ -1,8 +1,8 @@
 fn main():
     match "hello".find("lo"):
         case Some(i) => log.info("at {i}")
-        case None => log.info("not found")
+        case None() => log.info("not found")
 
     match "hello".find("z"):
         case Some(i) => log.info("at {i}")
-        case None => log.info("not found")
+        case None() => log.info("not found")

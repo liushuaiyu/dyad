@@ -222,6 +222,62 @@ fn selective_import_conflict_reports_euse() {
 }
 
 #[test]
+fn selective_import_name_not_hijacked_by_module_stem() {
+    // C6 批（T-DM1-06 回归锁）：本地文件模块 stem（calibrate.dyad）与
+    // 选择性导入符号名（embedder.{calibrate}）同名时，符号调用须解析到
+    // 导入符号而非被模块劫持（曾报"实参报 Map"）。三种形态均须 run 成功：
+    // ①非入口文件内选择导入 + 模块仅被其他文件导入 ②同文件双 use
+    // ③模块 stem 文件存在但完全未被导入
+    let tmp = tmpdir("hijack");
+    put(
+        &tmp,
+        "embedder.dyad",
+        "pub struct Embedder:\n    dim: Int\n\npub fn calibrate(e: Embedder) -> Float:\n    return 0.75\n",
+    );
+    put(
+        &tmp,
+        "calibrate.dyad",
+        "pub struct R:\n    tag: String\n\npub fn report(r: R) -> String:\n    return r.tag\n",
+    );
+    // ① 非入口文件选择导入；calibrate 模块被入口 use
+    let episodic = put(
+        &tmp,
+        "episodic.dyad",
+        "use embedder.{calibrate}\n\npub fn ep_probe() -> Float:\n    let e = Embedder(dim: 4)\n    return calibrate(e)\n",
+    );
+    let main = put(
+        &tmp,
+        "main.dyad",
+        "use calibrate.{R}\nuse episodic.{ep_probe}\n\nfn main():\n    let r = R(tag: \"ok\")\n    log.info(\"{r.tag}\")\n    log.info(\"{ep_probe()}\")\n",
+    );
+    let out = dyad().arg("run").arg(&main).output().unwrap();
+    assert!(out.status.success(), "run 失败：{}", out2s(&out));
+    assert!(out2s(&out).contains("0.75"), "{}", out2s(&out));
+    // ② 同文件双 use（ns calibrate + 符号 calibrate 并存）
+    let both = put(
+        &tmp,
+        "both.dyad",
+        "use calibrate.{R, report}\nuse embedder.{calibrate}\n\npub fn both_probe() -> Float:\n    let e = Embedder(dim: 4)\n    return calibrate(e)\n\npub fn both_tag() -> String:\n    return report(R(tag: \"x\"))\n",
+    );
+    let main2 = put(
+        &tmp,
+        "main2.dyad",
+        "use both.{both_probe, both_tag}\n\nfn main():\n    log.info(\"{both_probe()}\")\n    log.info(\"{both_tag()}\")\n",
+    );
+    let out = dyad().arg("run").arg(&main2).output().unwrap();
+    assert!(
+        out.status.success(),
+        "同文件双 use run 失败：{}",
+        out2s(&out)
+    );
+    assert!(out2s(&out).contains("0.75"), "{}", out2s(&out));
+    assert!(out2s(&out).contains("x"), "{}", out2s(&out));
+    // ③ check 通过（覆盖类型检查路径）
+    let out = dyad().arg("check").arg(&episodic).output().unwrap();
+    assert!(out.status.success(), "check 失败：{}", out2s(&out));
+}
+
+#[test]
 fn cross_module_collision_is_mangled() {
     let tmp = tmpdir("mangle");
     // a/b 各自私有同名 add：各自文件内引用互不串线
@@ -286,4 +342,57 @@ fn single_file_without_use_unchanged() {
     let out = dyad().arg("run").arg(&main).output().unwrap();
     assert!(out.status.success(), "{}", out2s(&out));
     assert!(out2s(&out).contains("3"));
+}
+
+#[test]
+fn diag_carries_source_file_name() {
+    // C11（T-DM1-01）：多文件项目下诊断须定位到真实来源文件——
+    // ①类型错误在模块文件 → 文件名前缀 utils.dyad:行:列；②D0115 未导出 → main.dyad 前缀
+    let tmp = tmpdir("diagfile");
+    put(
+        &tmp,
+        "dyad.toml",
+        "[package]\nname = \"diagfile\"\nversion = \"0.1.0\"\n",
+    );
+    put(
+        &tmp,
+        "utils.dyad",
+        "pub fn helper(n: Int) -> Int:\n    return n + \"a\"\n",
+    );
+    let main = put(
+        &tmp,
+        "main.dyad",
+        "use utils.{helper}\n\nfn main():\n    let x = helper(1)\n    log.info(\"{x}\")\n",
+    );
+    let out = dyad().arg("check").arg(&main).output().unwrap();
+    let s = out2s(&out);
+    assert!(s.contains("utils.dyad:2:12"), "模块文件诊断未带文件名：{s}");
+
+    put(
+        &tmp,
+        "utils.dyad",
+        "fn secret() -> Int:\n    return 1\n\npub fn helper(n: Int) -> Int:\n    return n\n",
+    );
+    put(
+        &tmp,
+        "main.dyad",
+        "use utils.{secret}\n\nfn main():\n    log.info(\"{secret()}\")\n",
+    );
+    let out = dyad().arg("check").arg(&main).output().unwrap();
+    let s = out2s(&out);
+    assert!(
+        s.contains("main.dyad:1:1") && s.contains("D0115"),
+        "D0115 未带文件名：{s}"
+    );
+}
+
+#[test]
+fn single_file_diag_no_file_prefix() {
+    // C11 零回归：单文件模式（无 dyad.toml）诊断保持 "行:列" 原格式
+    let tmp = tmpdir("nojson");
+    let main = put(&tmp, "main.dyad", "fn main():\n    let x = 1 + \"a\"\n");
+    let out = dyad().arg("check").arg(&main).output().unwrap();
+    let s = out2s(&out);
+    assert!(s.contains("D0101 [error] 2:13"), "单文件诊断格式变化：{s}");
+    assert!(!s.contains(".dyad:"), "单文件诊断不应带文件名：{s}");
 }

@@ -97,7 +97,7 @@ fn store_frame_sp(f: &mut Function, meta_off: u32, val_local: u32) {
 // ── helper wasm 侧元数据 ──
 
 /// 第 2/3 步用到的 helper（下标即 h::* 常量；顺序 = import 注册序 = 模块函数下标序）
-const USED: [usize; 47] = [
+const USED: [usize; 48] = [
     // 第 1 步 8 个
     h::BINOP,
     h::NEG,
@@ -155,6 +155,8 @@ const USED: [usize; 47] = [
     // host 侧 rt.ret/cur_idx 状态经此对 helper 保存恢复）
     h::DIRECT_PRE,
     h::DIRECT_POST,
+    // C5 批：逻辑非（Not lowering 快路径回退）
+    h::NOT,
 ];
 
 /// helper 真实参数个数（含 rt）——与 helpers.rs 各 `extern "C" fn` 定义逐一核对；
@@ -185,6 +187,7 @@ fn real_args(idx: usize) -> usize {
         | h::ABORT_FRAME
         | h::DIRECT_PRE => 4, // (fb, sp/dst_off, op/c)
         h::NEG
+        | h::NOT
         | h::RET_FN
         | h::RET_ERR_FN
         | h::ITER_MAKE
@@ -628,7 +631,9 @@ fn int_binop(f: &mut Function, sp: u32, res: u32, a: &SlotAddr, b: &SlotAddr, op
         0 => f.instruction(&I::I64Add),
         1 => f.instruction(&I::I64Sub),
         2 => f.instruction(&I::I64Mul),
-        _ => f.instruction(&I::I64DivS),
+        3 => f.instruction(&I::I64DivS),
+        // C5 批：% 取模，srem = Rust 截断取余语义（op=10 慢路径同编码）
+        _ => f.instruction(&I::I64RemS),
     };
     store_tag_payload(f, sp, res, a);
     bump_sp(f, sp, -VSZ);
@@ -938,12 +943,14 @@ fn emit_instr(
             copy_val(f, sp, &SlotAddr::Dyn(-VSZ), &SlotAddr::Dyn(0));
             bump_sp(f, sp, VSZ);
         }
-        Instr::Add | Instr::Sub | Instr::Mul | Instr::Div => {
+        Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem => {
             let op: i64 = match instr {
                 Instr::Add => 0,
                 Instr::Sub => 1,
                 Instr::Mul => 2,
-                _ => 3,
+                Instr::Div => 3,
+                // C5 批：% 慢路径编码 10（binop_from 同表）
+                _ => 10,
             };
             int_binop(
                 f,
@@ -973,12 +980,39 @@ fn emit_instr(
             protocol(f, sp, res);
             f.instruction(&I::End);
         }
+        Instr::Not => {
+            // C5 批：逻辑非。Bool 快路径 payload xor 1 写回（净栈效应 0，同 Neg）；
+            // 非 Bool → h_not（文案对齐 interp/vm）
+            f.instruction(&I::Block(BlockType::Empty));
+            f.instruction(&I::Block(BlockType::Empty));
+            tag_is(f, sp, &SlotAddr::Dyn(-VSZ), tags::BOOL);
+            f.instruction(&I::I32Eqz);
+            f.instruction(&I::BrIf(0)); // 非 Bool → slow
+                                        // fast：payload xor 1 写回槽位（tag 保持 BOOL）
+            load64(f, sp, &SlotAddr::Dyn(-VSZ), 8);
+            f.instruction(&I::I64Const(1));
+            f.instruction(&I::I64Xor);
+            f.instruction(&I::LocalSet(res));
+            store_addr(
+                f,
+                sp,
+                &SlotAddr::Dyn(-VSZ),
+                0,
+                &I::I64Const(tags::BOOL as i64),
+            );
+            store_addr(f, sp, &SlotAddr::Dyn(-VSZ), 8, &I::LocalGet(res));
+            f.instruction(&I::Br(1));
+            f.instruction(&I::End);
+            call_helper(f, Some(sp), hidx(h::NOT), &[]);
+            protocol(f, sp, res);
+            f.instruction(&I::End);
+        }
         Instr::Cmp(k) => {
             // 双 INT 快路径 + h_binop(4+k) 慢路径（h_binop 复用同一 helper）
             cmp_inner(f, sp, res, *k, binop_idx);
         }
         Instr::Jump(t) => emit_branch(f, nest, p, *t, targets),
-        Instr::JumpIfFalse { target, guard } => {
+        Instr::JumpIfFalse { target, kind } => {
             // Bool 快路径内联：false → 跳 target；true → 直线继续；非 Bool → h_jif
             f.instruction(&I::Block(BlockType::Empty)); // $done
             f.instruction(&I::Block(BlockType::Empty)); // $slow
@@ -995,7 +1029,7 @@ fn emit_instr(
             f.instruction(&I::Br(2)); // true → 退出 $done（If=0, $slow=1, $done=2）
             f.instruction(&I::End);
             f.instruction(&I::End); // $slow 收口 → slow 落点
-            call_helper(f, Some(sp), hidx(h::JIF), &[*guard as i64]);
+            call_helper(f, Some(sp), hidx(h::JIF), &[*kind as i64]);
             protocol(f, sp, res);
             f.instruction(&I::End); // $done
         }

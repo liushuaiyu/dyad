@@ -49,19 +49,41 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
     parse_tokens(toks)
 }
 
+/// 源码 → token 流 → AST，span 挂到注册的源文件（C11 多文件诊断定位：
+/// 模块系统/依赖拼接各单元独立解析，行列须带文件名才不误导）
+pub fn parse_in_file(src: &str, file_name: &str) -> Result<Program, ParseError> {
+    let file_id = register_source_file(file_name);
+    let toks = lex(src)?;
+    parse_tokens_in(toks, file_id)
+}
+
 /// token 流 → AST
 pub fn parse_tokens(toks: Vec<Token>) -> Result<Program, ParseError> {
-    Parser::new(toks).program()
+    Parser::new(toks, 0).program()
+}
+
+/// token 流 → AST（file_id = 源文件表下标，C11）
+pub fn parse_tokens_in(toks: Vec<Token>, file_id: u32) -> Result<Program, ParseError> {
+    Parser::new(toks, file_id).program()
 }
 
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// 源文件表下标（span_here 采集点统一注入；0 = 单文件/未知）
+    file_id: u32,
+    /// 函数体内孤儿 doc 注释（C12，body_orphan_docs 采集）
+    orphan_docs: Vec<(usize, usize, String)>,
 }
 
 impl Parser {
-    fn new(toks: Vec<Token>) -> Self {
-        Parser { toks, pos: 0 }
+    fn new(toks: Vec<Token>, file_id: u32) -> Self {
+        Parser {
+            toks,
+            pos: 0,
+            file_id,
+            orphan_docs: Vec::new(),
+        }
     }
 
     // ── 基础工具 ────────────────────────────────────────────
@@ -99,6 +121,7 @@ impl Parser {
         Span {
             line: self.peek().line,
             col: self.peek().col,
+            file: self.file_id,
         }
     }
 
@@ -152,6 +175,16 @@ impl Parser {
         docs
     }
 
+    /// 函数体内的文档注释降级（C12）：`##` 仅声明前合法（Rust 同模型），
+    /// 体位置无处附着——记录 (行, 列, 文本) 进 Program.orphan_docs，
+    /// fmt 经注释旁路按原缩进插回
+    fn body_orphan_docs(&mut self) {
+        while self.at(Tk::DocComment) {
+            let t = self.bump();
+            self.orphan_docs.push((t.line, t.col, t.text.clone()));
+        }
+    }
+
     /// 语句结束：必须换行；以缩进块收尾的语句（if/guard/for/match）可省略
     fn end_of_stmt(&mut self, block_ended: bool) -> Result<(), ParseError> {
         if self.eat(Tk::Newline) {
@@ -196,7 +229,7 @@ impl Parser {
         self.expect(Tk::Indent)?;
         let mut stmts = Vec::new();
         loop {
-            self.collect_docs(); // 函数体内的文档注释按注释处理
+            self.body_orphan_docs(); // 函数体内的文档注释降级旁路（C12），不静默丢失
             self.skip_newlines();
             if self.eat(Tk::Dedent) {
                 break;
@@ -207,6 +240,20 @@ impl Parser {
             stmts.push(self.parse_stmt()?);
         }
         Ok(Block { stmts, tail: None })
+    }
+
+    /// 块形式臂（match/select `case P:`）：末尾纯表达式提升为臂值（C14 探针
+    /// 撞出——plain_block 恒 tail=None 使块臂在值上下文只能得 Unit；编译层
+    /// Block.tail 四端早已支持）。区别于 fn/控制流块：不引入隐式返回语义。
+    /// 仅当末条是纯表达式语句才提升（赋值等语句保持 Stmt 形态，不可 pop 丢弃）
+    fn arm_block(&mut self) -> Result<Block, ParseError> {
+        let mut b = self.plain_block()?;
+        if matches!(b.stmts.last(), Some(Stmt::Expr(_, _))) {
+            if let Some(Stmt::Expr(e, _)) = b.stmts.pop() {
+                b.tail = Some(Box::new(e));
+            }
+        }
+        Ok(b)
     }
 
     // ── 程序与顶层声明 ──────────────────────────────────────
@@ -244,7 +291,10 @@ impl Parser {
             };
             items.push(item);
         }
-        Ok(Program { items })
+        Ok(Program {
+            items,
+            orphan_docs: std::mem::take(&mut self.orphan_docs),
+        })
     }
 
     /// `pub` 后是否紧跟四种可导出声明（区分以 pub 作名字的标识符）
@@ -684,6 +734,23 @@ impl Parser {
                     span: sp,
                 }
             }
+            Tk::While => {
+                // C4 批：`while <cond>:` + 缩进块（与 if 同款块形态）
+                self.bump();
+                let cond = self.parse_expr()?;
+                let body = self.std_block()?;
+                block_ended = true;
+                Stmt::While {
+                    cond,
+                    body,
+                    span: sp,
+                }
+            }
+            Tk::Break => {
+                self.bump();
+                block_ended = false;
+                Stmt::Break(sp)
+            }
             Tk::Return => {
                 self.bump();
                 let value = if matches!(self.peek().kind, Tk::Newline | Tk::Dedent | Tk::Eof) {
@@ -868,6 +935,7 @@ impl Parser {
                 Tk::Minus => (BinOp::Sub, 5),
                 Tk::Star => (BinOp::Mul, 6),
                 Tk::Slash => (BinOp::Div, 6),
+                Tk::Percent => (BinOp::Rem, 6),
                 _ => break,
             };
             if prec < min_prec {
@@ -926,6 +994,14 @@ impl Parser {
                 inner: Box::new(self.parse_unary()?),
                 span: sp,
             })
+        } else if self.at(Tk::Not) || self.at(Tk::Bang) {
+            // C5 批：逻辑非双形态 not / !（同 AST，fmt 规范化为 not）
+            let sp = self.span_here();
+            self.bump();
+            Ok(Expr::UnaryNot {
+                inner: Box::new(self.parse_unary()?),
+                span: sp,
+            })
         } else {
             self.parse_postfix()
         }
@@ -942,6 +1018,11 @@ impl Parser {
                     let name = if self.at(Tk::As) && self.at2(Tk::LBracket) {
                         self.bump();
                         "as".to_string()
+                    } else if self.at(Tk::Int) {
+                        // C8 批：元组下标字段 `t.0` / `t.1`（Field.name 存十进制文本，
+                        // checker 按 Ty::Tuple 分派、执行端按下标取元素）
+                        let tok = self.bump();
+                        tok.text
                     } else {
                         self.expect(Tk::Ident)?.text
                     };
@@ -1217,7 +1298,20 @@ impl Parser {
             }
             self.expect(Tk::Case)?;
             let pat = self.parse_pattern(true)?;
+            let arrow = self.peek().clone();
             let body = if self.eat(Tk::FatArrow) {
+                // `case P =>` 臂体须为与 => 同行的单表达式；后接换行块/赋值是常见
+                // 误写（T-DM1-03 教训：此前报错定位在块首行，排查易误导）——
+                // 定位到 => 处并给出块形式改法
+                if matches!(self.peek().kind, Tk::Newline | Tk::Dedent | Tk::Eof) {
+                    return Err(ParseError {
+                        code: "D0006",
+                        line: arrow.line,
+                        col: arrow.col,
+                        msg: "`case P =>` 臂体应为单表达式且与 => 同行；多语句或含赋值的臂请用块形式 `case P:`"
+                            .into(),
+                    });
+                }
                 // 臂内表达式允许 return（规格修订 #4）
                 if self.at(Tk::Return) {
                     let rsp = self.span_here();
@@ -1233,7 +1327,7 @@ impl Parser {
                 }
             } else {
                 self.expect(Tk::Colon)?;
-                MatchBody::Block(self.plain_block()?)
+                MatchBody::Block(self.arm_block()?)
             };
             arms.push(MatchArm { pat, body });
         }
@@ -1290,7 +1384,18 @@ impl Parser {
                 let op = self.parse_binary(1)?;
                 (bind, Some(op), false)
             };
+            let arrow = self.peek().clone();
             let body = if self.eat(Tk::FatArrow) {
+                // 同 match 臂：=> 后接换行/赋值定位到 => 处并给块形式改法（T-DM1-03）
+                if matches!(self.peek().kind, Tk::Newline | Tk::Dedent | Tk::Eof) {
+                    return Err(ParseError {
+                        code: "D0006",
+                        line: arrow.line,
+                        col: arrow.col,
+                        msg: "`case P =>` 臂体应为单表达式且与 => 同行；多语句或含赋值的臂请用块形式 `case P:`"
+                            .into(),
+                    });
+                }
                 // 臂内表达式允许 return（对齐 match 臂，规格修订 #4）
                 if self.at(Tk::Return) {
                     let rsp = self.span_here();
@@ -1306,6 +1411,8 @@ impl Parser {
                 }
             } else {
                 self.expect(Tk::Colon)?;
+                // select 臂为语句上下文（Stmt::Select），臂值无人消费且
+                // compile_select 臂体不编译 tail——保持 plain_block 防尾语句丢失
                 MatchBody::Block(self.plain_block()?)
             };
             arms.push(SelectArm {
@@ -1438,7 +1545,7 @@ impl Parser {
                         msg: "插值内不允许嵌套花括号、字符串或换行".into(),
                     });
                 }
-                let expr = interp_expr(inner)?;
+                let expr = interp_expr(inner, self.file_id)?;
                 parts.push(StrPart::Interp(Box::new(expr)));
                 i = j + 1;
                 lit_start = i;
@@ -1453,7 +1560,9 @@ impl Parser {
     }
 }
 
-/// 字符串字面量 Lit 段反转义（lexer 保留原文；序列：\" → " 、\\ → \ 。
+/// 字符串字面量 Lit 段反转义（lexer 保留原文；序列：\" → " 、\\ → \ 、
+/// \n → 换行、\t → 制表、\r → 回车（C7 批 2026-12-09：语言级换行表达，
+/// 替代 T-DM1-02 的 JSON `\n` 转义夹具绕行）。
 /// {{ / }} 在 split_interp 定界阶段已消化为字面花括号，不进本函数）
 fn unescape_lit(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -1469,6 +1578,18 @@ fn unescape_lit(raw: &str) -> String {
                     it.next();
                     out.push('\\');
                 }
+                Some('n') => {
+                    it.next();
+                    out.push('\n');
+                }
+                Some('t') => {
+                    it.next();
+                    out.push('\t');
+                }
+                Some('r') => {
+                    it.next();
+                    out.push('\r');
+                }
                 _ => out.push(c),
             }
         } else {
@@ -1478,10 +1599,10 @@ fn unescape_lit(raw: &str) -> String {
     out
 }
 
-/// 插值子表达式：独立 lexer + parser 解析
-fn interp_expr(inner: &str) -> Result<Expr, ParseError> {
+/// 插值子表达式：独立 lexer + parser 解析（file_id 继承当前解析单元，C11）
+fn interp_expr(inner: &str, file_id: u32) -> Result<Expr, ParseError> {
     let toks = lex(inner)?;
-    let mut p = Parser::new(toks);
+    let mut p = Parser::new(toks, file_id);
     let e = p.parse_binary(1)?;
     // 子 lexer 的 finish() 会为无换行结尾的输入补发 NEWLINE，跳过它
     while p.eat(Tk::Newline) {}
@@ -1612,6 +1733,21 @@ fn status(self) -> Status:
                 _ => panic!("应为 match"),
             },
             _ => panic!("应为 return"),
+        }
+    }
+
+    #[test]
+    fn match_arrow_arm_block_form_suggestion() {
+        // `case P =>` 后接换行块/赋值（T-DM1-03 连犯 4 次）：报错定位到 => 处，
+        // 文案给块形式改法（此前定位在块首行，排查易误导）
+        for (src, arrow_line) in [
+            ("fn f(n: Int) -> Int:\n    return match n:\n        case 1 =>\n            let x = 2\n            x\n", 3),
+            ("fn f(n: Int) -> Int:\n    let r = 0\n    return match n:\n        case 1 =>\n            r = 2\n        case _ => r\n", 4),
+        ] {
+            let e = parse(src).expect_err("应报 D0006");
+            assert_eq!(e.code, "D0006", "{e}");
+            assert_eq!((e.line, e.col), (arrow_line, 16), "{e}");
+            assert!(e.msg.contains("case P:"), "{e}");
         }
     }
 

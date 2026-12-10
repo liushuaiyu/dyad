@@ -536,6 +536,23 @@ fn map_index_missing_key_panic_parity() {
     assert!(msg.contains("Map 无键 nope"), "{msg}");
 }
 
+// ── json \uXXXX 转义（T-DM1-02 教训修复，双后端共享 json_parse） ──
+
+#[test]
+fn json_parse_unicode_escapes_parity() {
+    // \u0041 → A；\n 换行（len=3）；代理对 \ud83d\ude00 → 😀
+    let src = r#"fn main() -> Result[String, String]:
+    let m = json.parse("{{\"s\": \"\\u0041\", \"nl\": \"a\\nb\", \"emoji\": \"\\ud83d\\ude00\"}}")?
+    let s = m["s"]
+    let nl = m["nl"]
+    let e = m["emoji"]
+    log.info("{s} {nl.len()} {e.codepoints()}")
+    return Ok("done")
+"#;
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] A 3 [128512]"]);
+}
+
 // ── Map 迭代访问器（P0）：底层 BTreeMap，按键升序 ──
 
 #[test]
@@ -563,6 +580,97 @@ fn map_iterators_parity() {
             "[info] [(a, 1), (b, 2), (c, 3)]",
             "[info] 3",
             "[info] true",
+        ]
+    );
+}
+
+// ── Map.insert / Map.remove（C1 批）：就地更新，双后端同果 ──
+
+#[test]
+fn map_insert_remove_parity() {
+    // insert：新键 true / 覆盖 false；引用语义（函数内 insert 调用方可见）；
+    // remove：存在 true / 不存在 false；迭代序按键升序不受插入顺序影响
+    let src = "\
+fn main():
+    let m = json.parse(\"{{}}\")?
+    let n1 = m.insert(\"b\", 2)
+    let n2 = m.insert(\"a\", 1)
+    let n3 = m.insert(\"b\", 20)
+    log.info(\"{n1} {n2} {n3}\")           # true true false
+    log.info(\"{m.size()} {m.keys()}\")    # 2 [a, b]（升序，与插入顺序无关）
+    let got = m[\"b\"]
+    log.info(\"{got}\")                    # 覆盖生效 → 20
+    let _ = fill(m)
+    let c = m[\"c\"]
+    log.info(\"{m.size()} {c}\")           # 引用语义：fill 内 insert 外部可见 → 3 3
+    let r1 = m.remove(\"a\")
+    let r2 = m.remove(\"zz\")
+    log.info(\"{r1} {r2}\")                # true false（不存在不报错）
+    log.info(\"{m.size()} {m.keys()}\")    # 2 [b, c]
+    return Ok(\"done\")
+
+fn fill(m: Map[String, Int]) -> Bool:
+    return m.insert(\"c\", 3)
+";
+    let (out, logs) = parity(src);
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(done)"),
+        "{out:?}"
+    );
+    assert_eq!(
+        logs,
+        vec![
+            "[info] true true false",
+            "[info] 2 [a, b]",
+            "[info] 20",
+            "[info] 3 3",
+            "[info] true false",
+            "[info] 2 [b, c]",
+        ]
+    );
+}
+
+// ── json.parse V 按使用点绑定（C2 批）：同函数 Map/List/标量三形态共存 ──
+
+#[test]
+fn json_parse_usage_bound_parity() {
+    // 形态1 Map：下标物化（m["a"]）；形态2 List：迭代物化（for x in vs）；
+    // 形态3 标量：直接统一（return x 期望 Float）——T-DM1-06 期间三者无法同函数共存
+    let src = "\
+fn main():
+    match json.parse(\"{{\\\"a\\\": 1}}\"):
+        case Ok(m):
+            let one = m[\"a\"]
+            log.info(\"one={one}\")
+        case Err(_) => assert(false)
+    match json.parse(\"[1.5, 2.5]\"):
+        case Ok(vs):
+            for x in vs:
+                log.info(\"x={x}\")
+        case Err(_) => assert(false)
+    let arg = \"0.25\"
+    let f = scalar_of(arg)
+    log.info(\"f={f}\")
+    let bad = json.parse(\"\")
+    log.info(\"{bad}\")                    # 空输入 → Err
+    return ()
+
+fn scalar_of(text: String) -> Float:
+    match json.parse(text):
+        case Ok(x) => return x
+        case Err(_) => assert(false)
+    return 0.0
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)), "{out:?}");
+    assert_eq!(
+        logs,
+        vec![
+            "[info] one=1",
+            "[info] x=1.5",
+            "[info] x=2.5",
+            "[info] f=0.25",
+            "[info] Err(json.parse 失败：空输入)",
         ]
     );
 }
@@ -630,6 +738,104 @@ fn main():
 "#;
     let (_, logs) = parity(src);
     assert_eq!(logs, vec!["[info] [(0, z), (1, x), (1, y)]"]);
+}
+
+// ── List.pop / List.remove（C3 批）：就地移除并返回元素，双后端同语义同文案 ──
+
+#[test]
+fn list_remove_pop_parity() {
+    // pop 尾部；remove(0) 取前端（FIFO）、remove 中部右侧左移；共享引用就地更新
+    let src = "\
+fn main():
+    let xs = [10, 20, 30, 40]
+    let last = xs.pop()
+    log.info(\"last={last} xs={xs}\")
+    let front = xs.remove(0)
+    log.info(\"front={front} xs={xs}\")
+    let mid = xs.remove(1)
+    log.info(\"mid={mid} xs={xs}\")
+    let ys = [\"a\"]
+    let only = ys.remove(0)
+    log.info(\"only={only} ys={ys}\")
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)), "{out:?}");
+    assert_eq!(
+        logs,
+        vec![
+            "[info] last=40 xs=[10, 20, 30]",
+            "[info] front=10 xs=[20, 30]",
+            "[info] mid=30 xs=[20]",
+            "[info] only=a ys=[]",
+        ]
+    );
+}
+
+#[test]
+fn list_pop_empty_panic_parity() {
+    let msg = parity_panic(
+        "fn main():\n    let xs: List[Int] = []\n    let x = xs.pop()\n    log.info(\"{x}\")\n",
+    );
+    assert!(msg.contains("List.pop 空表不可弹出"), "{msg}");
+}
+
+#[test]
+fn list_remove_out_of_bounds_panic_parity() {
+    // 越界（≥len）与负数下标同一文案（含实际下标与长度）
+    let msg = parity_panic(
+        "fn main():\n    let xs = [1, 2]\n    let x = xs.remove(5)\n    log.info(\"{x}\")\n",
+    );
+    assert!(msg.contains("List.remove 下标越界：5（长度 2）"), "{msg}");
+    let msg = parity_panic(
+        "fn main():\n    let xs = [1, 2]\n    let x = xs.remove(-1)\n    log.info(\"{x}\")\n",
+    );
+    assert!(msg.contains("List.remove 下标越界：-1（长度 2）"), "{msg}");
+}
+
+#[test]
+fn list_insert_parity() {
+    // 头插、中插、尾插（i == len 合法即追加）、空表插 0；共享引用就地更新
+    let src = "\
+fn main():
+    let xs = [20, 30]
+    xs.insert(0, 10)
+    log.info(\"head={xs}\")
+    xs.insert(2, 25)
+    log.info(\"mid={xs}\")
+    xs.insert(4, 40)
+    log.info(\"tail={xs}\")
+    let ys: List[Int] = []
+    ys.insert(0, 1)
+    log.info(\"empty={ys}\")
+    let shared = xs
+    xs.insert(0, 5)
+    log.info(\"shared={shared}\")
+";
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)), "{out:?}");
+    assert_eq!(
+        logs,
+        vec![
+            "[info] head=[10, 20, 30]",
+            "[info] mid=[10, 20, 25, 30]",
+            "[info] tail=[10, 20, 25, 30, 40]",
+            "[info] empty=[1]",
+            "[info] shared=[5, 10, 20, 25, 30, 40]",
+        ]
+    );
+}
+
+#[test]
+fn list_insert_out_of_bounds_panic_parity() {
+    // 越界（>len）与负数下标同一文案（含实际下标与长度）；idx == len 合法不报错
+    let msg = parity_panic(
+        "fn main():\n    let xs = [1, 2]\n    xs.insert(3, 9)\n    log.info(\"{xs}\")\n",
+    );
+    assert!(msg.contains("List.insert 下标越界：3（长度 2）"), "{msg}");
+    let msg = parity_panic(
+        "fn main():\n    let xs = [1, 2]\n    xs.insert(-1, 9)\n    log.info(\"{xs}\")\n",
+    );
+    assert!(msg.contains("List.insert 下标越界：-1（长度 2）"), "{msg}");
 }
 
 // ── String.codepoints（P0）：按 Unicode 码点拆分 ──
@@ -811,6 +1017,176 @@ fn main():
 ";
     let (_, logs) = parity(src);
     assert_eq!(logs, vec!["[info] 43"]);
+}
+
+#[test]
+fn while_break_parity() {
+    // C4 批：while 条件循环 + break 跳最内层，双后端同语义
+    let src = "\
+fn main():
+    let mut n = 0
+    while n < 100:
+        n = n + 1
+    log.info(\"{n}\")
+    let mut m = 0
+    while true:
+        m = m + 1
+        if m >= 7:
+            break
+    log.info(\"{m}\")
+    for i in range(1..=3):
+        let mut j = 0
+        while true:
+            j = j + 1
+            if j >= i:
+                break
+        log.info(\"i={i} j={j}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] 100",
+            "[info] 7",
+            "[info] i=1 j=1",
+            "[info] i=2 j=2",
+            "[info] i=3 j=3"
+        ]
+    );
+}
+
+#[test]
+fn while_non_bool_cond_panic_parity() {
+    // 条件非 Bool：双后端 Panic 文案逐字一致（kind=2 专属文案）
+    let msg = parity_panic("fn main():\n    while 1:\n        break\n");
+    assert!(msg.contains("while 条件应为 Bool，得到 "), "{msg}");
+}
+
+#[test]
+fn not_bang_parity() {
+    // C5 批：逻辑非双形态 not / !，双后端同语义；优先级高于比较
+    let src = "\
+fn main():
+    let a = true
+    log.info(\"{not a}\")
+    let xs = [1, 2]
+    log.info(\"{not (xs.len() == 0)}\")
+    log.info(\"{!false}\")
+    log.info(\"{not (not true and false)}\")
+    let mut n = 0
+    while not (n >= 3):
+        n = n + 1
+    log.info(\"{n}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] false",
+            "[info] true",
+            "[info] true",
+            "[info] true",
+            "[info] 3"
+        ]
+    );
+}
+
+#[test]
+fn not_non_bool_panic_parity() {
+    // 非 Bool 操作数：双后端 Panic 文案逐字一致
+    let msg = parity_panic("fn main():\n    let x = not 42\n    log.info(\"{x}\")\n");
+    assert!(msg.contains("无法取非："), "{msg}");
+}
+
+#[test]
+fn rem_parity() {
+    // C5 批：% 取模，Int 截断取余 / Float f64 rem，双后端同语义同优先级
+    let src = "\
+fn main():
+    log.info(\"{7 % 3}\")
+    log.info(\"{-7 % 3}\")
+    log.info(\"{7.5 % 2}\")
+    log.info(\"{7 % 4 * 2}\")
+    log.info(\"{10 % 2 == 0}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] 1",
+            "[info] -1",
+            "[info] 1.5",
+            "[info] 6",
+            "[info] true"
+        ]
+    );
+}
+
+#[test]
+fn string_parse_float_parity() {
+    // C5 批：String.parse_float 合法/空白容忍/非法 Err，双后端同语义同文案
+    let src = "\
+fn main():
+    let f = \"3.25\".parse_float()?
+    log.info(\"{f}\")
+    let g = \"  1.5  \".parse_float()?
+    log.info(\"{g}\")
+    match \"abc\".parse_float():
+        case Ok(v) => log.info(\"got\")
+        case Err(e) => log.info(\"{e}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec!["[info] 3.25", "[info] 1.5", "[info] invalid float literal"]
+    );
+}
+
+#[test]
+fn tuple_index_field_parity() {
+    // C8 批：元组下标字段 .0/.1，双后端同语义；List[(A,B)] 链式访问；
+    // 越界文案逐字一致
+    let src = "\
+fn main():
+    let t = (1, \"a\")
+    log.info(\"{t.0}\")
+    log.info(\"{t.1}\")
+    let xs = [(1, \"a\"), (2, \"b\")]
+    log.info(\"{xs[1].0}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 1", "[info] a", "[info] 2"]);
+}
+
+#[test]
+fn tuple_index_oob_panic_parity() {
+    let msg = parity_panic(
+        "fn main():\n    let t = (1, \"a\")\n    let x = t.5\n    log.info(\"{x}\")\n",
+    );
+    assert!(msg.contains("下标越界：5（元组长度 2）"), "{msg}");
+}
+
+#[test]
+fn string_escape_newline_parity() {
+    // C7 批：语言级 \n / \t / \r 转义，双后端同语义；len 按字符（3 字符）；
+    // \\n（双反斜杠）仍为字面 \n 两字符，旧语义不变。
+    // 插值内禁字符串字面量（D0013）——先算局部量再插
+    let src = "\
+fn main():
+    let s = \"a\\nb\"
+    let nl = \"\\n\"
+    let tab_cr = \"\\tx\\n\"
+    let lit = \"\\\\n\"
+    log.info(\"{s.len()}\")
+    log.info(\"{s.contains(nl)}\")
+    log.info(\"{tab_cr.trim()}\")
+    log.info(\"{lit.len()}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec!["[info] 3", "[info] true", "[info] x", "[info] 2"]
+    );
 }
 
 #[test]
@@ -1256,4 +1632,144 @@ fn float_mul_in_call_parity() {
     let src = "struct Rect:\n    w: Float\n    h: Float\n\nfn area(r: Rect) -> Float:\n    return r.w * r.h\n\nfn main():\n    let mut total = 0.0\n    for r in [Rect(w: 3.0, h: 4.0), Rect(w: 2.0, h: 5.0)]:\n        total += area(r)\n    assert_eq(total, 22.0)\n";
     let (out, _) = parity(src);
     assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+// ── C9 批：复合类型相等（== / != / assert_eq 复用同一 value_eq，双后端同语义）──
+
+#[test]
+fn composite_eq_operator_parity() {
+    // List 顺序敏感 / Tuple 逐元素 / Struct 同名同字段（字段序无关）/ 嵌套递归
+    // 插值内禁字符串字面量（D0013），复合值先绑局部量再插
+    let src = "\
+struct Point:
+    x: Int
+    tags: List[String]
+
+fn main():
+    log.info(\"{[1, 2] == [1, 2]}\")
+    log.info(\"{[1, 2] == [2, 1]}\")
+    log.info(\"{[1, 2] != [1, 2]}\")
+    let ta = (1, \"a\")
+    let tb = (1, \"b\")
+    log.info(\"{ta == ta}\")
+    log.info(\"{ta == tb}\")
+    let p1 = Point(x: 1, tags: [\"t\"])
+    let p2 = Point(tags: [\"t\"], x: 1)
+    let p3 = Point(x: 1, tags: [])
+    log.info(\"{p1 == p2}\")
+    log.info(\"{p1 == p3}\")
+    let nested = [[1], [2]]
+    let nested2 = [[1], [2]]
+    log.info(\"{nested == nested2}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(
+        logs,
+        vec![
+            "[info] true",
+            "[info] false",
+            "[info] false",
+            "[info] true",
+            "[info] false",
+            "[info] true",
+            "[info] false",
+            "[info] true",
+        ]
+    );
+}
+
+#[test]
+fn composite_assert_eq_pass_parity() {
+    let src = "fn main():\n    assert_eq([1, 2], [1, 2])\n    assert_eq(Some(1), Some(1))\n    assert_eq((1, 2), (1, 2))\n";
+    let (out, _) = parity(src);
+    assert!(matches!(out, Out::Done(s) if s == "()"));
+}
+
+#[test]
+fn composite_assert_eq_panic_parity() {
+    let msg = parity_panic("fn main():\n    assert_eq([1, 2], [1, 3])\n");
+    assert!(
+        msg.contains("断言失败") && msg.contains("[1, 2]") && msg.contains("[1, 3]"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn composite_eq_operator_panic_free_struct_field_parity() {
+    // `!=` 不等路径 + struct 字段异值
+    let src = "struct P:\n    x: Int\n\nfn main():\n    let a = P(x: 1)\n    let b = P(x: 2)\n    log.info(\"{a != b}\")\n";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] true"]);
+}
+
+// ── C10 批：fn 类型字段直调（T-DM1-05；四后端同语义同文案）──
+
+#[test]
+fn fn_field_direct_call_parity() {
+    // 闭包字段（含捕获）直调
+    let src = "\
+struct Counter:
+    counter: fn(String) -> Int
+
+fn main():
+    let base = 10
+    let c = Counter(counter: fn(s: String) { base + s.len() })
+    let n = c.counter(\"abc\")
+    log.info(\"{n}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 13"]);
+}
+
+#[test]
+fn fn_field_fnref_direct_call_parity() {
+    // 顶层函数引用字段直调（FnRef 路径）
+    let src = "\
+fn double_len(s: String) -> Int:
+    return s.len() * 2
+
+struct Counter:
+    counter: fn(String) -> Int
+
+fn main():
+    let c = Counter(counter: double_len)
+    let n = c.counter(\"abcd\")
+    log.info(\"{n}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] 8"]);
+}
+
+#[test]
+fn fn_field_panic_texts_parity() {
+    // 非 fn 字段保持原「无方法」文案；Closure 命名实参拒绝（interp 同文案）
+    let msg = parity_panic("struct P:\n    x: Int\n\nfn main():\n    let p = P(x: 1)\n    p.x()\n");
+    assert!(msg.contains("无方法 x"), "{msg}");
+
+    let msg2 = parity_panic(
+        "struct Counter:\n    counter: fn(String) -> Int\n\nfn main():\n    let c = Counter(counter: fn(s: String) { s.len() })\n    c.counter(s: \"a\")\n",
+    );
+    assert!(msg2.contains("闭包调用不支持命名实参"), "{msg2}");
+}
+
+#[test]
+fn unit_literal_parity() {
+    // C14：`()` = Unit 字面量，Result[Unit, E] 写路径四端同语义
+    let src = "\
+fn g() -> Result[Unit, String]:
+    return Ok(())
+
+fn main():
+    let r = g()
+    let n = match r:
+        case Ok(v):
+            1
+        case Err(e):
+            0
+    let u = ()
+    log.info(\"{u}\")
+    log.info(\"{n}\")
+";
+    let (_, logs) = parity(src);
+    assert_eq!(logs, vec!["[info] ()", "[info] 1"]);
 }

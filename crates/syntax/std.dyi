@@ -89,7 +89,7 @@ std module fs:
     fn mkdir_all(path: String) -> Result[Unit, String]
     ## 仅文件/空目录
     fn remove(path: String) -> Result[Unit, String]
-    ## 递归删除
+    ## 递归删除（幂等：路径不存在 → Ok）
     fn remove_all(path: String) -> Result[Unit, String]
     ## 条目名，不含 . ..
     fn list(path: String) -> Result[List[String], String]
@@ -101,9 +101,11 @@ std module csv:
 
 std module json:
     ## 值类型 V 为 JsonValue 约束集（String | Int | Float | Bool | None |
-    ## List[JsonValue] | Map[String, JsonValue]）；递归别名挂 #9，v0 以泛型过渡，
-    ## 仅收顶层对象（docs/标准库_v1.md §2）
-    fn parse(text: String) -> Result[Map[String, V], String]
+    ## List[JsonValue] | Map[String, JsonValue]）；递归别名挂 #9，v0 以泛型过渡
+    ## **C2 批（2026-12-09）：V 完全自由、按使用点绑定**——Map 用法（下标/get/keys/
+    ## insert/remove）与 List 迭代在使用点物化对应形态，标量用法直接统一（替代
+    ## T-DM1-06 期间的"独立小函数+包层提取"规避模式）；运行时形态错误 = Panic 契约
+    fn parse(text: String) -> Result[V, String]
     ## 非 JsonValue（struct/enum/元组/Task/NaN）→ Panic（程序员 bug）
     fn stringify(v: V) -> String
 
@@ -145,7 +147,7 @@ std class Response:
     ## 原始文本
     fn body(self) -> String
     ## json.parse 的便捷入口（§2 顶层限定同）
-    fn json(self) -> Result[Map[String, V], String]
+    fn json(self) -> Result[V, String]
 
 ## 缺键 get 返回 None；m[key] 索引缺键仍 Panic（docs/标准库_v1.md §1.3）
 std class Map:
@@ -157,6 +159,10 @@ std class Map:
     fn items(self) -> List[(String, V)]
     ## 条目数
     fn size(self) -> Int
+    ## C1 批：插入或覆盖（引用语义，就地更新），返回是否新增键（覆盖返回 false）
+    fn insert(self, key: T, value: V) -> Bool
+    ## C1 批：删除键，返回是否存在（不存在返回 false，不报错）
+    fn remove(self, key: T) -> Bool
 
 std class String:
     fn len(self) -> Int
@@ -169,10 +175,21 @@ std class String:
     fn replace(self, from: String, to: String) -> String
     ## 按 Unicode 码点拆分（"中" → [20013]；emoji 按码点非字节）
     fn codepoints(self) -> List[Int]
+    ## C5 批：解析字符串为 Float（先 trim 再按 f64 严格解析，"1.5 " 合法）；
+    ## 非法 → Err（Rust ParseFloatError 文案），替代逐段 json.parse 绕行
+    fn parse_float(self) -> Result[Float, String]
 
 std class List:
     fn len(self) -> Int
     fn push(self, v: T) -> Unit
+    ## C3 批：移除并返回末尾元素（引用语义，就地更新）；空表 → Panic（程序员 bug）
+    fn pop(self) -> T
+    ## C3 批：移除并返回下标 i 处元素（右侧左移）；越界/负数 → Panic（程序员 bug）；
+    ## remove(0) 即队列取前端（FIFO 轮转场景）
+    fn remove(self, index: Int) -> T
+    ## C3 批：在下标 i 处插入元素（右侧右移，就地更新）；i == len 即尾部追加；
+    ## 越界/负数 → Panic（程序员 bug，同 remove 口径）
+    fn insert(self, index: Int, v: T) -> Unit
     fn map(self, f: fn(T) -> U) -> List[U]
     fn chunks(self, n: Int) -> List[List[T]]
     ## 就地升序稳定排序（Int/Float/String/Bool 元素；混合不可比较 → Panic）

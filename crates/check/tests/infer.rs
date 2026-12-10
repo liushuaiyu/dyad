@@ -109,9 +109,78 @@ fn condition_must_be_bool() {
 }
 
 #[test]
+fn while_cond_must_be_bool() {
+    // C4 批：while 条件 Bool 约束同 if（D0104）
+    let (diags, _, _) = check_src(
+        "fn f() -> Int:\n    let mut n = 0\n    while n < 3:\n        n = n + 1\n    return n\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) = check_src("fn f():\n    while 1:\n        break\n");
+    assert_eq!(diags, vec!["D0104"]);
+}
+
+#[test]
+fn break_outside_loop_rejected() {
+    // C4 批：break 仅 while/for 体内合法（D0118）；循环体内嵌套 break 合法
+    let (diags, _, _) = check_src("fn f():\n    break\n");
+    assert_eq!(diags, vec!["D0118"]);
+    let (diags, _, _) = check_src(
+        "fn f() -> Int:\n    while true:\n        if true:\n            break\n    return 0\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) =
+        check_src("fn f() -> Int:\n    for n in range(1..=3):\n        break\n    return 0\n");
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
 fn binary_type_mismatch() {
     let (diags, _, _) = check_src("fn f():\n    let x = 1 + \"a\"\n");
     assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn not_operand_must_be_bool() {
+    // C5 批：not / ! 操作数须 Bool（D0101）；优先级高于比较——not n >= 3 即 (not n) >= 3
+    let (diags, _, _) = check_src("fn f() -> Bool:\n    return not true\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) = check_src("fn f() -> Bool:\n    return !false\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) = check_src("fn f():\n    let x = not 42\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn rem_numeric_types() {
+    // C5 批：% 数值运算（Int%Int → Int；Float 参与 → Float）；字符串 → D0101
+    let (diags, b, _) = check_src("fn f() -> Int:\n    return 7 % 3\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) = check_src("fn f() -> Float:\n    return 7.5 % 2\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) = check_src("fn f():\n    let x = \"a\" % \"b\"\n");
+    assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn tuple_index_field_types() {
+    // C8 批：元组下标字段 .0/.1 → 元素类型；越界 / 非数字下标 → D0101
+    let (diags, b, _) = check_src("fn f() -> String:\n    let t = (1, \"a\")\n    return t.1\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    let (diags, _, _) = check_src("fn f() -> String:\n    let t = (1, \"a\")\n    return t.9\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
+    let (diags, _, _) = check_src("fn f():\n    let t = (1, \"a\")\n    let x = t.name\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
+}
+
+#[test]
+fn composite_eq_same_type_allowed() {
+    // C9 批：复合类型 == / != 静态放行（unify 同型即过）；运行时递归比较
+    let (diags, b, _) =
+        check_src("fn f() -> Bool:\n    let a = [1, 2]\n    let c = (1, \"a\")\n    return a == [2, 1] and c != (1, \"b\")\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.a"], "List[Int]");
+    let (diags, _, _) = check_src("fn f():\n    let x = [1] == [\"a\"]\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
 }
 
 #[test]
@@ -201,7 +270,7 @@ fn match_wildcard_covers_all() {
 #[test]
 fn match_exhaustive_enum_no_diag() {
     let (diags, _, _) = check_src(
-        "enum E:\n    Bad(String)\n    Good\n\nfn f(e: E) -> String:\n    return match e:\n        case Bad(m) => m\n        case Good => \"ok\"\n",
+        "enum E:\n    Bad(String)\n    Good\n\nfn f(e: E) -> String:\n    return match e:\n        case Bad(m) => m\n        case Good() => \"ok\"\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
@@ -209,7 +278,7 @@ fn match_exhaustive_enum_no_diag() {
 #[test]
 fn match_option_exhaustive() {
     let (diags, _, _) = check_src(
-        "fn f(o: String?) -> String:\n    return match o:\n        case Some(s) => s\n        case None => \"\"\n",
+        "fn f(o: String?) -> String:\n    return match o:\n        case Some(s) => s\n        case None() => \"\"\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
@@ -409,6 +478,30 @@ fn spawn_rebind_single_hint_at_last_bind() {
     assert_eq!(ds[0].line, 3);
 }
 
+// ── 裸标识符模式与 enum 变体同名告警（D0117，告警级不阻断）────
+
+#[test]
+fn bare_variant_name_pattern_warning() {
+    // 裸 `case Ok` 是绑定模式（匹配一切值并绑定 Ok），非变体匹配
+    // （T-DM1-01 两个 FAIL 的根因）；带载荷变体同名同样告警
+    let ds = check_full(
+        "enum Status:\n    Ok\n    NotFound\n    Other(Int)\n\nfn f(s: Status) -> Int:\n    match s:\n        case NotFound => return 1\n        case Ok => return 2\n",
+    );
+    let ws: Vec<_> = ds.iter().filter(|d| d.code == "D0117").collect();
+    assert_eq!(ws.len(), 2, "{ds:?}");
+    assert_eq!(ws[0].severity, dyad_diagnostics::Severity::Warning);
+    assert!(ws[0].message.contains("绑定模式"), "{ds:?}");
+}
+
+#[test]
+fn qualified_variant_pattern_no_warning() {
+    // 带路径变体模式（Status.Ok）与括号形式（X()）不告警
+    let ds = check_full(
+        "enum Status:\n    Ok\n    NotFound\n\nfn f(s: Status) -> Int:\n    match s:\n        case Status.NotFound => return 1\n        case Status.Ok() => return 2\n",
+    );
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
 // ── 诊断位置（AST span）────────────────────────────────────
 
 #[test]
@@ -479,7 +572,14 @@ fn atom_span_list_at_open_bracket() {
     // List 的 span 起点 = '[' 的位置（第 2 行第 13 列）
     let e = first_let_value("fn f():\n    let x = [1, 2]\n");
     assert!(matches!(e, Expr::List { .. }));
-    assert_eq!(e.span(), Span { line: 2, col: 13 });
+    assert_eq!(
+        e.span(),
+        Span {
+            line: 2,
+            col: 13,
+            file: 0
+        }
+    );
 }
 
 #[test]
@@ -487,7 +587,14 @@ fn atom_span_path_at_first_ident() {
     // Path 的 span 起点 = 首段 Ident（state 的 s，第 2 行第 13 列）
     let e = first_let_value("fn f():\n    let y = state.repo\n");
     assert!(matches!(e, Expr::Path { .. }));
-    assert_eq!(e.span(), Span { line: 2, col: 13 });
+    assert_eq!(
+        e.span(),
+        Span {
+            line: 2,
+            col: 13,
+            file: 0
+        }
+    );
 }
 
 #[test]
@@ -495,7 +602,14 @@ fn atom_span_int_and_diag_at_list() {
     // Int 字面量的 span 起点 = token 起始（第 2 行第 13 列）
     let e = first_let_value("fn f():\n    let n = 42\n");
     assert!(matches!(e, Expr::Int { .. }));
-    assert_eq!(e.span(), Span { line: 2, col: 13 });
+    assert_eq!(
+        e.span(),
+        Span {
+            line: 2,
+            col: 13,
+            file: 0
+        }
+    );
     // 列表元素类型不一致的诊断指向 List 自身（'['，第 2 行第 25 列）
     let ds = check_full("fn f():\n    let xs: List[Int] = [1, \"a\"]\n");
     assert_eq!(ds.len(), 1);
@@ -582,9 +696,9 @@ fn d0101_variant_pattern_on_unwrapped_value_specialized_hint() {
             d.message
         );
     }
-    // 对照组：对枚举值正常匹配不误伤
+    // 对照组：对枚举值正常匹配不误伤（变体模式，非裸绑定）
     let (ds, _, _) = check_src(
-        "enum E:\n    A\n    B\n\nfn pick(e: E) -> Int:\n    return match e:\n        case A => 1\n        case B => 2\n",
+        "enum E:\n    A\n    B\n\nfn pick(e: E) -> Int:\n    return match e:\n        case E.A() => 1\n        case E.B() => 2\n",
     );
     assert!(ds.is_empty(), "{ds:?}");
 }
@@ -743,6 +857,27 @@ fn json_stringify_result_misuse() {
     // stringify 返回 String，误当 Int 用 → D0101
     let (diags, _, _) = check_src("fn f():\n    let s = json.stringify(42)\n    return s + 1\n");
     assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn json_parse_var_receiver_method_get() {
+    // C2 回归锁：自由 Var 接收者的方法分派按元数过滤候选——m.get(key)
+    // 此前会被候选搜索错误物化为 Server[?]（Server.get 与 Map.get 同名），
+    // 继而报"期望 2 个，实际 1 个"+"对 Unit 使用变体模式 Some"连环误报
+    let (diags, _, _) = check_src(
+        "fn f(text: String) -> Int:\n    match json.parse(text):\n        case Ok(m):\n            match m.get(\"k\"):\n                case Some(v) => return v\n                case None() => return 0\n        case Err(_) => return 0\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn json_parse_var_receiver_method_keys() {
+    // 零参方法：keys 仅 Map 一个候选（method_index 按方法名索引），
+    // 返回 List[String] 可迭代（V 按使用点绑定）
+    let (diags, _, _) = check_src(
+        "fn f(text: String) -> Int:\n    match json.parse(text):\n        case Ok(m):\n            let mut total = 0\n            for k in m.keys():\n                total = total + k.len()\n            return total\n        case Err(_) => return 0\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
 }
 
 // ── http server 装配校验（docs/标准库_v1.md §4.1，D0112；v1 仅 interp 后端） ──
@@ -918,7 +1053,7 @@ fn map_get_named_arg_ok() {
 fn map_get_match_none_arm() {
     // match 穷尽性：Some/None 双臂闭合（Option 内建枚举复用）
     let (diags, _, _) = check_src(
-        "fn f(m: Map[String, Int]) -> Int:\n    return match m.get(\"k\"):\n        case Some(v) => v\n        case None => 0\n",
+        "fn f(m: Map[String, Int]) -> Int:\n    return match m.get(\"k\"):\n        case Some(v) => v\n        case None() => 0\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
@@ -1007,4 +1142,42 @@ fn string_breadth_wrong_arg_type_rejected() {
 fn string_replace_arity_rejected() {
     let (diags, _, _) = check_src("fn f(s: String):\n    let x = s.replace(\"a\")\n");
     assert_eq!(diags, vec!["D0101"]);
+}
+
+#[test]
+fn fn_field_method_call() {
+    // C10 批：fn 类型字段直调放行（T-DM1-05），返回值按字段签名；
+    // 实参个数/类型不符仍 D0101；非 fn 字段的方法调用仍 D0101
+    let (diags, b, _) = check_src(
+        "struct Counter:\n    counter: fn(String) -> Int\n\nfn f():\n    let c = Counter(counter: fn(s: String) { s.len() })\n    let n = c.counter(\"a\")\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.n"], "Int");
+
+    let (diags2, _, _) = check_src(
+        "struct Counter:\n    counter: fn(String) -> Int\n\nfn f():\n    let c = Counter(counter: fn(s: String) { s.len() })\n    let n = c.counter(1)\n",
+    );
+    assert!(diags2.iter().any(|d| d == "D0101"), "{diags2:?}");
+
+    let (diags3, _, _) = check_src(
+        "struct Counter:\n    counter: fn(String) -> Int\n\nfn f():\n    let c = Counter(counter: fn(s: String) { s.len() })\n    let n = c.counter(\"a\", \"b\")\n",
+    );
+    assert!(diags3.iter().any(|d| d == "D0101"), "{diags3:?}");
+
+    let (diags4, _, _) =
+        check_src("struct P:\n    x: Int\n\nfn f():\n    let p = P(x: 1)\n    let n = p.x()\n");
+    assert!(diags4.iter().any(|d| d == "D0101"), "{diags4:?}");
+}
+
+#[test]
+fn unit_literal_and_result_unit() {
+    // C14（T-DM1-02 Unit 陷阱销号）：`()` 归一 Unit 字面量（Rust 同模型）；
+    // Unit 类型注解合法化（此前落 Named("Unit") 宽容与推断 Ty::Unit 不 unify）；
+    // `Ok(())` 在 Result[Unit, E] 注解下 E 可推断
+    let (diags, b, _) = check_src(
+        "fn g() -> Result[Unit, String]:\n    return Ok(())\n\nfn h():\n    let u = ()\n    let x: Unit = ()\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["h.u"], "Unit");
+    assert_eq!(b["h.x"], "Unit");
 }

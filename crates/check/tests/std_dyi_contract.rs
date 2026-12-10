@@ -140,7 +140,7 @@ fn stdlib_signatures_are_queryable() {
     );
     assert_eq!(
         d("json", "parse").ret.display(),
-        "Result[Map[String, V], String]"
+        "Result[V, String]" // C2 批：V 自由、按使用点绑定（2026-12-09）
     );
     assert_eq!(d("core", "zip").ret.display(), "List[(A, B)]");
     assert_eq!(d("core", "exit").ret.display(), "Never");
@@ -155,6 +155,25 @@ fn stdlib_signatures_are_queryable() {
     assert_eq!(map.arity(), 1);
     assert_eq!(map.params[1].ty.as_ref().unwrap().display(), "fn(T) -> U");
     assert_eq!(map.ret.display(), "List[U]");
+    // C3 批：pop/remove 返回元素类型 T
+    let pop = reg.class_method("List", "pop").expect("List.pop 应可查询");
+    assert!(pop.has_self());
+    assert_eq!(pop.arity(), 0);
+    assert_eq!(pop.ret.display(), "T");
+    let rem = reg
+        .class_method("List", "remove")
+        .expect("List.remove 应可查询");
+    assert_eq!(rem.arity(), 1);
+    assert_eq!(rem.params[1].ty.as_ref().unwrap().display(), "Int");
+    assert_eq!(rem.ret.display(), "T");
+    let ins = reg
+        .class_method("List", "insert")
+        .expect("List.insert 应可查询");
+    assert!(ins.has_self());
+    assert_eq!(ins.arity(), 2);
+    assert_eq!(ins.params[1].ty.as_ref().unwrap().display(), "Int");
+    assert_eq!(ins.params[2].ty.as_ref().unwrap().display(), "T");
+    assert_eq!(ins.ret.display(), "Unit");
     let run = reg
         .class_method("Server", "run")
         .expect("Server.run 应可查询");
@@ -206,5 +225,5 @@ fn stdlib_signatures_are_queryable() {
     let js = reg
         .class_method("Response", "json")
         .expect("Response.json 应可查询");
-    assert_eq!(js.ret.display(), "Result[Map[String, V], String]");
+    assert_eq!(js.ret.display(), "Result[V, String]"); // C2 批同 json.parse
 }

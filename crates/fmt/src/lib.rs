@@ -24,11 +24,23 @@ use dyad_syntax::*;
 /// 源码 → 规范文本（解析失败返回错误；含注释保留）
 pub fn format_source(src: &str) -> Result<String, ParseError> {
     let prog = parse(src)?;
-    let comments = match lex_tracked(src) {
+    let mut comments = match lex_tracked(src) {
         Ok(t) => t.comments,
         // 注释旁路失败（词法错误）不阻断 fmt——parse 已通过即输出无注释文本
         Err(_) => Vec::new(),
     };
+    // C12：函数体内孤儿 doc 注释（Program.orphan_docs）与 `#` 行注释同通道
+    // 复原——按源行号混入旁路表，flush_before 按原缩进插回
+    for (line, col, text) in &prog.orphan_docs {
+        comments.push(Comment {
+            line: *line,
+            col: *col,
+            indent: col.saturating_sub(1),
+            trailing: false,
+            text: format!("##{}", text),
+        });
+    }
+    comments.sort_by_key(|c| c.line);
     Ok(format_program_with(&prog, comments))
 }
 
@@ -80,9 +92,10 @@ fn stmt_line(s: &Stmt) -> usize {
         | Stmt::Guard { span, .. }
         | Stmt::If { span, .. }
         | Stmt::For { span, .. }
+        | Stmt::While { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::Select { span, .. } => span.line,
-        Stmt::Return(_, sp) | Stmt::Defer(_, sp) => sp.line,
+        Stmt::Return(_, sp) | Stmt::Defer(_, sp) | Stmt::Break(sp) => sp.line,
         Stmt::Expr(e, _) => e.span().line,
     }
 }
@@ -301,6 +314,12 @@ impl Fmt {
                 self.head_line(level, &format!("for {} in {}:", pattern(pat), expr(iter)));
                 self.block(body, level + 1);
             }
+            Stmt::While { cond, body, .. } => {
+                // C4 批：while 条件循环（与 if 同款块形态）
+                self.head_line(level, &format!("while {}:", expr(cond)));
+                self.block(body, level + 1);
+            }
+            Stmt::Break(_) => self.head_line(level, "break"),
             Stmt::Return(v, _) => {
                 let l = match v {
                     None => "return".to_string(),
@@ -444,7 +463,9 @@ fn literal(l: &Lit) -> String {
     }
 }
 
-/// Lit 文本写回转义：\ → \\ 、" → \" 、{ → {{ 、} → }}（与 parser unescape_lit / split_interp 对偶）
+/// Lit 文本写回转义：\ → \\ 、" → \" 、{ → {{ 、} → }} 、
+/// \n → \n 、\t → \t 、\r → \r（C7 批：控制字符必须转义——字面量禁跨行 D0002，
+/// 原样写回会撕裂源码；与 parser unescape_lit / split_interp 对偶）
 fn escape_str_lit(t: &str) -> String {
     let mut out = String::with_capacity(t.len() + 8);
     for c in t.chars() {
@@ -453,6 +474,9 @@ fn escape_str_lit(t: &str) -> String {
             '"' => out.push_str("\\\""),
             '{' => out.push_str("{{"),
             '}' => out.push_str("}}"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
     }
@@ -497,7 +521,7 @@ fn prec(e: &Expr) -> u8 {
     match e {
         Expr::Binary { op, .. } => op_prec(op),
         Expr::Range { .. } => 4,
-        Expr::UnaryNeg { .. } => 7,
+        Expr::UnaryNeg { .. } | Expr::UnaryNot { .. } => 7,
         _ => 100,
     }
 }
@@ -508,7 +532,7 @@ fn op_prec(op: &BinOp) -> u8 {
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
         BinOp::Add | BinOp::Sub => 5,
-        BinOp::Mul | BinOp::Div => 6,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
     }
 }
 
@@ -527,6 +551,7 @@ fn op_str(op: &BinOp) -> &'static str {
         BinOp::Sub => "-",
         BinOp::Mul => "*",
         BinOp::Div => "/",
+        BinOp::Rem => "%",
     }
 }
 
@@ -604,6 +629,8 @@ fn expr(e: &Expr) -> String {
         Expr::Index { recv, idx, .. } => format!("{}[{}]", at_least(recv, 8), expr(idx)),
         Expr::Question { inner, .. } => format!("{}?", expr(inner)),
         Expr::UnaryNeg { inner, .. } => format!("-{}", at_least(inner, 8)),
+        // C5 批：not / ! 双形态规范化为 not（操作数后缀 8：一元不嵌套加括号）
+        Expr::UnaryNot { inner, .. } => format!("not {}", at_least(inner, 8)),
         Expr::Binary { op, lhs, rhs, .. } => {
             let p = op_prec(op);
             format!(

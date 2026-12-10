@@ -1121,12 +1121,13 @@ impl Vm {
                 self.stack.push(v);
             }
 
-            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div => {
+            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem => {
                 let op = match instr {
                     Instr::Add => BinOp::Add,
                     Instr::Sub => BinOp::Sub,
                     Instr::Mul => BinOp::Mul,
-                    _ => BinOp::Div,
+                    Instr::Div => BinOp::Div,
+                    _ => BinOp::Rem,
                 };
                 let r = self.stack.pop().expect("VM 内部错误：栈下溢");
                 let l = self.stack.pop().expect("VM 内部错误：栈下溢");
@@ -1139,6 +1140,14 @@ impl Vm {
                     Value::Int(n) => self.stack.push(Value::Int(-n)),
                     Value::Float(f) => self.stack.push(Value::Float(-f)),
                     other => return Err(Flow::Panic(format!("无法取负：{}", display(&other)))),
+                }
+            }
+            Instr::Not => {
+                // C5 批：逻辑非，非 Bool → Panic（文案与 interp 逐字一致）
+                let v = self.stack.pop().expect("VM 内部错误：栈下溢");
+                match v {
+                    Value::Bool(b) => self.stack.push(Value::Bool(!b)),
+                    other => return Err(Flow::Panic(format!("无法取非：{}", display(&other)))),
                 }
             }
             Instr::Cmp(k) => {
@@ -1157,18 +1166,18 @@ impl Vm {
             }
 
             Instr::Jump(t) => self.jump(t),
-            Instr::JumpIfFalse { target, guard } => {
+            Instr::JumpIfFalse { target, kind } => {
                 let v = self.stack.pop().expect("VM 内部错误：栈下溢");
                 match v {
                     Value::Bool(false) => self.jump(target),
                     Value::Bool(true) => {}
                     other => {
-                        let kind = if guard {
-                            "guard 条件应为 Bool，得到 "
-                        } else {
-                            "if 条件应为 Bool，得到 "
+                        let kind_txt = match kind {
+                            1 => "guard 条件应为 Bool，得到 ",
+                            2 => "while 条件应为 Bool，得到 ",
+                            _ => "if 条件应为 Bool，得到 ",
                         };
-                        return Err(Flow::Panic(format!("{kind}{}", display(&other))));
+                        return Err(Flow::Panic(format!("{kind_txt}{}", display(&other))));
                     }
                 }
             }
@@ -1335,6 +1344,17 @@ impl Vm {
                             Rc::new(self.prog.code_objects[idx as usize].clone()),
                             args,
                         )?,
+                        MethodOut::Closure(idx, locals) => {
+                            // 闭包布局（captures+params+…）整块压帧；as 路径实际不可达
+                            let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+                            self.frames.push(VFrame {
+                                base: self.stack.len(),
+                                ip: 0,
+                                locals,
+                                defers: Vec::new(),
+                                code,
+                            });
+                        }
                     }
                 }
             }
@@ -1345,7 +1365,12 @@ impl Vm {
             }
             Instr::MakeTuple(n) => {
                 let items = self.pop_n(n as usize);
-                self.stack.push(Value::Tuple(items));
+                // C14：`()` 即 Unit 字面量（对齐 interp / native-wasm h_make_tuple）
+                if items.is_empty() {
+                    self.stack.push(Value::Unit);
+                } else {
+                    self.stack.push(Value::Tuple(items));
+                }
             }
             Instr::MakeRange { inclusive } => {
                 let t = self.stack.pop().expect("VM 内部错误：栈下溢");
@@ -1429,6 +1454,18 @@ impl Vm {
                             .ok_or_else(|| Flow::Panic(format!("无字段 {n}")))?;
                         self.stack.push(v);
                     }
+                    // C8 批：元组下标字段 .0/.1/…（文案与 interp/helper 逐字一致）
+                    Value::Tuple(vs) => match n.parse::<usize>() {
+                        Ok(i) => {
+                            let v = vs.get(i).cloned().ok_or_else(|| {
+                                Flow::Panic(format!("下标越界：{i}（元组长度 {}）", vs.len()))
+                            })?;
+                            self.stack.push(v);
+                        }
+                        Err(_) => {
+                            return Err(Flow::Panic(format!("元组字段须为非负整数下标：{n}")))
+                        }
+                    },
                     // FFI：Py 句柄 getattr（transformers.AutoTokenizer 属性链，决策 #18）
                     Value::PyHandle(_) => {
                         let v = dyad_interp::py::get_attr(&recv, &n).map_err(Flow::Panic)?;
@@ -1589,6 +1626,17 @@ impl Vm {
                             Rc::new(self.prog.code_objects[idx as usize].clone()),
                             args,
                         )?,
+                        MethodOut::Closure(idx, locals) => {
+                            // C10：fn 字段闭包按完整槽位压帧（captures+params+…）
+                            let code = Rc::new(self.prog.code_objects[idx as usize].clone());
+                            self.frames.push(VFrame {
+                                base: self.stack.len(),
+                                ip: 0,
+                                locals,
+                                defers: Vec::new(),
+                                code,
+                            });
+                        }
                     }
                 }
             }
@@ -2410,12 +2458,82 @@ impl Vm {
                 let out: Vec<Value> = s.chars().map(|c| Value::Int(c as u32 as i64)).collect();
                 Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
             }
+            (Value::Str(s), "parse_float") => {
+                // C5 批：先 trim 再按 f64 严格解析；非法 → Err（文案双后端同源 Rust）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("parse_float 不需要参数".into()));
+                }
+                Ok(MethodOut::Value(match s.trim().parse::<f64>() {
+                    Ok(f) => Value::result_ok(Value::Float(f)),
+                    Err(e) => Value::result_err(Value::Str(e.to_string())),
+                }))
+            }
             (Value::List(l), "len") => Ok(MethodOut::Value(Value::Int(l.borrow().len() as i64))),
             (Value::List(l), "push") => {
                 if pos.len() != 1 {
                     return Err(Flow::Panic("push 需要 1 个参数".into()));
                 }
                 l.borrow_mut().push(pos.into_iter().next().unwrap());
+                Ok(MethodOut::Value(Value::Unit))
+            }
+            (Value::List(l), "pop") => {
+                // C3 批：移除并返回末尾元素；空表 → Panic（程序员 bug 契约），
+                // 文案与 interp 逐字一致
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("pop 不需要参数".into()));
+                }
+                match l.borrow_mut().pop() {
+                    Some(v) => Ok(MethodOut::Value(v)),
+                    None => Err(Flow::Panic("List.pop 空表不可弹出".into())),
+                }
+            }
+            (Value::List(l), "remove") => {
+                // C3 批：移除并返回下标 i 处元素（右侧左移）；越界 → Panic，
+                // 文案与 interp 逐字一致（parity 锁）
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("remove 需要 1 个参数".into()));
+                }
+                let idx = match pos.into_iter().next().unwrap() {
+                    Value::Int(n) => n,
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "List.remove 下标应为 Int，得到 {}",
+                            display(&other)
+                        )))
+                    }
+                };
+                let len = l.borrow().len() as i64;
+                if idx < 0 || idx >= len {
+                    return Err(Flow::Panic(format!(
+                        "List.remove 下标越界：{idx}（长度 {len}）"
+                    )));
+                }
+                Ok(MethodOut::Value(l.borrow_mut().remove(idx as usize)))
+            }
+            (Value::List(l), "insert") => {
+                // C3 批：下标 i 处插入（右侧右移，就地更新）；i == len 合法即尾部追加；
+                // 越界/负数 → Panic，文案与 interp 逐字一致（parity 锁）
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("insert 需要 2 个参数".into()));
+                }
+                let mut it = pos.into_iter();
+                let idx = match it.next().unwrap() {
+                    Value::Int(n) => n,
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "List.insert 下标应为 Int，得到 {}",
+                            display(&other)
+                        )))
+                    }
+                };
+                let len = l.borrow().len() as i64;
+                if idx < 0 || idx > len {
+                    return Err(Flow::Panic(format!(
+                        "List.insert 下标越界：{idx}（长度 {len}）"
+                    )));
+                }
+                let v = it.next().unwrap();
+                l.borrow_mut().insert(idx as usize, v);
                 Ok(MethodOut::Value(Value::Unit))
             }
             (Value::List(l), "map") => {
@@ -2547,6 +2665,50 @@ impl Vm {
                     return Err(Flow::Panic("size 不需要参数".into()));
                 }
                 Ok(MethodOut::Value(Value::Int(m.borrow().len() as i64)))
+            }
+            (Value::Map(m), "insert") => {
+                // C1 批：插入或覆盖（引用语义，就地更新），返回是否新增键；
+                // BTreeMap 按键升序 → 迭代序确定性不变
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("insert 需要 2 个参数".into()));
+                }
+                let k = match &pos[0] {
+                    Value::Str(k) => k.clone(),
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "Map.insert 键应为 String，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                let v = pos[1].clone();
+                if let Value::Map(m) = &recv {
+                    let is_new = m.borrow_mut().insert(k, v).is_none();
+                    Ok(MethodOut::Value(Value::Bool(is_new)))
+                } else {
+                    unreachable!()
+                }
+            }
+            (Value::Map(m), "remove") => {
+                // C1 批：删除键，返回是否存在（不存在返回 false，不报错）
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("remove 需要 1 个参数".into()));
+                }
+                let k = match &pos[0] {
+                    Value::Str(k) => k.clone(),
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "Map.remove 键应为 String，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                if let Value::Map(m) = &recv {
+                    let existed = m.borrow_mut().remove(&k).is_some();
+                    Ok(MethodOut::Value(Value::Bool(existed)))
+                } else {
+                    unreachable!()
+                }
             }
             (Value::Task(t), "status") => {
                 // 决策 #15：任务状态观测 → TaskStatus 内建枚举
@@ -2840,13 +3002,42 @@ impl Vm {
                 }
             }
             _ => {
-                if let Some((idx, vals)) = self.resolve_impl_method(&recv, name, pos, named)? {
+                if let Some((idx, vals)) =
+                    self.resolve_impl_method(&recv, name, pos.clone(), named.clone())?
+                {
                     Ok(MethodOut::Frame(idx, vals))
+                } else if let Some(out) = self.call_fn_field(&recv, name, pos, named)? {
+                    Ok(out)
                 } else {
                     Err(Flow::Panic(format!("{} 无方法 {name}", display(&recv))))
                 }
             }
         }
+    }
+
+    /// C10（T-DM1-05）：fn 类型字段直调回退——recv 为 struct 且字段存在、值为
+    /// FnRef/VmClosure 时按 call_value 语义调用（对齐 interp call_value：Closure
+    /// 拒命名实参）；否则 None（保持原「无方法」文案，parity 锁）
+    fn call_fn_field(
+        &mut self,
+        recv: &Value,
+        name: &str,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<Option<MethodOut>, Flow> {
+        let Value::Struct(_, fields) = recv else {
+            return Ok(None);
+        };
+        let Some(f) = fields.borrow().get(name).cloned() else {
+            return Ok(None);
+        };
+        if !matches!(f, Value::FnRef(_) | Value::VmClosure(_)) {
+            return Ok(None);
+        }
+        Ok(Some(match self.bind_call(&f, pos, named)? {
+            BoundCall::Fn(idx, bound) => MethodOut::Frame(idx, bound),
+            BoundCall::Closure(idx, locals) => MethodOut::Closure(idx, locals),
+        }))
     }
 
     /// impl 方法解析与实参绑定（call_method 的 impl 分支抽出，native 后端复用）：
@@ -3047,6 +3238,14 @@ impl Vm {
                     Value::Int(n) => Ok(Value::Int(-n)),
                     Value::Float(f) => Ok(Value::Float(-f)),
                     other => Err(Flow::Panic(format!("无法取负：{}", display(&other)))),
+                }
+            }
+            Expr::UnaryNot { inner, .. } => {
+                // C5 批：must 约束求值同支持 not / !
+                let v = self.must_eval(inner)?;
+                match v {
+                    Value::Bool(b) => Ok(Value::Bool(!b)),
+                    other => Err(Flow::Panic(format!("无法取非：{}", display(&other)))),
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -3328,6 +3527,10 @@ pub enum MethodOut {
     /// impl 方法：code object 下标 + 含 self 的实参表，调用方压帧执行
     /// （VM 走 push_fn_frame；native/wasm 走 call_buf → 生成码/wasm shim）
     Frame(u32, Vec<Value>),
+    /// C10（T-DM1-05）：fn 类型字段直调的闭包——code 下标 + 完整槽位 locals
+    /// （captures+params+…，bind_call Closure 布局），调用方按闭包布局压帧
+    /// （VM 直接压 VFrame；native/wasm 走 call_buf，同 Frame 共用 call_buf 路径）
+    Closure(u32, Vec<Value>),
 }
 
 /// bind_call 结果：具名函数（code object 下标 + 已绑定实参）或闭包（code 下标 + 含捕获的完整槽位）

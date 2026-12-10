@@ -98,6 +98,15 @@ struct RwPlan {
     allowed: Rc<HashSet<String>>,
 }
 
+/// 诊断注入文件名（C11：span.file → 源文件表；0 = 单文件/未知保持空）
+fn diag_in(span: Span, code: &'static str, msg: impl Into<String>) -> Diagnostic {
+    let mut d = diagnostic(code, span.line, span.col, msg);
+    if span.file != 0 {
+        d.file = dyad_syntax::source_file_name(span.file);
+    }
+    d
+}
+
 /// 重命名：模块前缀 __ 符号名
 fn mangle_name(prefix: &str, name: &str) -> String {
     format!("{}__{}", prefix, name)
@@ -147,7 +156,7 @@ fn load_file(
     }
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("E_USE: 读取模块 {} 失败：{e}", path.display()))?;
-    let prog = dyad_syntax::parse(&src).map_err(|e| {
+    let prog = dyad_syntax::parse_in_file(&src, &path.display().to_string()).map_err(|e| {
         format!(
             "E_PARSE: {} 解析失败：\n{}",
             path.display(),
@@ -213,13 +222,14 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
 
     // 1. 输入 → 单元（依赖包在前；入口最后，main 名受特例保护）
     for input in inputs {
-        let prog = dyad_syntax::parse(&input.src).map_err(|e| {
-            format!(
-                "E_PARSE: {} 解析失败：\n{}",
-                input.path.display(),
-                e.to_diagnostic().render()
-            )
-        })?;
+        let prog = dyad_syntax::parse_in_file(&input.src, &input.path.display().to_string())
+            .map_err(|e| {
+                format!(
+                    "E_PARSE: {} 解析失败：\n{}",
+                    input.path.display(),
+                    e.to_diagnostic().render()
+                )
+            })?;
         let canon = input
             .path
             .canonicalize()
@@ -391,16 +401,14 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
             let tu = &units[*t];
             match tu.syms.get(n) {
                 None if tu.all_pub => {}
-                None => diags.push(diagnostic(
+                None => diags.push(diag_in(
+                    *span,
                     "D0115",
-                    span.line,
-                    span.col,
                     format!("模块 {} 没有顶层符号 {n}", tu.name),
                 )),
-                Some(false) if !tu.all_pub => diags.push(diagnostic(
+                Some(false) if !tu.all_pub => diags.push(diag_in(
+                    *span,
                     "D0115",
-                    span.line,
-                    span.col,
                     format!("符号 {n} 未导出：在 {} 加 pub 前缀（模块系统 v0）", tu.name),
                 )),
                 _ => {}
@@ -542,9 +550,12 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
 
     // 7. 逐单元改写 + 链接（本地 use 行剥除；py use 去重）
     let mut items: Vec<Item> = Vec::new();
+    // C12：函数体内孤儿 doc 注释跨单元合并，fmt 旁路复原用
+    let mut orphan_docs: Vec<(usize, usize, String)> = Vec::new();
     let mut py_seen: HashSet<(String, String)> = HashSet::new();
     for (idx, u) in units.into_iter().enumerate() {
         let plan = plans[idx].clone();
+        orphan_docs.extend(u.prog.orphan_docs);
         let mut rw = Rw {
             plan: &plan,
             module: u.name.clone(),
@@ -576,7 +587,7 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
     }
 
     Ok(ModuleSet {
-        program: Program { items },
+        program: Program { items, orphan_docs },
         diags,
         scope,
     })
@@ -593,10 +604,9 @@ struct Rw<'p> {
 
 impl<'p> Rw<'p> {
     fn report_d0115(&mut self, msg: String) {
-        self.diags.push(diagnostic(
+        self.diags.push(diag_in(
+            self.cur_span,
             "D0115",
-            self.cur_span.line,
-            self.cur_span.col,
             format!("[{}] {}", self.module, msg),
         ));
     }
@@ -761,6 +771,12 @@ impl<'p> Rw<'p> {
                 self.block(body, sc);
                 sc.vals.pop();
             }
+            Stmt::While { cond, body, .. } => {
+                // C4 批：条件与循环体同层分析（while 无绑定模式）
+                self.expr(cond, sc);
+                self.block(body, sc);
+            }
+            Stmt::Break(_) => {}
             Stmt::Return(v, _) => {
                 if let Some(e) = v {
                     self.expr(e, sc);
@@ -931,7 +947,9 @@ impl<'p> Rw<'p> {
                 self.expr(recv, sc);
                 self.expr(idx, sc);
             }
-            Expr::Question { inner, .. } | Expr::UnaryNeg { inner, .. } => self.expr(inner, sc),
+            Expr::Question { inner, .. }
+            | Expr::UnaryNeg { inner, .. }
+            | Expr::UnaryNot { inner, .. } => self.expr(inner, sc),
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs, sc);
                 self.expr(rhs, sc);

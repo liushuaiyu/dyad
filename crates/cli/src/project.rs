@@ -67,8 +67,8 @@ fn decl_names(prog: &dyad_syntax::Program) -> Vec<String> {
         .collect()
 }
 
-fn parse_src(src: &str, what: &str) -> Result<dyad_syntax::Program, String> {
-    dyad_syntax::parse(src).map_err(|e| {
+fn parse_src(src: &str, what: &str, path: &Path) -> Result<dyad_syntax::Program, String> {
+    dyad_syntax::parse_in_file(src, &path.display().to_string()).map_err(|e| {
         let d = e.to_diagnostic();
         format!("E_USE_ITEM 语法：{what} 解析失败：\n{}", d.render())
     })
@@ -76,13 +76,14 @@ fn parse_src(src: &str, what: &str) -> Result<dyad_syntax::Program, String> {
 
 /// 拼接前剥掉非 py 的 use 行：声明已扁平化，use 行若保留会被 checker 登记
 /// 为外部符号（未知类型），遮蔽真实声明（E_USE_ITEM 校验在拼接前单独做）
-fn flatten_items(prog: dyad_syntax::Program) -> Vec<dyad_syntax::ast::Item> {
+fn flatten_items(prog: &dyad_syntax::Program) -> Vec<dyad_syntax::ast::Item> {
     prog.items
-        .into_iter()
+        .iter()
         .filter(|it| match it {
             dyad_syntax::ast::Item::Use(u) => u.is_py,
             _ => true,
         })
+        .cloned()
         .collect()
 }
 
@@ -93,6 +94,8 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
     let mut dep_items: Vec<dyad_syntax::ast::Item> = Vec::new();
     let mut seen: HashMap<String, String> = HashMap::new(); // 声明名 → 来源包
     let mut pkg_decls: HashMap<String, Vec<String>> = HashMap::new();
+    // C12：函数体内孤儿 doc 注释（依赖包 + 主程序合并，fmt 旁路复原用）
+    let mut dep_orphan_docs: Vec<(usize, usize, String)> = Vec::new();
     for pkg in &pkgs {
         let entry_path = pkg.root.join(&pkg.entry);
         let src = std::fs::read_to_string(&entry_path).map_err(|e| {
@@ -102,7 +105,7 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
                 entry_path.display()
             )
         })?;
-        let prog = parse_src(&src, &format!("依赖包 {}", pkg.name))?;
+        let mut prog = parse_src(&src, &format!("依赖包 {}", pkg.name), &entry_path)?;
         let names = decl_names(&prog);
         for n in &names {
             if let Some(prev) = seen.get(n) {
@@ -114,14 +117,15 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
             seen.insert(n.clone(), pkg.name.clone());
         }
         pkg_decls.insert(pkg.name.clone(), names);
-        dep_items.extend(flatten_items(prog));
+        dep_orphan_docs.append(&mut prog.orphan_docs);
+        dep_items.extend(flatten_items(&prog));
     }
 
     // 主程序先解析：有无本地 use 决定走模块语义还是拼接语义
     let main_path = manifest_dir.join(&manifest.entry);
     let main_src = std::fs::read_to_string(&main_path)
         .map_err(|e| format!("E_MANIFEST: 读取入口 {} 失败：{e}", main_path.display()))?;
-    let main_prog = parse_src(&main_src, &manifest.entry)?;
+    let main_prog = parse_src(&main_src, &manifest.entry, &main_path)?;
     let has_local = main_prog
         .items
         .iter()
@@ -213,11 +217,14 @@ pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
     }
 
     let mut items = dep_items;
-    items.extend(flatten_items(main_prog));
+    items.extend(flatten_items(&main_prog));
+    // C12：函数体内孤儿 doc 注释跨单元合并（依赖包 + 主程序），fmt 旁路复原用
+    let mut orphan_docs = main_prog.orphan_docs;
+    orphan_docs.append(&mut dep_orphan_docs);
     Ok(Project {
         manifest,
         pkgs,
-        program: dyad_syntax::Program { items },
+        program: dyad_syntax::Program { items, orphan_docs },
         scope: None,
         module_diags: Vec::new(),
     })

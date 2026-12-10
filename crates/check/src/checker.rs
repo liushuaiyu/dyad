@@ -44,8 +44,10 @@ fn stmt_span(s: &Stmt) -> Span {
         | Stmt::Guard { span, .. }
         | Stmt::If { span, .. }
         | Stmt::For { span, .. }
+        | Stmt::While { span, .. }
         | Stmt::Assign { span, .. } => *span,
         Stmt::Return(_, sp) | Stmt::Defer(_, sp) | Stmt::Expr(_, sp) => *sp,
+        Stmt::Break(sp) => *sp,
         Stmt::Select { span, .. } => *span,
     }
 }
@@ -90,6 +92,8 @@ pub struct Checker {
     from_pool: HashMap<String, Vec<Scheme>>,
     cur_ret: Option<TyRef>,
     cur_fn: String,
+    /// 循环深度（C4 批）：while/for 体 +1，出体 -1；break 仅在 >0 时合法（D0118）
+    loop_depth: usize,
     /// 当前诊断位置：语句级 span，infer_expr 内被更内层的带 span 表达式覆盖
     cur_span: Span,
     pub diags: Vec<Diagnostic>,
@@ -157,6 +161,7 @@ impl Checker {
             from_pool: HashMap::new(),
             cur_ret: None,
             cur_fn: String::new(),
+            loop_depth: 0,
             cur_span: ZERO_SPAN,
             diags: Vec::new(),
             hover: HashMap::new(),
@@ -302,12 +307,18 @@ impl Checker {
         }
         // span 来源：语句级 cur_span（check_stmt/infer_expr 维护）；
         // AST 未接入 span 的场景保持 0:0
-        self.diags.push(dyad_diagnostics::diagnostic(
+        let mut d = dyad_diagnostics::diagnostic(
             code,
             self.cur_span.line,
             self.cur_span.col,
             format!("[{}] {}", self.cur_fn, msg.into()),
-        ));
+        );
+        // C11：多文件项目（模块系统/依赖拼接）下 span.file 指向源文件表，
+        // 诊断带文件名定位（T-DM1-01：报错误导到 entry 文件）
+        if self.cur_span.file != 0 {
+            d.file = dyad_syntax::source_file_name(self.cur_span.file);
+        }
+        self.diags.push(d);
     }
 
     /// 带相关位置的报告（notes 指向定义处等源头）
@@ -320,14 +331,16 @@ impl Checker {
         if self.quiet {
             return;
         }
-        let d = dyad_diagnostics::diagnostic(
+        let mut d = dyad_diagnostics::diagnostic(
             code,
             self.cur_span.line,
             self.cur_span.col,
             format!("[{}] {}", self.cur_fn, msg.into()),
-        )
-        .with_notes(notes);
-        self.diags.push(d);
+        );
+        if self.cur_span.file != 0 {
+            d.file = dyad_syntax::source_file_name(self.cur_span.file);
+        }
+        self.diags.push(d.with_notes(notes));
     }
 
     fn mismatch(&mut self, what: &str, expected: &TyRef, actual: &TyRef) {
@@ -448,15 +461,14 @@ impl Checker {
             )
         });
         // json（签名契约 docs/标准库_v1.md §2）：值类型 JsonValue 联合别名挂 #9 未落地，
-        // v0 以泛型值类型 V 过渡——parse 返回 Map[String, V]（V 随使用点统一）；
+        // v0 以泛型值类型 V 过渡——**C2 批（2026-12-09）改为 V 完全自由、按使用点绑定**：
+        // Map 用法（下标/get/keys/insert…）与 List 迭代在使用点物化对应形态，
+        // 标量 return 直接 unify（替代 T-DM1-06 期间的"独立小函数+包层提取"规避模式）；
         // stringify 收 V、返回 String，约束（仅收 JsonValue）由运行时执行
         self.def_fn("json.parse", 1, |_c, v| {
             fn_ty(
                 vec![tstring()],
-                named(
-                    "Result",
-                    vec![named("Map", vec![tstring(), v[0].clone()]), tstring()],
-                ),
+                named("Result", vec![v[0].clone(), tstring()]),
             )
         });
         self.def_fn("json.stringify", 1, |_c, v| {
@@ -645,14 +657,11 @@ impl Checker {
         self.def_method("Response", "body", 0, true, |_c, _v| {
             fn_ty(vec![named("Response", vec![])], tstring())
         });
-        // json() = json.parse 的便捷入口（§2 顶层限定同：V 过渡泛型）
+        // json() = json.parse 的便捷入口（§2 顶层限定同：C2 批 V 自由、按使用点绑定）
         self.def_method("Response", "json", 1, true, |_c, v| {
             fn_ty(
                 vec![named("Response", vec![])],
-                named(
-                    "Result",
-                    vec![named("Map", vec![tstring(), v[0].clone()]), tstring()],
-                ),
+                named("Result", vec![v[0].clone(), tstring()]),
             )
         });
 
@@ -680,12 +689,36 @@ impl Checker {
         self.def_method("String", "codepoints", 0, true, |_c, _v| {
             fn_ty(vec![tstring()], named("List", vec![tint()]))
         });
+        // String.parse_float（C5 批）：字符串解析为 Float（先 trim 再按 f64 严格解析）；
+        // 非法 → Err(String)（替代 T-DM1-06 逐段 json.parse 绕行）
+        self.def_method("String", "parse_float", 0, true, |_c, _v| {
+            fn_ty(vec![tstring()], named("Result", vec![tfloat(), tstring()]))
+        });
         self.def_method("List", "len", 1, true, |_c, v| {
             fn_ty(vec![named("List", vec![v[0].clone()])], tint())
         });
         self.def_method("List", "push", 1, true, |_c, v| {
             fn_ty(
                 vec![named("List", vec![v[0].clone()]), v[0].clone()],
+                tunit(),
+            )
+        });
+        // List.pop / remove（C3 批 2026-12-09）：就地移除并返回元素（引用语义）；
+        // 空表/越界 → 运行时 Panic（程序员 bug 契约，同 Map 裸索引缺键）
+        self.def_method("List", "pop", 1, true, |_c, v| {
+            fn_ty(vec![named("List", vec![v[0].clone()])], v[0].clone())
+        });
+        self.def_method("List", "remove", 1, true, |_c, v| {
+            fn_ty(
+                vec![named("List", vec![v[0].clone()]), tint()],
+                v[0].clone(),
+            )
+        });
+        // List.insert（C3 批 2026-12-09）：下标 i 处插入（右侧右移，就地更新）；
+        // i == len 合法即尾部追加；越界/负数 → 运行时 Panic（同 remove 口径）
+        self.def_method("List", "insert", 1, true, |_c, v| {
+            fn_ty(
+                vec![named("List", vec![v[0].clone()]), tint(), v[0].clone()],
                 tunit(),
             )
         });
@@ -747,6 +780,25 @@ impl Checker {
         });
         self.def_method("Map", "size", 1, true, |_c, v| {
             fn_ty(vec![named("Map", vec![tstring(), v[0].clone()])], tint())
+        });
+        // Map.insert(k, v) -> Bool（C1 批）：插入或覆盖（引用语义，就地更新），
+        // 返回是否新增键（已有键覆盖返回 false）；与 keys/items 同为按键升序确定性
+        self.def_method("Map", "insert", 3, true, |_c, v| {
+            fn_ty(
+                vec![
+                    named("Map", vec![v[0].clone(), v[1].clone()]),
+                    v[0].clone(),
+                    v[1].clone(),
+                ],
+                tbool(),
+            )
+        });
+        // Map.remove(k) -> Bool（C1 批）：删除键，返回是否存在（不存在返回 false 不报错）
+        self.def_method("Map", "remove", 2, true, |_c, v| {
+            fn_ty(
+                vec![named("Map", vec![v[0].clone(), v[1].clone()]), v[0].clone()],
+                tbool(),
+            )
         });
         self.def_method("Task", "join", 2, true, |_c, v| {
             fn_ty(
@@ -819,6 +871,10 @@ impl Checker {
                         "String" => return tstring(),
                         "Duration" => return tduration(),
                         "Py" => return tpy(),
+                        // C14：Unit 类型注解（T-DM1-02：`()` 归一 Unit 后，
+                        // `Result[Unit, E]` 写路径成立；此前 Unit 落 Named 宽容
+                        // 与推断的 Ty::Unit 不 unify）
+                        "Unit" => return tunit(),
                         _ => {}
                     }
                 }
@@ -857,6 +913,7 @@ impl Checker {
                             | "PyError"
                             | "Server"
                             | "Response"
+                            | "Unit"
                     ) || self.declared_types.contains(n)
                         || self.externals.contains(n)
                         || self.dyi_classes.contains(n);
@@ -1292,18 +1349,39 @@ impl Checker {
         }
     }
 
+    /// 告警级报告（Severity::Warning，不阻断 check/build/publish）
+    fn report_warning(&mut self, code: &'static str, msg: impl Into<String>) {
+        if self.quiet {
+            return;
+        }
+        let mut d = dyad_diagnostics::diagnostic(
+            code,
+            self.cur_span.line,
+            self.cur_span.col,
+            format!("[{}] {}", self.cur_fn, msg.into()),
+        )
+        .with_severity(dyad_diagnostics::Severity::Warning);
+        if self.cur_span.file != 0 {
+            d.file = dyad_syntax::source_file_name(self.cur_span.file);
+        }
+        self.diags.push(d);
+    }
+
     /// 提示级报告（Severity::Hint，不阻断 check/build/publish）
     fn report_hint(&mut self, code: &'static str, msg: impl Into<String>) {
         if self.quiet {
             return;
         }
-        let d = dyad_diagnostics::diagnostic(
+        let mut d = dyad_diagnostics::diagnostic(
             code,
             self.cur_span.line,
             self.cur_span.col,
             format!("[{}] {}", self.cur_fn, msg.into()),
         )
         .with_severity(dyad_diagnostics::Severity::Hint);
+        if self.cur_span.file != 0 {
+            d.file = dyad_syntax::source_file_name(self.cur_span.file);
+        }
         self.diags.push(d);
     }
 
@@ -1425,11 +1503,48 @@ impl Checker {
                     {
                         args[0].clone()
                     }
-                    Ty::Var(_) | Ty::Unknown => self.fresh_var(),
+                    // C2 批：未绑定 V 的迭代 = List 用法的使用点（json.parse 数组形态）
+                    // → 物化为 List[fresh]；Unknown 保持宽容不物化（Channel.close 回归教训）
+                    Ty::Var(_) => {
+                        let elem = self.fresh_var();
+                        let _ = self.sub.unify(&itr, &named("List", vec![elem.clone()]));
+                        elem
+                    }
+                    Ty::Named { name, .. } if name == "Map" => {
+                        // Map 无直接迭代语义：给出明确指引而非把 Map 当元素类型（旧 fallback 的次生缺陷）
+                        self.report(
+                            "D0101",
+                            "Map 不可直接迭代：用 .items() 取键值对列表（List[(K, V)]）",
+                        );
+                        self.fresh_var()
+                    }
+                    Ty::Unknown => self.fresh_var(),
                     _ => itr.clone(),
                 };
                 self.bind_pattern(pat, &elem, false);
+                self.loop_depth += 1;
                 self.infer_block(body);
+                self.loop_depth -= 1;
+            }
+            Stmt::While { cond, body, .. } => {
+                // C4 批：while 条件循环——条件 Bool（D0104 同 if），体可 break
+                let ct = self.infer_expr(cond);
+                let ctr = self.resolve(&ct);
+                if !matches!(&*ctr, Ty::Bool | Ty::Var(_) | Ty::Unknown) {
+                    self.report(
+                        "D0104",
+                        format!("while 条件应为 Bool，实际是 {}", ty_display(&ctr)),
+                    );
+                }
+                self.loop_depth += 1;
+                self.infer_block(body);
+                self.loop_depth -= 1;
+            }
+            Stmt::Break(_) => {
+                // C4 批：break 仅在 while/for 体内合法（D0118）
+                if self.loop_depth == 0 {
+                    self.report("D0118", "break 只能出现在 while/for 循环体内");
+                }
             }
             Stmt::Return(v, _) => {
                 self.check_return(v.as_deref());
@@ -1903,7 +2018,14 @@ impl Checker {
                 named("List", vec![elem.unwrap_or_else(|| self.fresh_var())])
             }
             Expr::Tuple { items, .. } => {
-                tuple_ty(items.iter().map(|x| self.infer_expr(x)).collect())
+                // C14（T-DM1-02）：`()` 即 Unit 字面量（Rust 同模型）——空元组
+                // 类型无独立使用场景，归一 Unit；`Ok(())` 在 Result[Unit, E]
+                // 注解上下文下可推断（E 由注解统一）
+                if items.is_empty() {
+                    Rc::new(Ty::Unit)
+                } else {
+                    tuple_ty(items.iter().map(|x| self.infer_expr(x)).collect())
+                }
             }
             Expr::Path { segs, .. } => self.infer_path(segs),
             Expr::Field { recv, name, .. } => {
@@ -2000,6 +2122,21 @@ impl Checker {
                         }
                         args[1].clone()
                     }
+                    // C2 批：未绑定 V 的下标访问 = Map 用法的使用点（json.parse 的 V
+                    // 签名已放松为自由 V）→ 就地物化为 Map[String, fresh] 并返回值类型
+                    Ty::Var(_) => {
+                        let vv = self.fresh_var();
+                        if let Err((a, _)) = self
+                            .sub
+                            .unify(&rtr, &named("Map", vec![tstring(), vv.clone()]))
+                        {
+                            self.mismatch("Map 下标类型不匹配", &tstring(), &a);
+                        }
+                        if let Err((a, _)) = self.sub.unify(&it, &tstring()) {
+                            self.mismatch("Map 下标键应为 String", &tstring(), &a);
+                        }
+                        vv
+                    }
                     // FFI：Py 句柄 / .dyi 类值下标 → 仍为不透明 Py（决策 #18）
                     _ if self.is_ffi_handle(&rtr) => tpy(),
                     // 收紧：完全已知类型仅 List/Map 支持下标（Result 需先解包）
@@ -2058,6 +2195,25 @@ impl Checker {
                     }
                 }
             }
+            Expr::UnaryNot { inner, .. } => {
+                // C5 批：逻辑非（not / !），操作数须 Bool → Bool
+                let t = self.infer_expr(inner);
+                let tr = self.resolve(&t);
+                match &*tr {
+                    Ty::Bool => tbool(),
+                    Ty::Var(_) | Ty::Unknown => {
+                        self.sub.unify(&t, &tbool()).ok();
+                        tbool()
+                    }
+                    _ => {
+                        self.report(
+                            "D0101",
+                            format!("not 操作数应为 Bool，实际是 {}", ty_display(&tr)),
+                        );
+                        self.fresh_var()
+                    }
+                }
+            }
             Expr::Binary { op, lhs, rhs, .. } => self.infer_binary(*op, lhs, rhs),
             Expr::Range { from, to, .. } => {
                 let f = self.infer_expr(from);
@@ -2103,6 +2259,23 @@ impl Checker {
                             format!("match 不穷尽：缺少变体 {}", missing.join("、")),
                             notes,
                         );
+                    }
+                }
+                // D0117（告警级，不阻断）：裸标识符模式与 scrutinee 枚举变体同名——
+                // 语义是绑定模式（匹配一切值并绑定该名），不是变体匹配（T-DM1-01
+                // 两个 FAIL 的根因，Rust 同场景为编译错）；空载荷变体应写 `case X()`
+                if let Some(vs) = self.variants_of(&st) {
+                    for arm in arms {
+                        if let Pattern::Binding(n) = &arm.pat {
+                            if vs.iter().any(|(vn, _)| vn == n) {
+                                self.report_warning(
+                                    "D0117",
+                                    format!(
+                                        "裸标识符模式 `{n}` 与 enum 变体同名：这是绑定模式（匹配一切值并绑定 {n}），不是变体匹配"
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
                 let mut acc: Option<TyRef> = None;
@@ -2205,6 +2378,23 @@ impl Checker {
             if n == "MutexGuard" && name == "v" {
                 return args.first().cloned().unwrap_or_else(|| self.fresh_var());
             }
+        }
+        // C8 批：元组下标字段 .0/.1/…（T-DM1-03：List[(A, B)] 消费不再限于 for-in 解构）
+        if let Ty::Tuple(items) = &*tr {
+            if let Ok(idx) = name.parse::<usize>() {
+                return match items.get(idx) {
+                    Some(t) => t.clone(),
+                    None => {
+                        self.report(
+                            "D0101",
+                            format!("下标越界：{idx}（元组长度 {}）", items.len()),
+                        );
+                        self.fresh_var()
+                    }
+                };
+            }
+            self.report("D0101", format!("元组字段须为非负整数下标：{name}"));
+            return self.fresh_var();
         }
         let field: Option<TyRef> = match &*tr {
             Ty::Named { name: n, .. } => self
@@ -2579,6 +2769,22 @@ impl Checker {
                 return t;
             }
         }
+        // 1.2) C10（T-DM1-05）：fn 类型字段直调回退——struct 字段为 fn 类型时，
+        // 方法调用语法按字段函数签名检查（运行时同序：impl 方法优先，字段回退）；
+        // 字段非 fn 值则落回原 D0101 路径，文案不变
+        if !exact_exists {
+            if let Ty::Named { name: tn, .. } = &*rtr {
+                let ft = self
+                    .structs
+                    .get(tn)
+                    .and_then(|fs| fs.iter().find(|(fn_, _)| fn_ == name))
+                    .map(|(_, t)| self.resolve(t));
+                if let Some(Ty::Fn { params, ret }) = ft.map(|t| (*t).clone()) {
+                    self.check_call_args(args, &params);
+                    return ret;
+                }
+            }
+        }
         // 1.5) FFI：不透明 Py 句柄 / .dyi 类值 → 方法须在 .dyi 接口声明（决策 #18）
         // 无 .dyi 注册表时保持宽容（Phase 1 行为）：落入候选搜索按未知处理
         if self.is_ffi_handle(&rtr) && !self.dyi.is_empty() {
@@ -2604,7 +2810,11 @@ impl Checker {
             }
             return self.fresh_var();
         }
-        // 2) 接收者未定 / 类型未知方法：按方法名候选搜索，与接收者单化成功者胜出
+        // 2) 接收者未定 / 类型未知方法：按方法名候选搜索，与接收者单化成功者胜出。
+        // C2 教训（2026-12-09）：自由 Var 接收者与任何 self 类型都能单化成功，
+        // "首个单化成功者胜出"会把它物化成搜索序首个候选（如 json.parse 结果
+        // m.get(key) 被定成 Server[?]）——须按元数过滤后再单化接收者。
+        let recv_free = matches!(&*rtr, Ty::Var(_));
         let cands = self.method_index.get(name).cloned().unwrap_or_default();
         for sch in &cands {
             let sig = self.instantiate(sch);
@@ -2614,6 +2824,9 @@ impl Checker {
             };
             if let Some((params, ret)) = parts {
                 if params.is_empty() {
+                    continue;
+                }
+                if recv_free && params.len() - 1 != args.len() {
                     continue;
                 }
                 if self.sub.unify(recv, &params[0]).is_ok() {
@@ -3165,7 +3378,7 @@ impl Checker {
                 }
                 tbool()
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                 let lt = self.infer_expr(lhs);
                 let rt = self.infer_expr(rhs);
                 let ltr = self.resolve(&lt);

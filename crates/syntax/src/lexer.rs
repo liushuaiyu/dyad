@@ -395,7 +395,13 @@ impl<'a> Lexer<'a> {
                         Some(b'"') | Some(b'\\') => {
                             self.bump();
                         }
-                        _ => return Err(self.err("D0002", "非法转义（v0.1 仅支持 \\\" 与 \\\\）")),
+                        // C7 批：\n / \t / \r 语言级控制字符转义（反转义在 parser unescape_lit）
+                        Some(b'n') | Some(b't') | Some(b'r') => {
+                            self.bump();
+                        }
+                        _ => {
+                            return Err(self.err("D0002", "非法转义（支持 \\\" \\\\ \\n \\t \\r）"))
+                        }
                     }
                 }
                 Some(_) => {
@@ -432,6 +438,8 @@ impl<'a> Lexer<'a> {
             },
             (Some(b'='), Some(b'=')) => (Tk::EqEq, 2),
             (Some(b'!'), Some(b'=')) => (Tk::Ne, 2),
+            (Some(b'!'), _) => (Tk::Bang, 1),
+            (Some(b'%'), _) => (Tk::Percent, 1),
             (Some(b'<'), Some(b'=')) => (Tk::Le, 2),
             (Some(b'>'), Some(b'=')) => (Tk::Ge, 2),
             (Some(b'+'), Some(b'=')) => (Tk::PlusEq, 2),
@@ -538,10 +546,13 @@ fn keyword(t: &str) -> Option<Tk> {
         "and" => Tk::And,
         "or" => Tk::Or,
         "orelse" => Tk::OrElse,
+        "not" => Tk::Not,
         "as" => Tk::As,
         "defer" => Tk::Defer,
         "spawn" => Tk::Spawn,
         "for" => Tk::For,
+        "while" => Tk::While,
+        "break" => Tk::Break,
         "select" => Tk::Select,
         _ => return None,
     })

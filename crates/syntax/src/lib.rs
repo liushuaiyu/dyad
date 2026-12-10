@@ -17,5 +17,5 @@ pub use dyi::{
     parse_dyi, parse_type, DyiBlock, DyiError, DyiFile, DyiFn, DyiParam, DyiRegistry, DyiType,
 };
 pub use lexer::{lex, lex_tracked, Comment, LexError, LexResult, LexTracked};
-pub use parser::{parse, parse_tokens, ParseError};
+pub use parser::{parse, parse_in_file, parse_tokens, parse_tokens_in, ParseError};
 pub use token::{Tk, Token};

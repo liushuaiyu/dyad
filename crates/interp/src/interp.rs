@@ -39,6 +39,8 @@ pub enum Flow {
     Exit(i32),
     /// 运行时错误（未知名、类型不符操作等）
     Panic(String),
+    /// break（C4 批）：跳出一层循环；仅 while/for 体执行处拦截，其余位置传播即内部错误
+    Break,
     /// 仅 vm 后端产生（示例 4 / 决策 #12）：绿色线程在 Channel 阻塞点停车，
     /// 由调度器登记等待、被唤醒后重跑当前指令。interp 顺序语义不会产生此信号
     Blocked,
@@ -74,12 +76,14 @@ pub fn apply_binop(op: BinOp, l: &Value, r: &Value) -> Eval {
                 )))
             }
         },
-        Sub | Mul | Div | Lt | Le | Gt | Ge => {
+        Sub | Mul | Div | Rem | Lt | Le | Gt | Ge => {
             if let (Some((a, ai)), Some((b, bi))) = (numeric(l), numeric(r)) {
                 match op {
                     Sub if ai && bi => return Ok(Value::Int(a as i64 - b as i64)),
                     Mul if ai && bi => return Ok(Value::Int(a as i64 * b as i64)),
                     Div if ai && bi => return Ok(Value::Int(a as i64 / b as i64)),
+                    // C5 批：% 取模，Rust 截断取余语义（Int%Int 同号；Float 走 f64 rem）
+                    Rem if ai && bi => return Ok(Value::Int(a as i64 % b as i64)),
                     Lt => return Ok(Value::Bool(a < b)),
                     Le => return Ok(Value::Bool(a <= b)),
                     Gt => return Ok(Value::Bool(a > b)),
@@ -89,6 +93,7 @@ pub fn apply_binop(op: BinOp, l: &Value, r: &Value) -> Eval {
                     Sub => return Ok(Value::Float(a - b)),
                     Mul => return Ok(Value::Float(a * b)),
                     Div => return Ok(Value::Float(a / b)),
+                    Rem => return Ok(Value::Float(a % b)),
                     _ => {}
                 }
             }
@@ -393,6 +398,7 @@ impl Interp {
             Err(Flow::Return(v)) => Ok(RunOutcome::Done(v)),
             Err(Flow::Exit(code)) => Ok(RunOutcome::Exit(code)),
             Err(Flow::Blocked) => unreachable!("interp 顺序语义不会产生 Blocked"),
+            Err(Flow::Break) => unreachable!("break 在循环体外已被 checker 拒绝（D0118）"),
             Err(Flow::Err(v)) => Ok(RunOutcome::Uncaught(unwrap_err(v))),
             Err(Flow::Panic(msg)) => Err(msg),
         }
@@ -428,6 +434,7 @@ impl Interp {
             Err(Flow::Err(v)) => Ok(RunOutcome::Uncaught(unwrap_err(v))),
             Err(Flow::Panic(msg)) => Err(msg),
             Err(Flow::Blocked) => unreachable!("interp 顺序语义不会产生 Blocked"),
+            Err(Flow::Break) => unreachable!("break 在循环体外已被 checker 拒绝（D0118）"),
         }
     }
 
@@ -511,6 +518,7 @@ impl Interp {
             Some(Flow::Exit(code)) => Ok(SnippetOut::Exit(code)),
             Some(Flow::Panic(msg)) => Err(msg),
             Some(Flow::Blocked) => unreachable!("interp 顺序语义不会产生 Blocked"),
+            Some(Flow::Break) => unreachable!("break 在循环体外已被 checker 拒绝（D0118）"),
         }
     }
 
@@ -708,10 +716,39 @@ impl Interp {
                         .push(b.into_iter().collect());
                     let r = self.eval_block(body);
                     self.frames.last_mut().unwrap().scopes.pop();
-                    r?;
+                    match r {
+                        Ok(_) => {}
+                        Err(Flow::Break) => break, // C4 批：break 跳出本层循环
+                        Err(f) => return Err(f),
+                    }
                 }
                 Ok(())
             }
+            Stmt::While { cond, body, .. } => {
+                // C4 批：条件循环——条件真则执行体；体 break → 跳出（其余 Flow 照旧传播）
+                loop {
+                    let c = self.eval_expr(cond)?;
+                    let truthy = match c {
+                        Value::Bool(b) => b,
+                        other => {
+                            return Err(Flow::Panic(format!(
+                                "while 条件应为 Bool，得到 {}",
+                                display(&other)
+                            )))
+                        }
+                    };
+                    if !truthy {
+                        break;
+                    }
+                    match self.eval_block(body) {
+                        Ok(_) => {}
+                        Err(Flow::Break) => break,
+                        Err(f) => return Err(f),
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Break(_) => Err(Flow::Break),
             Stmt::Return(value, _) => {
                 let v = match value {
                     Some(e) => self.eval_expr(e)?,
@@ -1152,6 +1189,11 @@ impl Interp {
                 Ok(Value::List(Rc::new(RefCell::new(vs))))
             }
             Expr::Tuple { items, .. } => {
+                // C14（T-DM1-02）：`()` 即 Unit 字面量（Rust 同模型），与
+                // `?` 传播产出的 Ok(Unit) 等值——空元组不再单独成值
+                if items.is_empty() {
+                    return Ok(Value::Unit);
+                }
                 let mut vs = Vec::new();
                 for i in items {
                     vs.push(self.eval_expr(i)?);
@@ -1167,6 +1209,13 @@ impl Interp {
                         .get(name)
                         .cloned()
                         .ok_or_else(|| Flow::Panic(format!("无字段 {name}"))),
+                    // C8 批：元组下标字段 .0/.1/…（文案与 vm/helper 逐字一致）
+                    Value::Tuple(vs) => match name.parse::<usize>() {
+                        Ok(i) => vs.get(i).cloned().ok_or_else(|| {
+                            Flow::Panic(format!("下标越界：{i}（元组长度 {}）", vs.len()))
+                        }),
+                        Err(_) => Err(Flow::Panic(format!("元组字段须为非负整数下标：{name}"))),
+                    },
                     // MutexGuard.v（决策 #13）：guard 直取内值（引用类型共享底层）
                     Value::MutexGuard(st) if name == "v" => Ok(st.borrow().value.clone()),
                     Value::MutexGuard(_) => Err(Flow::Panic(format!(
@@ -1273,6 +1322,14 @@ impl Interp {
                     Value::Int(n) => Ok(Value::Int(-n)),
                     Value::Float(f) => Ok(Value::Float(-f)),
                     _ => Err(Flow::Panic(format!("无法取负：{}", display(&v)))),
+                }
+            }
+            Expr::UnaryNot { inner, .. } => {
+                // C5 批：逻辑非（not / !），非 Bool → Panic（文案与 vm 逐字一致）
+                let v = self.eval_expr(inner)?;
+                match v {
+                    Value::Bool(b) => Ok(Value::Bool(!b)),
+                    _ => Err(Flow::Panic(format!("无法取非：{}", display(&v)))),
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => self.eval_binary(*op, lhs, rhs),
@@ -2250,6 +2307,18 @@ impl Interp {
                     return Ok(Value::List(Rc::new(RefCell::new(out))));
                 }
             }
+            (Value::Str(_), "parse_float") => {
+                // C5 批：先 trim 再按 f64 严格解析；非法 → Err（文案双后端同源 Rust）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("parse_float 不需要参数".into()));
+                }
+                if let Value::Str(s) = &recv {
+                    return Ok(match s.trim().parse::<f64>() {
+                        Ok(f) => Value::result_ok(Value::Float(f)),
+                        Err(e) => Value::result_err(Value::Str(e.to_string())),
+                    });
+                }
+            }
             (Value::List(_), "len") => {
                 if let Value::List(l) = &recv {
                     return Ok(Value::Int(l.borrow().len() as i64));
@@ -2263,6 +2332,63 @@ impl Interp {
                     l.borrow_mut().push(pos[0].clone());
                     return Ok(Value::Unit);
                 }
+            }
+            (Value::List(l), "pop") => {
+                // C3 批：移除并返回末尾元素；空表 → Panic（程序员 bug 契约）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("pop 不需要参数".into()));
+                }
+                return match l.borrow_mut().pop() {
+                    Some(v) => Ok(v),
+                    None => Err(Flow::Panic("List.pop 空表不可弹出".into())),
+                };
+            }
+            (Value::List(l), "remove") => {
+                // C3 批：移除并返回下标 i 处元素（右侧左移）；越界 → Panic，
+                // 文案与 vm 逐字一致（parity 锁）
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("remove 需要 1 个参数".into()));
+                }
+                let idx = match &pos[0] {
+                    Value::Int(n) => *n,
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "List.remove 下标应为 Int，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                let len = l.borrow().len() as i64;
+                if idx < 0 || idx >= len {
+                    return Err(Flow::Panic(format!(
+                        "List.remove 下标越界：{idx}（长度 {len}）"
+                    )));
+                }
+                return Ok(l.borrow_mut().remove(idx as usize));
+            }
+            (Value::List(l), "insert") => {
+                // C3 批：下标 i 处插入（右侧右移，就地更新）；i == len 合法即尾部追加；
+                // 越界/负数 → Panic，文案与 vm 逐字一致（parity 锁）
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("insert 需要 2 个参数".into()));
+                }
+                let idx = match &pos[0] {
+                    Value::Int(n) => *n,
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "List.insert 下标应为 Int，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                let len = l.borrow().len() as i64;
+                if idx < 0 || idx > len {
+                    return Err(Flow::Panic(format!(
+                        "List.insert 下标越界：{idx}（长度 {len}）"
+                    )));
+                }
+                l.borrow_mut().insert(idx as usize, pos[1].clone());
+                return Ok(Value::Unit);
             }
             (Value::List(_), "map") => {
                 if pos.len() != 1 {
@@ -2394,6 +2520,46 @@ impl Interp {
                     return Err(Flow::Panic("size 不需要参数".into()));
                 }
                 return Ok(Value::Int(m.borrow().len() as i64));
+            }
+            (Value::Map(m), "insert") => {
+                // C1 批：插入或覆盖（引用语义，就地更新），返回是否新增键；
+                // BTreeMap 按键升序 → 迭代序确定性不变
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("insert 需要 2 个参数".into()));
+                }
+                let k = match &pos[0] {
+                    Value::Str(k) => k.clone(),
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "Map.insert 键应为 String，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                let v = pos[1].clone();
+                if let Value::Map(m) = &recv {
+                    let is_new = m.borrow_mut().insert(k, v).is_none();
+                    return Ok(Value::Bool(is_new));
+                }
+            }
+            (Value::Map(m), "remove") => {
+                // C1 批：删除键，返回是否存在（不存在返回 false，不报错）
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("remove 需要 1 个参数".into()));
+                }
+                let k = match &pos[0] {
+                    Value::Str(k) => k.clone(),
+                    other => {
+                        return Err(Flow::Panic(format!(
+                            "Map.remove 键应为 String，得到 {}",
+                            display(other)
+                        )))
+                    }
+                };
+                if let Value::Map(m) = &recv {
+                    let existed = m.borrow_mut().remove(&k).is_some();
+                    return Ok(Value::Bool(existed));
+                }
             }
             (Value::Task(_), "status") => {
                 // 决策 #15：顺序语义下任务体已完成——结果为 Err → Failed，其余 → Done
@@ -2566,6 +2732,16 @@ impl Interp {
             let mut bound = bind_params(&def.params, pos, named)?;
             vals.append(&mut bound);
             return self.call_fn_def(&def, vals);
+        }
+        // 3) C10（T-DM1-05）：fn 类型字段直调回退——字段存在且为 FnRef/Closure
+        // 才回退（call_value 语义：Closure 拒命名实参），否则保持原「无方法」文案
+        //（parity 锁：vm 同文案）
+        if let Value::Struct(_, fields) = &recv {
+            if let Some(f) = fields.borrow().get(name).cloned() {
+                if matches!(f, Value::FnRef(_) | Value::Closure(_)) {
+                    return self.call_value(f, pos, named);
+                }
+            }
         }
         Err(Flow::Panic(format!("{} 无方法 {name}", display(&recv))))
     }
@@ -3383,8 +3559,10 @@ pub fn fs_io(op: &str, path: &str, content: Option<&str>) -> Result<Value, Strin
             }
         }
         "remove_all" => {
-            // 递归删除；普通文件也可删（remove_dir_all 不收普通文件，先判类型）
+            // 递归删除；普通文件也可删（remove_dir_all 不收普通文件，先判类型）；
+            // 幂等：路径不存在 → Ok（与 std.dyi 声明、mkdir 家族口径一致）
             match std::fs::metadata(path) {
+                Err(_) => Ok(()),
                 Ok(m) if m.is_file() => std::fs::remove_file(path),
                 _ => std::fs::remove_dir_all(path),
             }
@@ -3416,7 +3594,8 @@ pub fn fs_io(op: &str, path: &str, content: Option<&str>) -> Result<Value, Strin
     }
 }
 
-/// json.parse：JSON 文本 → 值（v0 过渡限顶层对象，docs/标准库_v1.md §2）。
+/// json.parse：JSON 文本 → 值（C2 批 2026-12-09 放开顶层：任意 JSON 值均可解析，
+/// 与 checker"V 按使用点绑定"配套——此前 v0 过渡限顶层对象）。
 /// 值映射：null→Option None / true|false→Bool / 整数→Int / 小数或指数→Float /
 /// string→Str / array→List / object→Map（键须 String）。错误统一 Err(String)（含原因与偏移）。
 pub fn json_parse(text: &str) -> Result<Value, String> {
@@ -3425,20 +3604,15 @@ pub fn json_parse(text: &str) -> Result<Value, String> {
         i: 0,
     };
     p.ws();
-    match p.peek() {
-        Some('{') => {
-            let v = p.object()?;
-            p.ws();
-            if p.i < p.c.len() {
-                return Err(p.err("顶层对象后有多余内容"));
-            }
-            Ok(v)
-        }
-        Some(_) => {
-            Err("json.parse 失败：仅支持顶层对象（v0 过渡限制，docs/标准库_v1.md §2）".into())
-        }
-        None => Err("json.parse 失败：空输入".into()),
+    if p.i >= p.c.len() {
+        return Err("json.parse 失败：空输入".to_string());
     }
+    let v = p.value()?;
+    p.ws();
+    if p.i < p.c.len() {
+        return Err(p.err("值后有多余内容"));
+    }
+    Ok(v)
 }
 
 struct JsonParser {
@@ -3548,6 +3722,8 @@ impl JsonParser {
                 }
                 Some('\\') => {
                     self.i += 1;
+                    // 单字符转义统一在此前进一位；\u 路径由 hex4/代理对自消费
+                    let mut simple = true;
                     match self.peek() {
                         Some('"') => out.push('"'),
                         Some('\\') => out.push('\\'),
@@ -3558,6 +3734,7 @@ impl JsonParser {
                         Some('r') => out.push('\r'),
                         Some('t') => out.push('\t'),
                         Some('u') => {
+                            simple = false;
                             self.i += 1;
                             let hi = self.hex4()?;
                             let scalar = if (0xD800..=0xDBFF).contains(&hi) {
@@ -3583,7 +3760,9 @@ impl JsonParser {
                         }
                         _ => return Err(self.err("非法转义")),
                     }
-                    self.i += 1;
+                    if simple {
+                        self.i += 1;
+                    }
                 }
                 Some(ch) => {
                     out.push(ch);
@@ -3974,14 +4153,45 @@ pub fn wildcard_match(pat: &str, s: &str) -> bool {
     rec(&pc, &sc)
 }
 
-/// 结构相等（用于 ==/!=）
+/// 值相等：标量严格同型 + 复合类型递归（C9 批 2026-12-09 扩展：List/Map/Tuple/Struct
+/// 逐元素比较——此前恒 false，T-DM1-04 被迫逐元素手写辅助；EnumVariant 载荷本就递归）。
+/// VM/native 慢路径与 assert_eq 复用同一实现（双后端同语义）。
+/// 已知边界：RC 引用语义下自引用环会无限递归（周期收集器同级已知限制，RFC-0004）
 pub fn value_eq(l: &Value, r: &Value) -> bool {
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Duration(a), Value::Duration(b)) => a == b,
+        (Value::Range(a, b, ca), Value::Range(c, d, cb)) => (a, b, ca) == (c, d, cb),
         (Value::Unit, Value::Unit) => true,
+        // C9 批：复合类型逐元素相等（List 顺序敏感；Map 键序敏感；Struct 同名同字段）
+        (Value::List(a), Value::List(b)) => {
+            let (a, b) = (a.borrow(), b.borrow());
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| value_eq(x, y))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            let (a, b) = (a.borrow(), b.borrow());
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((ka, va), (kb, vb))| ka == kb && value_eq(va, vb))
+        }
+        (Value::Tuple(a), Value::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| value_eq(x, y))
+        }
+        (Value::Struct(na, fa), Value::Struct(nb, fb)) => {
+            if na != nb {
+                false
+            } else {
+                let (fa, fb) = (fa.borrow(), fb.borrow());
+                fa.len() == fb.len()
+                    && fa
+                        .iter()
+                        .all(|(k, v)| fb.get(k).is_some_and(|w| value_eq(v, w)))
+            }
+        }
         (
             Value::EnumVariant {
                 enum_name: ea,

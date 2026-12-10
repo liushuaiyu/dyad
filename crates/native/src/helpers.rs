@@ -86,8 +86,10 @@ pub mod h {
     pub const DIRECT_POST: usize = 47;
     /// orelse 短路回退（决策 #4；追加表尾避免重编号）
     pub const ORELSE_JUMP: usize = 48;
+    /// 逻辑非慢路径（C5 批；追加表尾避免重编号）
+    pub const NOT: usize = 49;
 
-    pub const NAMES: [&str; 49] = [
+    pub const NAMES: [&str; 50] = [
         "h_binop",
         "h_neg",
         "h_jif",
@@ -137,6 +139,7 @@ pub mod h {
         "h_direct_pre",
         "h_direct_post",
         "h_orelse_jump",
+        "h_not",
     ];
 
     /// 5 参 helper（与实际签名逐一核对；其余 4 参或 3 参）
@@ -158,7 +161,7 @@ pub mod h {
     ];
 
     /// 3 参 helper（无额外操作数：rt, fb, sp）
-    pub const SIG3: [usize; 5] = [NEG, ITER_MAKE, OR_JUMP, AND_JUMP, ORELSE_JUMP];
+    pub const SIG3: [usize; 6] = [NEG, ITER_MAKE, OR_JUMP, AND_JUMP, ORELSE_JUMP, NOT];
 }
 
 /// 两个 u32 打包进单个 i64（helper ABI 统一 i64，避免 6+ 参数签名扩散）
@@ -227,6 +230,7 @@ pub fn helper_addrs() -> Vec<usize> {
         h_direct_pre as *const () as usize,
         h_direct_post as *const () as usize,
         h_orelse_jump as *const () as usize,
+        h_not as *const () as usize,
     ]
 }
 
@@ -390,7 +394,9 @@ fn binop_from(op: i64) -> BinOp {
         6 => BinOp::Lt,
         7 => BinOp::Le,
         8 => BinOp::Gt,
-        _ => BinOp::Ge,
+        9 => BinOp::Ge,
+        // C5 批：% 取模（wasm emitter / lower.rs 慢路径同一编码）
+        _ => BinOp::Rem,
     }
 }
 
@@ -431,16 +437,28 @@ pub unsafe extern "C" fn h_neg(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 {
     }
 }
 
-/// JumpIfFalse 非 Bool 条件：VM step JumpIfFalse 同文案
-pub unsafe extern "C" fn h_jif(rt: *mut Rt, fb: *mut Value, sp: i64, guard: i64) -> i64 {
+/// 逻辑非慢路径（非 Bool）（C5 批）：VM step Not 同文案
+pub unsafe extern "C" fn h_not(rt: *mut Rt, fb: *mut Value, sp: i64) -> i64 {
+    let rt = &mut *rt;
+    match read_v(fb, sp - VSZ) {
+        Value::Bool(b) => {
+            write_slot(fb, sp - VSZ, Value::Bool(!b));
+            sp
+        }
+        other => flow_panic(rt, format!("无法取非：{}", display(&other))),
+    }
+}
+
+/// JumpIfFalse 非 Bool 条件：VM step JumpIfFalse 同文案（kind：0=if 1=guard 2=while）
+pub unsafe extern "C" fn h_jif(rt: *mut Rt, fb: *mut Value, sp: i64, kind: i64) -> i64 {
     let rt = &mut *rt;
     let v = read_v(fb, sp - VSZ);
-    let kind = if guard != 0 {
-        "guard 条件应为 Bool，得到 "
-    } else {
-        "if 条件应为 Bool，得到 "
+    let kind_txt = match kind {
+        1 => "guard 条件应为 Bool，得到 ",
+        2 => "while 条件应为 Bool，得到 ",
+        _ => "if 条件应为 Bool，得到 ",
     };
-    flow_panic(rt, format!("{kind}{}", display(&v)))
+    flow_panic(rt, format!("{kind_txt}{}", display(&v)))
 }
 
 /// MakeRange：弹 to、from → Range（VM step L924 同校验序与文案）
@@ -889,15 +907,19 @@ pub unsafe extern "C" fn h_call_method(
             write_slot(fb, base, v);
             base + VSZ
         }
-        Ok(MethodOut::Frame(idx, args)) => match call_buf(rt, idx, args) {
-            Ok(v) => {
-                write_slot(fb, base, v);
-                base + VSZ
+        // Frame 与 Closure（C10：fn 字段闭包，完整槽位 locals）共用 call_buf：
+        // 两者 locals 布局均为 slot 0 起整块，call_buf 内部按 n_locals 补齐
+        Ok(MethodOut::Frame(idx, locals)) | Ok(MethodOut::Closure(idx, locals)) => {
+            match call_buf(rt, idx, locals) {
+                Ok(v) => {
+                    write_slot(fb, base, v);
+                    base + VSZ
+                }
+                Err(Flow::Panic(m)) => flow_panic(rt, m),
+                Err(Flow::Exit(c)) => flow_exit(rt, c),
+                Err(_) => flow_panic(rt, "方法调用产生意外控制流".into()),
             }
-            Err(Flow::Panic(m)) => flow_panic(rt, m),
-            Err(Flow::Exit(c)) => flow_exit(rt, c),
-            Err(_) => flow_panic(rt, "方法调用产生意外控制流".into()),
-        },
+        }
         // `?` 未捕获到当前函数边界：err 侧返回（值已写 *rt.ret）
         Err(Flow::Err(v)) => {
             *rt.ret = v;
@@ -1116,13 +1138,18 @@ pub unsafe extern "C" fn h_check_int(rt: *mut Rt, fb: *mut Value, sp: i64, c: i6
     }
 }
 
-/// MakeTuple：弹 argc 个 → Tuple（VM step 同语义）
+/// MakeTuple：弹 argc 个 → Tuple（VM step 同语义）；argc==0 → Unit
+/// （C14：`()` 即 Unit 字面量，native/wasm 共用此 helper）
 pub unsafe extern "C" fn h_make_tuple(rt: *mut Rt, fb: *mut Value, sp: i64, argc: i64) -> i64 {
     let rt = &mut *rt;
     let _ = rt;
     let items = pop_n(fb, sp, argc as usize);
     let base = sp - argc * VSZ;
-    write_slot(fb, base, Value::Tuple(items));
+    if items.is_empty() {
+        write_slot(fb, base, Value::Unit);
+    } else {
+        write_slot(fb, base, Value::Tuple(items));
+    }
     base + VSZ
 }
 
@@ -1266,6 +1293,14 @@ pub unsafe extern "C" fn h_get_field(rt: *mut Rt, fb: *mut Value, sp: i64, name_
         Value::Struct(_, fields) => match fields.borrow().get(&n).cloned() {
             Some(v) => Ok(v),
             None => Err(Flow::Panic(format!("无字段 {n}"))),
+        },
+        // C8 批：元组下标字段 .0/.1/…（文案与 interp/vm 逐字一致）
+        Value::Tuple(vs) => match n.parse::<usize>() {
+            Ok(i) => vs
+                .get(i)
+                .cloned()
+                .ok_or_else(|| Flow::Panic(format!("下标越界：{i}（元组长度 {}）", vs.len()))),
+            Err(_) => Err(Flow::Panic(format!("元组字段须为非负整数下标：{n}"))),
         },
         Value::PyHandle(_) => dyad_interp::py::get_attr(&recv, &n).map_err(Flow::Panic),
         other => Err(Flow::Panic(format!(
@@ -1620,13 +1655,16 @@ pub unsafe extern "C" fn h_as_py(rt: *mut Rt, fb: *mut Value, sp: i64, class_c: 
             write_slot(fb, base, v);
             base + VSZ
         }
-        Ok(MethodOut::Frame(idx, args)) => match call_buf(rt, idx, args) {
-            Ok(v) => {
-                write_slot(fb, base, v);
-                base + VSZ
+        // Frame 与 Closure（C10）共用 call_buf；as 路径实际不可达闭包，穷尽匹配兜底
+        Ok(MethodOut::Frame(idx, locals)) | Ok(MethodOut::Closure(idx, locals)) => {
+            match call_buf(rt, idx, locals) {
+                Ok(v) => {
+                    write_slot(fb, base, v);
+                    base + VSZ
+                }
+                Err(e) => flow_propagate(rt, e),
             }
-            Err(e) => flow_propagate(rt, e),
-        },
+        }
         Err(e) => flow_propagate(rt, e),
     }
 }
@@ -1648,6 +1686,8 @@ fn flow_propagate(rt: &mut Rt, e: Flow) -> i64 {
         // Blocked 仅 vm 调度器内部产生（main 上下文的 select/阻塞走自旋而非停车），
         // native 侧不可达；兜底按 Panic 处理
         Flow::Blocked => flow_panic(rt, "VM 内部错误：native 侧收到 Blocked 控制流".into()),
+        // Break 在循环体执行处拦截（C4 批），到达 helper 属不可达兜底
+        Flow::Break => flow_panic(rt, "VM 内部错误：native 侧收到 Break 控制流".into()),
     }
 }
 

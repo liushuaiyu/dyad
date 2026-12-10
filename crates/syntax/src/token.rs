@@ -18,7 +18,7 @@ pub enum Tk {
     /// `##` 文档注释（附着于下一个 item）
     DocComment,
 
-    // ── 保留字（21 个，规格 §1.3） ──
+    // ── 保留字（26 个，规格 §1.3 v0.1.4） ──
     Use,
     Struct,
     Must,
@@ -45,6 +45,12 @@ pub enum Tk {
     Spawn,
     /// for（v0.1.1 修订：规格 §1.3 原漏列，§6 for_stmt 需要）
     For,
+    /// not（C5 批 2026-12-09：逻辑非，与 `!` 双形态）
+    Not,
+    /// while（C4 批 2026-12-09：§6 while_stmt，条件循环）
+    While,
+    /// break（C4 批 2026-12-09：跳出一层循环，仅 while/for 体合法）
+    Break,
     /// select（示例 4 / 决策 #12：多路就绪等待语句；规格 §12 修订 #10 转正）
     Select,
 
@@ -73,6 +79,10 @@ pub enum Tk {
     Minus,
     Star,
     Slash,
+    /// !（C5 批 2026-12-09：逻辑非符号形态；!= 由最长匹配先判 Ne）
+    Bang,
+    /// %（C5 批 2026-12-09：取模运算符）
+    Percent,
     PlusEq,
     MinusEq,
     StarEq,

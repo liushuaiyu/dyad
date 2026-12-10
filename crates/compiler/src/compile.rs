@@ -85,6 +85,7 @@ pub fn compile(prog: &Program) -> Result<CompiledProgram, String> {
         struct_musts: HashMap::new(),
         enums: HashMap::new(),
         py_aliases: HashSet::new(),
+        pending_breaks: Vec::new(),
         py_imports: Vec::new(),
     };
     // pass 1：登记符号表 + 预留 code object 槽位（前向引用）
@@ -252,6 +253,9 @@ struct Compiler {
     py_aliases: HashSet<String>,
     /// FFI：(别名, 模块名)，随产物交给 VM 运行时导入
     py_imports: Vec<(String, String)>,
+    /// break 跳转占位栈（C4 批）：每进入一层循环压入空表，break 的 Jump 目标
+    /// 在该循环结束时统一 patch 到循环出口；栈顶 = 当前最内层循环
+    pending_breaks: Vec<Vec<usize>>,
 }
 
 impl Compiler {
@@ -438,10 +442,7 @@ impl Compiler {
                 match pat {
                     None => {
                         // 无 let：条件值直接由 JumpIfFalse 弹出（勿存隐藏槽）
-                        to_else.push(fc.emit(Instr::JumpIfFalse {
-                            target: 0,
-                            guard: true,
-                        }));
+                        to_else.push(fc.emit(Instr::JumpIfFalse { target: 0, kind: 1 }));
                     }
                     Some(p) => {
                         let h = fc.slots.alloc_anon();
@@ -466,10 +467,7 @@ impl Compiler {
                 cond, then, else_, ..
             } => {
                 self.compile_expr(fc, cond)?;
-                let to_else = fc.emit(Instr::JumpIfFalse {
-                    target: 0,
-                    guard: false,
-                });
+                let to_else = fc.emit(Instr::JumpIfFalse { target: 0, kind: 0 });
                 self.compile_block_stmts(fc, then)?;
                 let mut to_end = None;
                 if else_.is_some() {
@@ -508,6 +506,8 @@ impl Compiler {
                     done: 0,
                 });
                 fc.slots.push_scope();
+                // C4 批：for 体也是 break 的合法作用域，出口 = IterNext done 点
+                self.pending_breaks.push(Vec::new());
                 let mut fails = Vec::new();
                 self.compile_pattern(fc, pat, item_s, &mut fails)?;
                 // 模式成功路径越过 PanicShow；失败路径跳到 PanicShow
@@ -524,10 +524,40 @@ impl Compiler {
                 let pat_end = fc.here();
                 fc.patch(skip, pat_end);
                 self.compile_block_stmts(fc, body)?;
+                let breaks = self.pending_breaks.pop().unwrap();
                 fc.slots.pop_scope();
                 fc.emit(Instr::Jump(loop_start));
                 let done_at = fc.here();
                 fc.patch(done, done_at);
+                for b in breaks {
+                    fc.patch(b, done_at);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                // C4 批：while 条件循环——Jump 组合形态：
+                // loop_start → cond → JumpIfFalse(end) → body → Jump(loop_start)
+                let loop_start = fc.here();
+                self.compile_expr(fc, cond)?;
+                let to_end = fc.emit(Instr::JumpIfFalse { target: 0, kind: 2 });
+                fc.slots.push_scope();
+                self.pending_breaks.push(Vec::new());
+                self.compile_block_stmts(fc, body)?;
+                let breaks = self.pending_breaks.pop().unwrap();
+                fc.slots.pop_scope();
+                fc.emit(Instr::Jump(loop_start));
+                let end = fc.here();
+                fc.patch(to_end, end);
+                for b in breaks {
+                    fc.patch(b, end);
+                }
+            }
+            Stmt::Break(_) => {
+                // C4 批：break 跳出最内层循环（checker D0118 保证在循环体内）
+                let j = fc.emit(Instr::Jump(0));
+                self.pending_breaks
+                    .last_mut()
+                    .expect("break 在循环体外已被 checker 拒绝（D0118）")
+                    .push(j);
             }
             Stmt::Return(value, _) => {
                 match value {
@@ -604,10 +634,7 @@ impl Compiler {
                 fc.emit(Instr::PushLocal(idx_s));
                 fc.emit(Instr::PushConst(neg1));
                 fc.emit(Instr::Cmp(0));
-                pending_skips.push(fc.emit(Instr::JumpIfFalse {
-                    target: 0,
-                    guard: false,
-                }));
+                pending_skips.push(fc.emit(Instr::JumpIfFalse { target: 0, kind: 0 }));
                 self.compile_arm_body(fc, arm, None)?;
                 to_end.push(fc.emit(Instr::Jump(0)));
                 continue;
@@ -617,10 +644,7 @@ impl Compiler {
             fc.emit(Instr::PushLocal(idx_s));
             fc.emit(Instr::PushConst(ck));
             fc.emit(Instr::Cmp(0));
-            pending_skips.push(fc.emit(Instr::JumpIfFalse {
-                target: 0,
-                guard: false,
-            }));
+            pending_skips.push(fc.emit(Instr::JumpIfFalse { target: 0, kind: 0 }));
             self.compile_arm_body(fc, arm, Some(slots[k]))?;
             to_end.push(fc.emit(Instr::Jump(0)));
             k += 1;
@@ -894,6 +918,11 @@ impl Compiler {
                 self.compile_expr(fc, inner)?;
                 fc.emit(Instr::Neg);
             }
+            Expr::UnaryNot { inner, .. } => {
+                // C5 批：not / ! 逻辑非
+                self.compile_expr(fc, inner)?;
+                fc.emit(Instr::Not);
+            }
             Expr::Binary { op, lhs, rhs, .. } => {
                 self.compile_expr(fc, lhs)?;
                 match op {
@@ -928,6 +957,7 @@ impl Compiler {
                             BinOp::Sub => Instr::Sub,
                             BinOp::Mul => Instr::Mul,
                             BinOp::Div => Instr::Div,
+                            BinOp::Rem => Instr::Rem,
                             BinOp::Or | BinOp::OrElse | BinOp::And => unreachable!(),
                         };
                         fc.emit(instr);
@@ -1738,6 +1768,8 @@ fn stmt_has_defer(s: &Stmt) -> bool {
                 || else_.as_ref().map(else_has_defer).unwrap_or(false)
         }
         Stmt::For { iter, body, .. } => expr_has_defer(iter) || block_has_defer(body),
+        Stmt::While { cond, body, .. } => expr_has_defer(cond) || block_has_defer(body),
+        Stmt::Break(_) => false,
         Stmt::Assign { target, value, .. } => expr_has_defer(target) || expr_has_defer(value),
         Stmt::Expr(e, _) => expr_has_defer(e),
         Stmt::Return(Some(e), _) => expr_has_defer(e),
@@ -1769,6 +1801,7 @@ fn expr_has_defer(e: &Expr) -> bool {
         Expr::Field { recv, .. }
         | Expr::Question { inner: recv, .. }
         | Expr::UnaryNeg { inner: recv, .. }
+        | Expr::UnaryNot { inner: recv, .. }
         | Expr::Spawn { inner: recv, .. } => expr_has_defer(recv),
         Expr::Method { recv, args, .. } => {
             expr_has_defer(recv) || args.iter().any(|a| expr_has_defer(&a.value))

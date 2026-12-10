@@ -32,8 +32,8 @@ fn d0002_unterminated_string() {
 
 #[test]
 fn d0002_illegal_escape() {
-    // \t 转义不支持（v0.1 仅 \" 与 \\）
-    assert_eq!(lex_code("let s = \"a\\tb\"\n"), "D0002");
+    // \q 转义不支持（v0.2 支持 \" \\ \n \t \r，C7 批扩展后仍拒绝未知转义）
+    assert_eq!(lex_code("let s = \"a\\qb\"\n"), "D0002");
 }
 
 #[test]

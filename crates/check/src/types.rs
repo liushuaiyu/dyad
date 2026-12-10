@@ -146,8 +146,11 @@ impl Subst {
         match (&*a, &*b) {
             // 宽容占位与底类型：与任意类型单化
             (Ty::Unknown, _) | (_, Ty::Unknown) | (Ty::Never, _) | (_, Ty::Never) => Ok(()),
-            (Ty::Unit, Ty::Unit)
-            | (Ty::Int, Ty::Int)
+            (Ty::Unit, Ty::Unit) => Ok(()),
+            // C14：Unit ⇔ 空元组互等（注解写 Result[(), E] 与 Result[Unit, E] 同型）
+            (Ty::Unit, Ty::Tuple(x)) if x.is_empty() => Ok(()),
+            (Ty::Tuple(x), Ty::Unit) if x.is_empty() => Ok(()),
+            (Ty::Int, Ty::Int)
             | (Ty::Float, Ty::Float)
             | (Ty::Bool, Ty::Bool)
             | (Ty::String, Ty::String)

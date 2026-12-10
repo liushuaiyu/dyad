@@ -108,16 +108,20 @@ pub enum Instr {
     Sub,
     Mul,
     Div,
+    /// %（C5 批：取模；Int 截断取余 / Float f64 rem，h_binop 慢路径 op=10）
+    Rem,
     Neg,
+    /// 逻辑非（C5 批）：Bool 取反；非 Bool → Panic（文案对齐 interp/vm）
+    Not,
     /// 0=Eq 1=Ne 2=Lt 3=Le 4=Gt 5=Ge
     Cmp(u8),
 
     // ── 控制流 ──
     Jump(u32),
-    /// 弹出条件；false 跳转；非 Bool → Panic（guard=true 用 guard 文案）
+    /// 弹出条件；false 跳转；非 Bool → Panic（kind 选文案：0=if 1=guard 2=while，C4 批）
     JumpIfFalse {
         target: u32,
-        guard: bool,
+        kind: u8,
     },
     /// 窥栈：Bool(true) 保留跳转；Bool(false) 弹出继续；否则 Panic（决策 #4 后 or 仅 Bool）
     OrJump(u32),

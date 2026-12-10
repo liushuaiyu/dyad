@@ -5,20 +5,59 @@
 //! - 闭包体仅支持空体或单表达式体
 //! - match 表达式臂允许 `return expr`（Expr::Return）
 
-/// 源码位置（1 起始行列）。诊断定位用；line==0 表示未知（ZERO_SPAN）
+/// 源码位置（1 起始行列）。诊断定位用；line==0 表示未知（ZERO_SPAN）。
+/// file = 源文件表下标（register_source_file；0 = 单文件/未知，C11 批多文件诊断定位）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub line: usize,
     pub col: usize,
+    pub file: u32,
 }
 
 /// 未知位置占位（checker cur_span 初始值等兜底场景；Expr 各变体现在均带 span）
-pub const ZERO_SPAN: Span = Span { line: 0, col: 0 };
+pub const ZERO_SPAN: Span = Span {
+    line: 0,
+    col: 0,
+    file: 0,
+};
+
+thread_local! {
+    /// 源文件表（C11）：多文件项目（模块系统 v0 / 依赖拼接）下，
+    /// 各单元独立解析、行列各自起始——诊断须带文件名才不误导（T-DM1-01）。
+    /// 下标从 1 起（0 保留 = 单文件/未知）；单线程管线（parser/checker/CLI），
+    /// thread_local 足够
+    static FILE_TABLE: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 注册一个源文件名（CLI/模块层解析单元前调用），返回 span.file 用的表下标
+pub fn register_source_file(name: &str) -> u32 {
+    FILE_TABLE.with(|t| {
+        let mut v = t.borrow_mut();
+        v.push(name.to_string());
+        v.len() as u32
+    })
+}
+
+/// 表下标 → 文件名；0 或越界返回空串（渲染时不带文件前缀）
+pub fn source_file_name(file: u32) -> String {
+    if file == 0 {
+        return String::new();
+    }
+    FILE_TABLE
+        .with(|t| t.borrow().get(file as usize - 1).cloned())
+        .unwrap_or_default()
+}
 
 /// 顶层程序：item 序列
 #[derive(Debug, Clone)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// 函数体内未被附着为声明的文档注释（C12）：
+    /// Dyad `##` 仅声明前合法（Rust 同模型），体位置无处附着——parser 降级
+    /// 记录 (源行号 1 起始, `#` 列 1 起始, "##" 后文本)，fmt 按原缩进插回，
+    /// 不再静默丢失。多单元拼接程序由各单元 orphan_docs 合并
+    pub orphan_docs: Vec<(usize, usize, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +211,14 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    /// while 语句（C4 批 2026-12-09）：条件循环，体可 break 跳出
+    While {
+        cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    /// break 语句（C4 批 2026-12-09）：跳出一层循环（while/for 体）
+    Break(Span),
     Return(Option<Box<Expr>>, Span),
     Defer(Box<Expr>, Span),
     Assign {
@@ -344,8 +391,13 @@ pub enum Expr {
         inner: Box<Expr>,
         span: Span,
     },
-    /// 前缀 -
+    /// 前缀 -（C5 批新增前缀 not / ! 共用 UnaryNot）
     UnaryNeg {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    /// 前缀 not / !（C5 批 2026-12-09：逻辑非，两形态同 AST，fmt 规范化为 not）
+    UnaryNot {
         inner: Box<Expr>,
         span: Span,
     },
@@ -405,6 +457,7 @@ impl Expr {
             | Expr::Index { span, .. }
             | Expr::Question { span, .. }
             | Expr::UnaryNeg { span, .. }
+            | Expr::UnaryNot { span, .. }
             | Expr::Binary { span, .. }
             | Expr::Range { span, .. }
             | Expr::Match { span, .. }
@@ -443,6 +496,8 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// %（C5 批 2026-12-09：取模；Int 截断取余 / Float f64 rem，对齐 Rust）
+    Rem,
 }
 
 #[derive(Debug, Clone)]
