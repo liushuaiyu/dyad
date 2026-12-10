@@ -1,0 +1,238 @@
+# T-DM1-03：MemoryId 续号与命名空间表（衍生需求 §2.1/§2.2；架构设计 §4）。
+# 事件循环与 MemorySystem struct 随 T-DM1-07 填充；本文件当前只落持久化子层：
+#   commit_record       —— MemoryId 三元组生成器：注册 prefix → 段内续号 seq →
+#                          记录行 + 尾 _meta 行（max_seq）追加
+#   ns_load / ns_ensure —— 命名空间表持久化（T-DM1-06 起移入 storage.dyad：
+#                          episodic 等记忆层模块需复用，依赖方向 记忆层 → storage 白名单内；
+#                          C1 批 Map.insert 落地后回归架构设计原口径 Map[String, Int]）
+# 形态偏差：架构设计写命名空间表 Map[String, Int]，Dyad Map 无插入原语（仅 get/keys/
+# values/items/size），无法增量构建 → 内存态用 List[(String, Int)]，列表顺序即注册顺序
+# （prefix = 注册序号），查找线性扫描（受控规模，测试计划 TC-26 口径 300 用户可接受）。
+# 元组消费：for-in 解构为惯用法；`t.0`/`t.1` 下标直取已随 C8 批可用（静态越界拦截）。
+## engine — 门面与状态持有（架构设计 Dyad 版 §2/§3）
+use error.{MemoryError}
+
+use api.{MemoryId}
+
+use storage.{SegmentMeta, decode_body, recover_next_seq, create_segment, append_record, append_meta, ns_load, ns_ensure, empty_map}
+
+# 段头元数据行不进表
+# checksum 失败行跳过
+## MemoryId 三元组生成器（衍生需求 §2.1）：
+##   1. 注册/查得命名空间 prefix（身份判定按完整 user_id，prefix 仅快速过滤）
+##   2. seq 续号 = recover_next_seq（max(尾 _meta max_seq, 其后记录行 seq) + 1），
+##      段不存在则建段（段头元数据行带嵌入器指纹）并从 0 起
+##   3. 追加记录行（携带完整身份字段）+ 尾 _meta 行（max_seq 更新，append-only）
+## layer 1~5（契约 §2.1），越界 InvalidQuery。
+pub fn commit_record(ns_path: String, ns_table: Map[String, Int], seg_path: String, meta: SegmentMeta, user_id: String, layer: Int, tag: String) -> Result[MemoryId, MemoryError]:
+    if layer < 1 or layer > 5:
+        return Err(MemoryError.InvalidQuery("layer {layer} out of range 1..5"))
+    match ns_ensure(ns_path, ns_table, user_id):
+        case Err(e) => return Err(e)
+        case Ok(prefix):
+            let mut seq = 0
+            if fs.exists(seg_path):
+                match recover_next_seq(seg_path):
+                    case Err(e) => return Err(e)
+                    case Ok(n):
+                        seq = n
+            else:
+                match create_segment(seg_path, SegmentMeta(format: meta.format, embedder_id: meta.embedder_id, embedder_dim: meta.embedder_dim, calibration: meta.calibration, max_seq: 0)):
+                    case Ok(_) => assert(true)
+                    case Err(e) => return Err(e)
+            let uj = json.stringify(user_id)
+            let tj = json.stringify(tag)
+            let p = prefix
+            let l = layer
+            let s = seq
+            match json.parse("{{\"user_id\": {uj}, \"prefix\": {p}, \"layer\": {l}, \"seq\": {s}, \"tag\": {tj}}}"):
+                case Err(reason) => return Err(MemoryError.Storage("record build failed: {reason}"))
+                case Ok(rec):
+                    match append_record(seg_path, rec):
+                        case Err(e) => return Err(e)
+                        case Ok(_):
+                            let m2 = SegmentMeta(format: meta.format, embedder_id: meta.embedder_id, embedder_dim: meta.embedder_dim, calibration: meta.calibration, max_seq: seq)
+                            match append_meta(seg_path, m2):
+                                case Err(e) => return Err(e)
+                                case Ok(_) => return Ok(MemoryId(prefix: prefix, layer: layer, seq: seq))
+
+## ── 测试辅助：Result 解包（Err 即 FAIL）──────────────────────────────
+fn expect_int(r: Result[Int, MemoryError]) -> Int:
+    match r:
+        case Ok(v) => return v
+        case Err(_) => assert(false)
+    return -1
+
+fn expect_id(r: Result[MemoryId, MemoryError]) -> MemoryId:
+    match r:
+        case Ok(v) => return v
+        case Err(_) => assert(false)
+    return MemoryId(prefix: -1, layer: -1, seq: -1)
+
+fn expect_table(r: Result[Map[String, Int], MemoryError]) -> Map[String, Int]:
+    match r:
+        case Ok(v) => return v
+        case Err(_) => assert(false)
+    return empty_map()
+
+fn expect_err_id(r: Result[MemoryId, MemoryError]) -> MemoryError:
+    match r:
+        case Err(e) => return e
+        case Ok(_) => assert(false)
+    return MemoryError.Storage("unreachable")
+
+## 表内查找（测试断言用）：get 直取（C1 批后 ns 表 = Map），未注册返回 -1
+fn table_prefix(table: Map[String, Int], user_id: String) -> Int:
+    match table.get(user_id):
+        case Some(p) => return p
+        case None() => assert(true)
+    return -1
+
+fn fresh_dir(dir: String) -> Bool:
+    let _ = fs.remove_all(dir) # 幂等（语言 A2 批修复 2026-12-09）：路径不存在 → Ok
+    match fs.mkdir_all(dir):
+        case Ok(_) => return true
+        case Err(e) => assert_eq(e, "mkdir-unreachable")
+    return false
+
+fn test_ns_register_prefix_unique_and_stable():
+    # TC-26 前置语义（主体在 T-DM2-06）：注册序号两两唯一；同一 user_id 跨重启 prefix 不变
+    let dir = "/tmp/engram_dm1_t103_ns"
+    assert(fresh_dir(dir))
+    let path = dir + "/ns-0001.jsonl"
+    let table = empty_map()
+    assert_eq(expect_int(ns_ensure(path, table, "alice")), 0)
+    assert_eq(expect_int(ns_ensure(path, table, "bob")), 1)
+    assert_eq(expect_int(ns_ensure(path, table, "carol")), 2)
+    # 重复注册：内存命中，既有序号返回，不再追加
+    assert_eq(expect_int(ns_ensure(path, table, "alice")), 0)
+    # 重启模拟：从 ns 段重载，prefix 不变（重新分配路径禁用，V1.6 FR-R-04）
+    let reloaded = expect_table(ns_load(path))
+    assert_eq(reloaded.size(), 3)
+    assert_eq(table_prefix(reloaded, "alice"), 0)
+    assert_eq(table_prefix(reloaded, "bob"), 1)
+    assert_eq(table_prefix(reloaded, "carol"), 2)
+    # 重载后的表继续注册：序号接着递增，无冲突
+    assert_eq(expect_int(ns_ensure(path, reloaded, "dave")), 3)
+
+fn test_commit_restart_seq_monotonic():
+    # 核心验收：写入 N 条 → 重启 → 新 seq 与旧 seq 无冲突且严格递增
+    let dir = "/tmp/engram_dm1_t103_commit"
+    assert(fresh_dir(dir))
+    let ns_path = dir + "/ns-0001.jsonl"
+    let seg_path = dir + "/seg-0001.jsonl"
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
+    let table = empty_map()
+    let mut last_seq = -1
+    for i in 0..5:
+        let id = expect_id(commit_record(ns_path, table, seg_path, meta, "alice", 2, "t-{i}"))
+        assert_eq(id.prefix, 0)
+        assert_eq(id.seq, last_seq + 1)
+        last_seq = id.seq
+    assert_eq(last_seq, 4)
+    # 重启模拟：内存表清空，全部从段文件恢复
+    let reloaded = expect_table(ns_load(ns_path))
+    assert_eq(table_prefix(reloaded, "alice"), 0)
+    let id5 = expect_id(commit_record(ns_path, reloaded, seg_path, meta, "alice", 2, "after-restart"))
+    assert_eq(id5.seq, 5)
+    assert_eq(id5.prefix, 0) # 同一 user_id 跨重启 prefix 不变
+    # 跨用户：新命名空间接着注册，seq 全局严格递增
+    let id6 = expect_id(commit_record(ns_path, reloaded, seg_path, meta, "bob", 3, "cross-user"))
+    assert_eq(id6.prefix, 1)
+    assert_eq(id6.seq, 6)
+
+fn test_f7_tail_meta_truncated():
+    # F-7：删除最后一个尾 _meta 行后重启 → 续号取其后记录行 seq 最大值，无冲突
+    let dir = "/tmp/engram_dm1_t103_f7"
+    assert(fresh_dir(dir))
+    let path = dir + "/seg-0001.jsonl"
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
+    match create_segment(path, meta):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    # 三条记录 seq 0/1/2（直接用 storage 编码原语）+ 尾 _meta 行 max_seq 2
+    let mut seq = 0
+    for tag in ["a", "b", "c"]:
+        let tj = json.stringify(tag)
+        let s = seq
+        match json.parse("{{\"seq\": {s}, \"tag\": {tj}}}"):
+            case Ok(rec):
+                match append_record(path, rec):
+                    case Ok(_) => assert(true)
+                    case Err(_) => assert(false)
+            case Err(_) => assert(false)
+        seq = seq + 1
+    let m2 = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 2)
+    match append_meta(path, m2):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    # 截断前：尾 _meta max_seq 2 → 续号 3
+    assert_eq(expect_int(recover_next_seq(path)), 3)
+    # 删掉最后一个尾 _meta 行（重建文件 = 去末行）
+    match fs.read(path):
+        case Ok(text):
+            let mut rebuilt = ""
+            let mut line_no = 0
+            for line in text.split("\n"):
+                line_no = line_no + 1
+                if line != "":
+                    if line_no < 5:
+                        rebuilt = rebuilt + line + "\n"
+            match fs.write(path, rebuilt):
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
+        case Err(_) => assert(false)
+    # 第 5 行 = 尾 _meta（1 段头 + 3 记录）
+    # 截断后：最后一个 _meta 退化为段头（max_seq 0），续号取其后记录行 seq 最大值 2 → 3
+    assert_eq(expect_int(recover_next_seq(path)), 3)
+    # 续写的记录与旧记录 seq 无冲突：commit 落 seq 3
+    let ns_path = dir + "/ns-0001.jsonl"
+    let table = empty_map()
+    let id = expect_id(commit_record(ns_path, table, path, meta, "alice", 2, "resumed"))
+    assert_eq(id.seq, 3)
+
+fn test_recover_skips_corrupted_lines():
+    # 损坏行不参与续号也不崩溃（TC-37 跳行语义在续号路径的延伸）
+    let dir = "/tmp/engram_dm1_t103_bad"
+    assert(fresh_dir(dir))
+    let path = dir + "/seg-0001.jsonl"
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
+    match create_segment(path, meta):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    match json.parse("{{\"seq\": 0, \"tag\": \"good0\"}}"):
+        case Ok(rec):
+            match append_record(path, rec):
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
+        case Err(_) => assert(false)
+    match fs.append(path, "{{\"_c\": 999, \"body\": \"broken\"}}" + "\n"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    match json.parse("{{\"seq\": 2, \"tag\": \"good2\"}}"):
+        case Ok(rec):
+            match append_record(path, rec):
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
+        case Err(_) => assert(false)
+    # 尾 _meta 缺失（模拟截断到损坏行后）：max(0, seq 最大 2) + 1 = 3；损坏行不计
+    assert_eq(expect_int(recover_next_seq(path)), 3)
+
+fn test_commit_layer_validation():
+    # layer 1~5（契约 §2.1）：越界 InvalidQuery
+    let dir = "/tmp/engram_dm1_t103_layer"
+    assert(fresh_dir(dir))
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
+    let tbl = empty_map()
+    match expect_err_id(commit_record(dir + "/ns.jsonl", tbl, dir + "/seg.jsonl", meta, "alice", 0, "bad0")):
+        case InvalidQuery(_) => assert(true)
+        case CapacityExceeded() => assert(false)
+        case Storage(_) => assert(false)
+        case CorruptedRecord(_) => assert(false)
+        case EmbedderMismatch(_, _) => assert(false)
+    match expect_err_id(commit_record(dir + "/ns.jsonl", tbl, dir + "/seg.jsonl", meta, "alice", 6, "bad6")):
+        case InvalidQuery(_) => assert(true)
+        case CapacityExceeded() => assert(false)
+        case Storage(_) => assert(false)
+        case CorruptedRecord(_) => assert(false)
+        case EmbedderMismatch(_, _) => assert(false)

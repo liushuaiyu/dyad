@@ -1,0 +1,5 @@
+# Engram 经验沉淀记忆层 — Dyad 版包清单
+[package]
+name = "engram"
+version = "0.1.0"
+entry = "engram.dyad"

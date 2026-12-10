@@ -1,0 +1,416 @@
+# 行形态 = 校验信封 {"_c": checksum, "body": <记录 JSON 文本>}，记录整体二次 JSON 编码。
+# 为什么嵌一层信封：Dyad 无 Map 字面量与键赋值，无法对已 stringify 的记录"追加校验字段"；
+# 信封让 checksum 可对 body 原文独立复算，"失败跳行 + log.warn、不崩溃"语义（衍生需求 §2.4）不受影响。
+# checksum = 内容码点加和，% 取模 M=2^31（C5 批 % 落地；码点求和恒非负，商差法等价性由回归测试锁定）。
+# 类型规则（C2 批定案 + 2026-12-10 探针复核）：json.parse 标量结果按使用点绑定（单次 parse
+# 单使用点直接 return 可用，{"v": x} 包层退役）；同一 Map 跨语句混型访问仍钉函数级 V。
+# **参数位 Map[String, V] 不可多态**（map_int(map, key, dflt) 形态实测三个 helper 全部
+# D0101 "期望 Int，实际 V"——helper 体内 return v 无法钉类型，且传 Map 与 helper 参数
+# unify 会污染调用方同函数内的直取绑定）→ 字段提取唯一可行形态 = json_* 文本辅助
+# （每次调用重新解析，V 在 helper 内独立绑定）。
+## storage — JSONL 段存储（契约 Dyad 版 §3 / 架构设计 Dyad 版 §4）
+use error.{MemoryError}
+
+use api.{MemoryId}
+
+pub struct SegmentMeta:
+    format: Int
+    embedder_id: String
+    embedder_dim: Int
+    calibration: Float
+    max_seq: Int
+
+# append-only 尾元数据行续号，重启恢复（衍生需求 §2.1）
+## 异构 JSON 字段提取辅助：每次调用重新解析（V 单变量规则，见文件头），缺键给默认值。
+## pub：engine 等上层模块解析段记录体时复用（避免各模块重复实现）。
+pub fn json_int(text: String, key: String, dflt: Int) -> Int:
+    match json.parse(text):
+        case Ok(m):
+            match m.get(key):
+                case Some(v) => return v
+                case None() => return dflt
+        case Err(_) => return dflt
+
+pub fn json_str(text: String, key: String, dflt: String) -> String:
+    match json.parse(text):
+        case Ok(m):
+            match m.get(key):
+                case Some(v) => return v
+                case None() => return dflt
+        case Err(_) => return dflt
+
+pub fn json_float(text: String, key: String, dflt: Float) -> Float:
+    match json.parse(text):
+        case Ok(m):
+            match m.get(key):
+                case Some(v) => return v
+                case None() => return dflt
+        case Err(_) => return dflt
+
+## 换行字符：C7 批语言级 "\n"/"\t"/"\r" 转义已落地（2026-12-09），nl() JSON 夹具退役。
+## DM4 MCP 行协议直接用 "\n"。
+
+pub fn checksum(s: String) -> Int:
+    let mut total = 0
+    for cp in s.codepoints():
+        total = total + cp
+    let m = 2147483648
+    return total % m
+
+## 信封包装：D0013 要求插值内不许函数调用，先算局部量再拼接
+fn wrap_line(body: String) -> String:
+    let c = checksum(body)
+    let bj = json.stringify(body)
+    return "{{\"_c\": {c}, \"body\": {bj}}}"
+
+## 记录行编码（rec 需由调用方构造为 JSON 兼容 Map）
+pub fn encode_line(rec: Map[String, V]) -> String:
+    return wrap_line(json.stringify(rec))
+
+## 信封校验：只验 checksum 与信封结构，返回 body 文本；一切失败归 CorruptedRecord(行号)
+## _c 经 json_int 重解析读取（V 单变量规则，见文件头），缺 _c 给 -1（checksum 恒 ≥0，必判损坏）
+pub fn decode_body(line: String, line_no: Int) -> Result[String, MemoryError]:
+    match json.parse(line):
+        case Ok(w):
+            match w.get("body"):
+                case Some(body):
+                    let c = json_int(line, "_c", -1)
+                    if checksum(body) == c:
+                        return Ok(body)
+                    else:
+                        log.warn("line {line_no}: checksum mismatch")
+                        return Err(MemoryError.CorruptedRecord(line_no))
+                case None():
+                    log.warn("line {line_no}: missing body")
+                    return Err(MemoryError.CorruptedRecord(line_no))
+        case Err(reason):
+            log.warn("line {line_no}: line unparsable: {reason}")
+            return Err(MemoryError.CorruptedRecord(line_no))
+
+## 元数据构造：经 json_* 辅助读取（V 单变量规则），缺字段给默认值
+fn meta_from_body(body: String) -> SegmentMeta:
+    return SegmentMeta(format: json_int(body, "format", 1), embedder_id: json_str(body, "embedder_id", ""), embedder_dim: json_int(body, "embedder_dim", 0), calibration: json_float(body, "calibration", 0.0), max_seq: json_int(body, "max_seq", 0))
+
+fn meta_to_body(meta: SegmentMeta) -> String:
+    let fmt = meta.format
+    let eid = json.stringify(meta.embedder_id)
+    let edim = meta.embedder_dim
+    let cal = meta.calibration
+    let mseq = meta.max_seq
+    return "{{\"_meta\": true, \"format\": {fmt}, \"embedder_id\": {eid}, \"embedder_dim\": {edim}, \"calibration\": {cal}, \"max_seq\": {mseq}}}"
+
+## 写路径 Result[Unit, MemoryError]：C14 批 `()` 即 Unit 字面量，Ok(()) 在 Result[Unit, E]
+## 注解下 E 可推断——T-DM1-02「Ok(()) 得 Result[(), ?]」绕行退役，契约 §3 已同步恢复 Unit 形态。
+fn append_raw(path: String, body: String) -> Result[Unit, MemoryError]:
+    match fs.append(path, wrap_line(body) + "\n"):
+        case Ok(_) => return Ok(())
+        case Err(e) => return Err(MemoryError.Storage("{path}: append failed: {e}"))
+
+## 建段：写段首元数据行（指纹 = embedder_id/dim/calibration，FR-G-04）
+pub fn create_segment(path: String, meta: SegmentMeta) -> Result[Unit, MemoryError]:
+    return append_raw(path, meta_to_body(meta))
+
+## 尾元数据行：append-only 追加，读取取最后一个（seq 续号方案，衍生需求 §2.1）
+pub fn append_meta(path: String, meta: SegmentMeta) -> Result[Unit, MemoryError]:
+    return append_raw(path, meta_to_body(meta))
+
+pub fn append_record(path: String, rec: Map[String, V]) -> Result[Unit, MemoryError]:
+    let body = json.stringify(rec)
+    return append_raw(path, body)
+
+pub fn append_tombstone(path: String, id: MemoryId) -> Result[Unit, MemoryError]:
+    let p = id.prefix
+    let l = id.layer
+    let s = id.seq
+    return append_raw(path, "{{\"_t\": true, \"prefix\": {p}, \"layer\": {l}, \"seq\": {s}}}")
+
+## 读段：返回（最新元数据, 有效记录, 损坏行数）；元数据行不进记录列表
+pub fn read_segment(path: String) -> Result[(SegmentMeta, List[Map[String, V]], Int), MemoryError]:
+    match fs.read(path):
+        case Err(e) => return Err(MemoryError.Storage("{path}: read failed: {e}"))
+        case Ok(text):
+            let mut meta_opt: SegmentMeta? = None
+            let mut recs: List[Map[String, V]] = []
+            let mut bad = 0
+            let mut line_no = 0
+            for line in text.split("\n"):
+                line_no = line_no + 1
+                if line != "":
+                    match decode_body(line, line_no):
+                        case Ok(body):
+                            match json.parse(body):
+                                case Ok(rec):
+                                    match rec.get("_meta"):
+                                        case Some(_):
+                                            meta_opt = Some(meta_from_body(body))
+                                        case None():
+                                            recs.push(rec)
+                                case Err(reason):
+                                    log.warn("line {line_no}: payload unparsable: {reason}")
+                                    bad = bad + 1
+                        case Err(_):
+                            bad = bad + 1
+            match meta_opt:
+                case Some(meta) => return Ok((meta, recs, bad))
+                case None() => return Err(MemoryError.Storage("{path}: missing segment meta"))
+
+## seq 续号（架构设计 §4 / 衍生需求 §2.1）：重启续号 = max(最后一个 _meta 行 max_seq,
+## 其后记录行 seq 最大值) + 1。尾 _meta 行被截断（测试计划 F-7）时最后一个 _meta 退化为
+## 段头元数据行，续号取其后全部记录行 seq 最大值——语义不变；损坏行跳过不计 seq。
+pub fn recover_next_seq(path: String) -> Result[Int, MemoryError]:
+    match fs.read(path):
+        case Err(e) => return Err(MemoryError.Storage("{path}: read failed: {e}"))
+        case Ok(text):
+            let mut meta_max = 0
+            let mut after_max = 0
+            let mut line_no = 0
+            for line in text.split("\n"):
+                line_no = line_no + 1
+                if line != "":
+                    match decode_body(line, line_no):
+                        case Ok(body):
+                            match json.parse(body):
+                                case Ok(rec):
+                                    match rec.get("_meta"):
+                                        case Some(_):
+                                            meta_max = json_int(body, "max_seq", 0)
+                                            after_max = 0
+                                        case None():
+                                            let s = json_int(body, "seq", -1)
+                                            if s > after_max:
+                                                after_max = s
+                                case Err(reason):
+                                    log.warn("seq recover line {line_no}: payload unparsable: {reason}")
+                        case Err(_):
+                            assert(true)
+            let mut top = after_max
+            if meta_max > top:
+                top = meta_max
+            return Ok(top + 1)
+
+# 校验失败行跳过（跳行重同步语义），不计 seq
+## 指纹校验（FR-G-04）：id 或 dim 不一致即 EmbedderMismatch(expected, actual)；
+## 校验通过即完成（无返回值），Result[Unit]（Ok(true) 布尔形态同为 Unit 陷阱遗留，一并恢复）
+pub fn verify_fingerprint(meta: SegmentMeta, embedder_id: String, embedder_dim: Int) -> Result[Unit, MemoryError]:
+    if meta.embedder_id != embedder_id or meta.embedder_dim != embedder_dim:
+        return Err(MemoryError.EmbedderMismatch(meta.embedder_dim, embedder_dim))
+    return Ok(())
+
+## ── 命名空间表（T-DM1-03 落于 engine，T-DM1-06 起移入 storage：episodic 等记忆层
+##    模块复用，依赖方向 记忆层 → storage 白名单内；行为与测试不变）──────────
+
+## 构造 ns 记录行体：字符串值经 json.stringify 转义（user_id 含引号/花括号也安全），
+## 再整体 parse 成 Map（V 单变量规则：此 Map 只 stringify 不取字段，无混合访问）
+fn ns_rec(user_id: String, prefix: Int) -> Result[Map[String, V], MemoryError]:
+    let uj = json.stringify(user_id)
+    let p = prefix
+    match json.parse("{{\"user_id\": {uj}, \"prefix\": {p}}}"):
+        case Ok(rec) => return Ok(rec)
+        case Err(reason) => return Err(MemoryError.Storage("ns record build failed: {reason}"))
+
+## 空 Map 构造：Dyad 无 Map 字面量（也无构造原语），空表走 "{}" parse（恒成功）
+pub fn empty_map() -> Map[String, Int]:
+    match json.parse("{{}}"):
+        case Ok(m) => return m
+        case Err(_) => assert(false)
+    return empty_map()   # "{}" 恒可解析，分支不可达
+
+## 加载命名空间表：读 ns 段 → 解码每行 → user_id → prefix 映射
+## （C1 批 Map.insert 落地后回归架构设计 §2 原口径 Map[String, Int]，替代 T-DM1-03
+##   期间的 List[(String, Int)] 降级；keys 迭代仍按键升序，确定性不变）；
+## 元数据行跳过，校验失败/载荷损坏行跳行 + 告警（跳行重同步语义）
+pub fn ns_load(path: String) -> Result[Map[String, Int], MemoryError]:
+    match fs.read(path):
+        case Err(e) => return Err(MemoryError.Storage("{path}: read failed: {e}"))
+        case Ok(text):
+            let table = empty_map()
+            let mut line_no = 0
+            for line in text.split("\n"):
+                line_no = line_no + 1
+                if line != "":
+                    match decode_body(line, line_no):
+                        case Ok(body):
+                            match json.parse(body):
+                                case Ok(rec):
+                                    match rec.get("_meta"):
+                                        case None():
+                                            let uid = json_str(body, "user_id", "")
+                                            let p = json_int(body, "prefix", -1)
+                                            if p >= 0:
+                                                let _ = table.insert(uid, p)
+                                        case Some(_) => assert(true)
+                                case Err(reason) => log.warn("ns line {line_no}: payload unparsable: {reason}")
+                        case Err(_) => assert(true)
+            return Ok(table)
+
+## 注册命名空间前缀：表内已有 → 返回既有序号（get 直取，替代 List 线性扫描）；
+## 未注册 → prefix = 当前表长（注册顺序递增 0,1,2,…），追加 ns 记录行并进表
+pub fn ns_ensure(path: String, table: Map[String, Int], user_id: String) -> Result[Int, MemoryError]:
+    match table.get(user_id):
+        case Some(p) => return Ok(p)
+        case None() => assert(true)
+    let prefix = table.size()
+    # C5 批 not 运算符（T-DM1-05 正分支占位绕行退役）
+    if not fs.exists(path):
+        match create_segment(path, SegmentMeta(format: 1, embedder_id: "ns", embedder_dim: 0, calibration: 0.0, max_seq: 0)):
+            case Ok(_) => assert(true)
+            case Err(e) => return Err(e)
+    match ns_rec(user_id, prefix):
+        case Err(e) => return Err(e)
+        case Ok(rec):
+            match append_record(path, rec):
+                case Err(e) => return Err(e)
+                case Ok(_):
+                    let _ = table.insert(user_id, prefix)
+                    return Ok(prefix)
+
+## compaction：读全量 → 按 keep 过滤 → 重写临时段 → fs.rename 原子替换；返回保留条数
+pub fn compact_segment(path: String, keep: fn(Map[String, V]) -> Bool) -> Result[Int, MemoryError]:
+    match read_segment(path):
+        case Err(e) => return Err(e)
+        case Ok((meta, recs, _)):
+            let tmp = path + ".tmp"
+            match create_segment(tmp, meta):
+                case Err(e) => return Err(e)
+                case Ok(_):
+                    let mut kept = 0
+                    for rec in recs:
+                        if keep(rec):
+                            match append_record(tmp, rec):
+                                case Ok(_):
+                                    kept = kept + 1
+                                case Err(e) => return Err(e)
+                    match fs.rename(tmp, path):
+                        case Ok(_) => return Ok(kept)
+                        case Err(e) => return Err(MemoryError.Storage("{tmp} -> {path}: rename failed: {e}"))
+
+## 测试夹具：拼装记录 Map（字面量恒成功；Err 分支不可达，以哨兵断言暴露）
+fn fixture_parse_rec(body: String) -> Map[String, V]:
+    match json.parse(body):
+        case Ok(rec) => return rec
+        case Err(reason) => assert_eq(reason, "fixture-unreachable")
+    return fixture_parse_rec("{{}}")
+
+fn test_checksum_properties():
+    assert_eq(checksum("abc"), checksum("abc"))
+    assert(checksum("") == 0)
+    # % 取模（码点求和恒非负，Rust 截断取余语义）：结果恒非负且 < 2^31
+    let big = checksum("中文字符串中文计点校验和中文计点校验和")
+    assert(big >= 0)
+    assert(big < 2147483648)
+
+fn test_encode_decode_roundtrip():
+    # 10,000 组确定性记录往返（内核确定性禁随机，序列由 i 派生）
+    for i in 0..10000:
+        let flag = i % 2 == 0 # 偶数判定（C5 批 % 运算符，商差法绕行退役）
+        let tag = "rec-{i}"
+        let body = "{{\"seq\": {i}, \"tag\": \"{tag}\", \"flag\": {flag}}}"
+        let line = wrap_line(body)
+        match decode_body(line, i + 1):
+            case Ok(parsed):
+                assert_eq(parsed, body)
+            case Err(_):
+                assert(false)
+
+fn test_tc37_corrupted_line_skipped():
+    # TC-37：篡改一行 → 仅丢该行 + 告警 + 进程存活
+    let dir = "/tmp/engram_dm1_t102_tc37"
+    let path = dir + "/seg-0001.jsonl"
+    let _ = fs.remove_all(dir) # 幂等（语言 A2 批修复 2026-12-09）：路径不存在 → Ok
+    match fs.mkdir_all(dir):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, "mkdir-unreachable")
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
+    let meta_line = wrap_line(meta_to_body(meta))
+    let good1 = wrap_line("{{\"seq\": 2, \"tag\": \"b\"}}")
+    let good2 = wrap_line("{{\"seq\": 4, \"tag\": \"d\"}}")
+    # 损坏行：_c 与 body 实际 checksum 不符（decode 在解析 body 前即判失败）
+    let bad = "{{\"_c\": 999, \"body\": \"broken\"}}"
+    match fs.write(path, meta_line + "\n" + good1 + "\n" + bad + "\n" + good2 + "\n"):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, "write-unreachable")
+    match read_segment(path):
+        case Ok((m, recs, bad_count)):
+            assert_eq(m.embedder_dim, 64)
+            assert_eq(recs.len(), 2)
+            assert_eq(bad_count, 1)
+            assert_eq(json_str(json.stringify(recs[0]), "tag", "?"), "b")
+            assert_eq(json_str(json.stringify(recs[1]), "tag", "?"), "d")
+        case Err(e) => assert_eq(e, MemoryError.Storage("read-unreachable"))
+
+fn test_tombstone_compaction():
+    let dir = "/tmp/engram_dm1_t102_tomb"
+    let path = dir + "/seg-0001.jsonl"
+    let _ = fs.remove_all(dir) # 幂等（语言 A2 批修复 2026-12-09）：路径不存在 → Ok
+    match fs.mkdir_all(dir):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, "mkdir-unreachable")
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 3)
+    match create_segment(path, meta):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, MemoryError.Storage("create-unreachable"))
+    match append_record(path, fixture_parse_rec("{{\"seq\": 1, \"tag\": \"a\"}}")):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, MemoryError.Storage("append-unreachable"))
+    match append_record(path, fixture_parse_rec("{{\"seq\": 2, \"tag\": \"b\"}}")):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, MemoryError.Storage("append-unreachable"))
+    match append_record(path, fixture_parse_rec("{{\"seq\": 3, \"tag\": \"c\"}}")):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, MemoryError.Storage("append-unreachable"))
+    match append_tombstone(path, MemoryId(prefix: 0, layer: 2, seq: 2)):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, MemoryError.Storage("append-unreachable"))
+    # compaction：墓碑行与被墓碑记录（测试以 seq 字段模拟 id.seq）都必须物理消失
+    match compact_segment(path, keep_alive):
+        case Ok(kept) => assert_eq(kept, 2)
+        case Err(e) => assert_eq(e, MemoryError.Storage("compact-unreachable"))
+    match fs.read(path):
+        case Ok(text) => assert(text.contains("_t") == false)
+        case Err(e) => assert_eq(e, "read-unreachable")
+    match read_segment(path):
+        case Ok((m, recs, bad_count)):
+            assert_eq(recs.len(), 2)
+            assert_eq(bad_count, 0)
+            assert_eq(m.max_seq, 3)
+        case Err(e) => assert_eq(e, MemoryError.Storage("read-unreachable"))
+
+fn keep_alive(rec: Map[String, V]) -> Bool:
+    # V 单变量规则：经 json_* 辅助重解析读取（见文件头）
+    let text = json.stringify(rec)
+    if json_str(text, "_t", "") != "":
+        return false
+    return json_int(text, "seq", -1) != 2
+
+fn test_fingerprint_mismatch():
+    # FR-G-04 / TC-23：段头指纹 vs 当前 Embedder 不一致
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
+    match verify_fingerprint(meta, "placeholder-v1", 128):
+        case Ok(_) => assert(false)
+        case Err(EmbedderMismatch(expected, actual)):
+            assert_eq(expected, 64)
+            assert_eq(actual, 128)
+        case Err(_) => assert(false)
+
+fn test_meta_max_seq_persistence():
+    # 尾元数据行续号：重启（重读）取最后一个 max_seq
+    let dir = "/tmp/engram_dm1_t102_meta"
+    let path = dir + "/seg-0001.jsonl"
+    let _ = fs.remove_all(dir) # 幂等（语言 A2 批修复 2026-12-09）：路径不存在 → Ok
+    match fs.mkdir_all(dir):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, "mkdir-unreachable")
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 100)
+    match create_segment(path, meta):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, MemoryError.Storage("create-unreachable"))
+    let meta2 = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 150)
+    match append_meta(path, meta2):
+        case Ok(_) => assert(true)
+        case Err(e) => assert_eq(e, MemoryError.Storage("append-unreachable"))
+    match read_segment(path):
+        case Ok((m, recs, bad_count)):
+            assert_eq(m.max_seq, 150)
+            assert_eq(recs.len(), 0)
+            assert_eq(bad_count, 0)
+        case Err(e) => assert_eq(e, MemoryError.Storage("read-unreachable"))

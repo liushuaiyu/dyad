@@ -1,0 +1,125 @@
+# 跨包消费（use engram.{item}）只可见本文件顶层 pub 声明（包管理 v0 拼接语义），
+# 门面函数集随各任务在此 re-export；公共类型先行导出，门面 struct 随 T-DM1-07 落地。
+## engram — 包入口（entry）
+use error.{MemoryError}
+
+use api.{MemoryId, MemoryLayer, Role, Context, RecallReceipt, RetrievalQuery, RetrievalHit, RewritePolicy, RewriteReceipt, RewriteChannel, TraceResult, MigrationStatus, ReindexReport, ReindexItem, EpisodeFilter, Episode, Fact, Relation, TraceStep, TaskTrace, ExperienceDraft, Experience, FactDraft, RelationDraft, MemorySystemConfig}
+
+use storage.{SegmentMeta, checksum, encode_line, decode_body, create_segment, append_meta, append_record, append_tombstone, read_segment, verify_fingerprint, compact_segment, recover_next_seq, ns_load, ns_ensure}
+
+use engine.{commit_record}
+
+use embedder.{Embedder, PhState, new_placeholder, is_local, embed, dim, id, default_calibration, cosine}
+
+use calibrate.{CalibrateReport, run_calibration}
+
+use working.{WorkingEntry, WorkingMemory, builtin_token_counter, wm_new, wm_put, wm_hit, wm_set_pinned, wm_set_counter, wm_end_session, wm_total_tokens, wm_entry_count}
+
+use episodic.{EpisodicLog, ep_open, ep_commit_turn, ep_query, ep_vector}
+
+use api.{Context, Role}
+
+fn test_entry_cross_file_imports():
+    # 跨文件导入可用性冒烟：等价于依赖方向可编译性验证（T-DM1-01 验收）
+    let mid = MemoryId(prefix: 1, layer: 3, seq: 9)
+    assert_eq(mid.layer, 3)
+    match MemoryError.CorruptedRecord(11):
+        case CorruptedRecord(line) => assert_eq(line, 11)
+        case CapacityExceeded() => assert(false)
+        case InvalidQuery(msg) => assert_eq(msg, "unreachable")
+        case Storage(path) => assert_eq(path, "unreachable")
+        case EmbedderMismatch(expected, actual) => assert_eq(expected, -1)
+
+fn test_storage_wired_in():
+    # storage 模块并入程序的可编译性冒烟（T-DM1-02）
+    assert_eq(checksum("abc"), checksum("abc"))
+    let meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: 64, calibration: 0.0, max_seq: 0)
+    match verify_fingerprint(meta, "placeholder-v1", 64):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+
+fn test_engine_wired_in():
+    # engine 持久化子层并入程序的可编译性冒烟（T-DM1-03）：不存在的段路径 → Storage 错误
+    match recover_next_seq("/tmp/engram_dm1_nonexistent_seg.jsonl"):
+        case Err(_) => assert(true)
+        case Ok(_) => assert(false)
+    match ns_load("/tmp/engram_dm1_nonexistent_ns.jsonl"):
+        case Err(_) => assert(true)
+        case Ok(_) => assert(false)
+
+## ── T-DM1-04 嵌入器接线 ─────────────────────────────────────────────
+
+fn expect_embedder(d: Int) -> Embedder:
+    match new_placeholder(d):
+        case Ok(e) => return e
+        case Err(_) => assert(false)
+    return Embedder.Placeholder(PhState(dim: 0, threshold: 0.0))
+
+fn test_embedder_wired_in():
+    # embedder 模块并入程序的可编译性冒烟（T-DM1-04）：派发函数可用
+    let e = expect_embedder(64)
+    assert(is_local(e))
+    assert_eq(dim(e), 64)
+    assert_eq(id(e), "placeholder-v1")
+    let v = embed(e, "部署服务")
+    assert_eq(v.len(), 64)
+
+fn test_calibrate_wired_in():
+    # calibrate 辅助入口并入程序的可编译性冒烟（T-DM1-04 / TC-30）：报告可产出
+    match run_calibration(64):
+        case Ok(r):
+            assert_eq(r.pair_count, 10)
+            assert(r.threshold > 0.0)
+            assert(r.threshold < 1.0)
+        case Err(_) => assert(false)
+
+fn test_tc23_fingerprint_mismatch_with_embedder():
+    # TC-23 联验：dim=64 段（段头指纹由 embedder 派发函数供给）+ dim=128 嵌入器启动
+    # → EmbedderMismatch(64, 128)，recall 被拒
+    let e64 = expect_embedder(64)
+    let e128 = expect_embedder(128)
+    let meta = SegmentMeta(format: 1, embedder_id: id(e64), embedder_dim: dim(e64), calibration: default_calibration(), max_seq: 0)
+    # 同嵌入器：指纹一致（id/dim/calibration 三元组同源）
+    assert_eq(meta.embedder_id, id(e64))
+    assert_eq(meta.embedder_dim, dim(e64))
+    match verify_fingerprint(meta, id(e64), dim(e64)):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    # 换 128 维嵌入器：指纹不符，召回被拒
+    match verify_fingerprint(meta, id(e128), dim(e128)):
+        case Ok(_) => assert(false)
+        case Err(EmbedderMismatch(expected, actual)):
+            assert_eq(expected, 64)
+            assert_eq(actual, 128)
+        case Err(_) => assert(false)
+
+fn test_working_wired_in():
+    # working 模块并入程序的可编译性冒烟（T-DM1-05）：put/hit/pin/清空可用
+    let wm = wm_new("eve", 5)
+    match wm_put(wm, "接线冒烟内容", 1):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    assert_eq(wm_entry_count(wm), 1)
+    match wm_hit(wm, "接线冒烟内容"):
+        case Some(e) => assert_eq(e.tokens, builtin_token_counter("接线冒烟内容"))
+        case None() => assert(false)
+    assert(wm_end_session(wm))
+    assert_eq(wm_entry_count(wm), 0)
+
+fn test_episodic_wired_in():
+    # episodic 模块并入程序的可编译性冒烟（T-DM1-06）：双轮写入 + 过滤查询可用
+    let _ = fs.remove_all("/tmp/engram_ep_wired")
+    let _ = fs.mkdir("/tmp/engram_ep_wired")
+    match new_placeholder(4):
+        case Err(_) => assert(false)
+        case Ok(e):
+            match ep_open("/tmp/engram_ep_wired/ns.jsonl", "/tmp/engram_ep_wired/ep.jsonl", e):
+                case Err(_) => assert(false)
+                case Ok(ep):
+                    let ctx = Context(user_id: "gina", session_id: 1, now: 100, query_text: "接线冒烟", query_embedding: [0.1, 0.2, 0.3, 0.4], recall_tokens: [], consumed: [], reply_text: "冒烟回复", reply_embedding: [0.5, 0.6, 0.7, 0.8])
+                    match ep_commit_turn(ep, ctx):
+                        case Ok(eid) => assert_eq(eid.layer, 2)
+                        case Err(_) => assert(false)
+                    match ep_query(ep, EpisodeFilter(user_id: "gina", session_id: None, from_ms: None, to_ms: None, role: None, limit: 10)):
+                        case Ok(xs) => assert_eq(xs.len(), 2)
+                        case Err(_) => assert(false)

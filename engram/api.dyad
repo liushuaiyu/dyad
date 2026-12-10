@@ -1,0 +1,347 @@
+## api — 跨模块公共类型（契约 §2；字段定义以 SRS §5.1/§6.3~6.6 为唯一权威）
+# 本文件只做类型形态替换（u128→MemoryId struct、f32→Float、u64→Int、args_digest→String），
+# 不增删字段；字段级约束差异见 docs/Engram_Dyad版_接口契约.md §2.4。
+# Float 字段暂不加 must range：Dyad must range 对 Float 的支持未验证，校验先走写入路径函数体（T-DM2-02 回填）。
+
+## 2.1 基础标识
+pub struct MemoryId:
+    prefix: Int   # 命名空间注册序号（0,1,2,…），仅快速过滤，非身份依据
+    layer: Int    # 1=Working 2=Episodic 3=Semantic 4=Graph 5=Experience
+    seq: Int      # 进程内单调递增序号，段文件持久化续号
+
+## 2.4 层与角色
+pub enum MemoryLayer:
+    Working
+    Episodic
+    Semantic
+    Graph
+    Experience
+
+pub enum Role:
+    User
+    Assistant
+
+## 2.2 引用语义注记：Dyad struct 为引用语义，快照场景须显式深拷贝（契约 §2.2）
+pub struct Context:
+    user_id: String must len(1..=256)
+    session_id: Int
+    now: Int   # Unix 毫秒，由调用方提供，内核不自取时钟
+    query_text: String
+    query_embedding: List[Float]   # 与触发召回的 RetrievalQuery.embedding 逐元素相同（RTR 的 q）
+    recall_tokens: List[Int]
+    consumed: List[MemoryId]
+    reply_text: String
+    reply_embedding: List[Float]
+
+## 召回凭据：SRS query_embedding_hash(u64) → Dyad 无 FNV，改为留存向量副本供逐点比对（契约 §2.4）
+pub struct RecallReceipt:
+    token: Int
+    query_embedding: List[Float]
+    candidate_ids: List[MemoryId]
+
+pub struct RetrievalQuery:
+    text: String
+    embedding: List[Float]
+    user_id: String must len(1..=256)
+    session_id: Int?
+    top_k: Int must range(1..=100)
+    min_similarity: Float
+    layers: List[MemoryLayer]
+
+pub struct RetrievalHit:
+    id: MemoryId
+    layer: MemoryLayer
+    score: Float
+    content: String
+    source_ref: MemoryId?
+    embedding: List[Float]   # RTR 语境同化的当前表示 e
+    is_critical: Bool
+    recall_token: Int
+
+## 2.4 RTR 内核内部类型（V1.5：无保真度字段，护栏仅漂移）
+pub struct RewritePolicy:
+    reinforce_step: Float      # 默认 0.10
+    assimilation_rate: Float   # α，默认 0.03
+    abstraction_rate: Float    # β，默认 0.02
+    max_drift: Float           # 默认 0.15
+
+pub enum RewriteChannel:
+    Reinforcement
+    Assimilation
+    Abstraction
+    Anchored
+
+## context_hash 语义 = turn 序号（契约 §2.2，字段名沿用 SRS 防漂移）
+pub struct RewriteReceipt:
+    memory_id: MemoryId
+    version: Int
+    channel: RewriteChannel
+    drift_before: Float
+    drift_after: Float
+    context_hash: Int
+    timestamp: Int
+
+pub struct TraceResult:
+    receipts: List[RewriteReceipt]
+    archived_count: Int
+    oldest_available_version: Int   # SNAPSHOT_KEEP=16 窗口内最早可回滚版本
+
+## 2.2 维度迁移
+pub enum MigrationStatus:
+    Idle
+    Running
+    Succeeded
+    RolledBack
+
+pub struct ReindexReport:
+    processed: Int
+    failed: Int   # 无原文/归属不符/维度不符，保留旧向量
+    total: Int
+    running: Bool
+    old_dim: Int
+    new_dim: Int
+    status: MigrationStatus
+
+pub struct ReindexItem:
+    id: MemoryId
+    text: String
+
+## 2.2 情景记忆过滤（owned 即唯一形态，Dyad 无借用）
+pub struct EpisodeFilter:
+    user_id: String must len(1..=256)
+    session_id: Int?
+    from_ms: Int?
+    to_ms: Int?
+    role: Role?
+    limit: Int must range(1..=1000)
+
+## 2.2 记录类型（仅经查询/蒸馏接口返回；Entity 不出 API，定义在 graph 模块 T-DM3-01）
+pub struct Episode:
+    id: MemoryId
+    user_id: String
+    session_id: Int
+    role: Role
+    content: String
+    created_at: Int
+    weight: Float
+    last_access: Int
+    access_count: Int
+    abstraction: Float
+    anchored: Bool
+    grounded_keys: List[(String, String, String)]   # 已支撑的 (subject, predicate, object)
+    embedding_ref: Int   # 必填：无嵌入拒绝入库（INV-3）
+
+pub struct Fact:
+    id: MemoryId
+    subject: String
+    predicate: String
+    object: String
+    confidence: Float
+    embedding: List[Float]
+    critical: Bool
+    abstraction: Float
+    source_episodes: List[MemoryId]
+    created_at: Int
+    last_access: Int
+    access_count: Int
+    anchored: Bool
+    weight: Float
+
+pub struct Relation:
+    from: MemoryId
+    to: MemoryId
+    predicate: String
+    strength: Float
+
+## 2.2 经验沉淀
+pub struct TraceStep:
+    step_id: Int
+    op: String
+    args_digest: String   # 上层单向摘要串，记忆层不解析不保存原文
+    is_key: Bool
+
+pub struct TaskTrace:
+    id: MemoryId
+    user_id: String must len(1..=256)
+    embedding: List[Float]
+    steps: List[TraceStep]
+    success: Bool
+    reuse_count: Int   # 上层观测的历史复用次数（与 Experience.reuse_count 独立）
+    created_at: Int
+
+pub struct ExperienceDraft:
+    source_trace: MemoryId
+    steps: List[TraceStep]
+    embedding: List[Float]
+    source_fact_ids: List[MemoryId]
+    conflicts_with: List[MemoryId]
+    guidance: String must len(1..=2048)
+
+pub struct Experience:
+    id: MemoryId
+    draft: ExperienceDraft
+    weight: Float
+    abstraction: Float
+    value: Float   # 蒸馏时刻 V，持久化
+    access_count: Int
+    reuse_count: Int   # 内核统计：入库后被召回并注入提示词次数
+    last_access: Int
+    anchored: Bool
+    version: Int
+    superseded_by: MemoryId?
+
+## 2.2 结构化草稿（抽象由上层完成，内核不解析自然语言）
+pub struct FactDraft:
+    user_id: String must len(1..=256)
+    subject: String
+    predicate: String
+    object: String
+    embedding: List[Float]
+    confidence: Float
+    critical: Bool   # 上层显式提交，内核不推断
+    source_episodes: List[MemoryId]
+
+pub struct RelationDraft:
+    user_id: String must len(1..=256)
+    from_name: String
+    to_name: String
+    from_embedding: List[Float]
+    to_embedding: List[Float]
+    predicate: String
+    strength: Float
+    source_fact_ids: List[MemoryId]
+
+## 2.2 接入配置（SRS §6.6；dim 上限校验在 engine 初始化时执行，不在本结构构造时）
+pub struct MemorySystemConfig:
+    data_dir: String
+    max_memory_mb: Int   # 仅接受 512 / 64
+    enable_rtr: Bool
+    enable_distillation: Bool
+    event_queue_capacity: Int   # 默认 1024
+
+## 门面 struct MemorySystem 的字段 = 内核各层状态，T-DM1-07 engine 骨架时落地：
+## Dyad 不支持空 struct 与泛型 struct，不放假字段占位。
+
+fn test_memory_id_and_layers():
+    let mid = MemoryId(prefix: 0, layer: 2, seq: 7)
+    assert_eq(mid.prefix, 0)
+    assert_eq(mid.layer, 2)
+    assert_eq(mid.seq, 7)
+
+fn test_query_and_hit_construct():
+    let q = RetrievalQuery(
+        text: "上次讨论的部署方案",
+        embedding: [0.1, -0.2, 0.3],
+        user_id: "u1",
+        session_id: None,
+        top_k: 8,
+        min_similarity: 0.55,
+        layers: [MemoryLayer.Episodic(), MemoryLayer.Semantic()],
+    )
+    assert_eq(q.top_k, 8)
+    assert_eq(q.layers.len(), 2)
+    let hit = RetrievalHit(
+        id: MemoryId(prefix: 0, layer: 2, seq: 1),
+        layer: MemoryLayer.Episodic(),
+        score: 0.87,
+        content: "部署方案要点",
+        source_ref: None,
+        embedding: [0.1, -0.2, 0.3],
+        is_critical: false,
+        recall_token: 42,
+    )
+    assert_eq(hit.recall_token, 42)
+    assert(hit.score > 0.5)
+
+fn test_episode_and_fact_construct():
+    let ep = Episode(
+        id: MemoryId(prefix: 0, layer: 2, seq: 1),
+        user_id: "u1",
+        session_id: 100,
+        role: Role.User(),
+        content: "用户询问部署",
+        created_at: 1765200000000,
+        weight: 1.0,
+        last_access: 1765200000000,
+        access_count: 0,
+        abstraction: 0.0,
+        anchored: false,
+        grounded_keys: [("deploy", "uses", "dyad")],
+        embedding_ref: 0,
+    )
+    assert_eq(ep.grounded_keys.len(), 1)
+    let f = Fact(
+        id: MemoryId(prefix: 0, layer: 3, seq: 1),
+        subject: "deploy",
+        predicate: "uses",
+        object: "dyad",
+        confidence: 0.9,
+        embedding: [0.2, 0.4],
+        critical: false,
+        abstraction: 0.0,
+        source_episodes: [MemoryId(prefix: 0, layer: 2, seq: 1)],
+        created_at: 1765200000000,
+        last_access: 1765200000000,
+        access_count: 0,
+        anchored: false,
+        weight: 1.0,
+    )
+    assert_eq(f.source_episodes.len(), 1)
+
+fn test_drafts_and_experience_construct():
+    let step = TraceStep(step_id: 1, op: "run_build", args_digest: "digest-xyz", is_key: true)
+    let trace = TaskTrace(
+        id: MemoryId(prefix: 0, layer: 1, seq: 1),
+        user_id: "u1",
+        embedding: [0.3, 0.1],
+        steps: [step],
+        success: true,
+        reuse_count: 2,
+        created_at: 1765200000000,
+    )
+    assert_eq(trace.steps[0].step_id, 1)
+    let draft = ExperienceDraft(
+        source_trace: trace.id,
+        steps: [step],
+        embedding: [0.3, 0.1],
+        source_fact_ids: [],
+        conflicts_with: [],
+        guidance: "先构建再运行测试",
+    )
+    assert_eq(draft.guidance.len(), 8)
+    let exp = Experience(
+        id: MemoryId(prefix: 0, layer: 5, seq: 1),
+        draft: draft,
+        weight: 0.6,
+        abstraction: 0.0,
+        value: 0.6,
+        access_count: 0,
+        reuse_count: 0,
+        last_access: 1765200000000,
+        anchored: false,
+        version: 0,
+        superseded_by: None,
+    )
+    match exp.superseded_by:
+        case None() => assert(true)
+        case Some(mid) => assert_eq(mid.seq, -1)
+
+fn test_rewrite_and_reindex_types():
+    let pol = RewritePolicy(reinforce_step: 0.10, assimilation_rate: 0.03, abstraction_rate: 0.02, max_drift: 0.15)
+    assert_eq(pol.max_drift, 0.15)
+    let r = RewriteReceipt(
+        memory_id: MemoryId(prefix: 0, layer: 3, seq: 1),
+        version: 3,
+        channel: RewriteChannel.Assimilation(),
+        drift_before: 0.05,
+        drift_after: 0.09,
+        context_hash: 7,
+        timestamp: 1765200000000,
+    )
+    assert_eq(r.version, 3)
+    let report = ReindexReport(processed: 10, failed: 0, total: 10, running: false, old_dim: 64, new_dim: 128, status: MigrationStatus.Succeeded())
+    assert_eq(report.failed, 0)
+    let filter = EpisodeFilter(user_id: "u1", session_id: None, from_ms: None, to_ms: None, role: None, limit: 100)
+    assert_eq(filter.limit, 100)
+    let cfg = MemorySystemConfig(data_dir: "/tmp/engram-test", max_memory_mb: 512, enable_rtr: true, enable_distillation: true, event_queue_capacity: 1024)
+    assert_eq(cfg.event_queue_capacity, 1024)

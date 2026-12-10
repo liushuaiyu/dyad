@@ -1,0 +1,239 @@
+# T-DM1-04：占位嵌入器与校准（契约 Dyad 版 §4 / 衍生需求 §3.9）。
+# Embedder enum 派发模拟 trait（Dyad 无 trait，P1 RFC #13 挂账）；DM1 仅 Placeholder 变体。
+# placeholder-v1 算法（衍生需求 §3.9）：中文 bi-gram（单字兜底）/英文数字连续块切分
+#   → token 数值化 = 码点求和 → 维度映射 = % 取模 dim → 计数 + L2 归一化。
+# 诚实边界（衍生需求 §3.9）：码点求和不是好哈希（碰撞显著高于 FNV），召回语义质量必然
+#   低于 hash-v1；calibrate() 阈值不沿用 0.55——由 calibrate.dyad 受控语料实测校准
+#   （TC-30）后回填 default_calibration 与衍生需求 §3.9。HashFNV 变体待 P1 RFC #8/#9。
+## embedder — Embedder 接口（enum 派发）
+use error.{MemoryError}
+
+## dim 硬上限（契约 §4）：服务器档 128；64 MB 档 ≤64 由 engine 按 max_memory_mb 校验（T-DM1-07）
+fn dim_max() -> Int:
+    return 128
+
+## placeholder-v1 建议召回阈值：calibrate.dyad 受控语料实测校准值（TC-30，2026-12-09 实测）
+## 实测：positive_min=0.1336 / negative_max=0.3333（正负例重叠，碰撞噪声所致）/ 中点阈值 → 0.2335
+pub fn default_calibration() -> Float:
+    return 0.2335
+
+## PhState = Placeholder 变体状态：维度 + 校准阈值（段首元数据行 calibration 字段同源）
+pub struct PhState:
+    dim: Int
+    threshold: Float
+
+## Embedder enum（契约 §4）：match 穷尽派发；新增变体属 breaking 变更，须同步契约并重校准
+pub enum Embedder:
+    Placeholder(PhState)
+# HashFNV(HashState) —— DM3+：待 P1 RFC #8/#9（位运算+溢出语义）落地后新增
+
+## 构造占位嵌入器：dim ∈ [1, 128]，超上限初始化失败（契约 §4；验收项）
+pub fn new_placeholder(dim: Int) -> Result[Embedder, MemoryError]:
+    if dim < 1 or dim > dim_max():
+        return Err(MemoryError.InvalidQuery("embedder dim {dim} out of range 1..=128 (server tier cap)"))
+    return Ok(Embedder.Placeholder(PhState(dim: dim, threshold: default_calibration())))
+
+## ── 派发函数（match 穷尽；语义对应 Engram 03 §4 五方法）────────────────
+
+## Placeholder → true；远程实现不存在内核内变体（INV-8），本地实现在循环内同步调用
+pub fn is_local(e: Embedder) -> Bool:
+    match e:
+        case Placeholder(_) => return true
+
+## 单向映射：同文同向量、L2 归一化（‖v‖=1）；不返回 Result、不得 panic、不得阻塞（INV-8）
+pub fn embed(e: Embedder, text: String) -> List[Float]:
+    match e:
+        case Placeholder(s) => return placeholder_embed(s, text)
+
+pub fn dim(e: Embedder) -> Int:
+    match e:
+        case Placeholder(s) => return s.dim
+
+## 稳定标识，写入段首元数据行指纹（FR-G-04；与 dim/calibration 共同构成指纹三元组）
+pub fn id(e: Embedder) -> String:
+    match e:
+        case Placeholder(_) => return "placeholder-v1"
+
+## 建议召回阈值（衍生需求 §3.9：不沿用 0.55，受控语料实测校准）
+pub fn calibrate(e: Embedder) -> Float:
+    match e:
+        case Placeholder(s) => return s.threshold
+
+## ── placeholder-v1 实现 ──────────────────────────────────────────────
+
+## 码点分类：CJK 统一表意文字基本区 U+4E00~U+9FFF + 扩展A U+3400~U+4DBF
+## pub：working 近似 tokenizer 复用（记忆层 → {index, storage, embedder} 白名单内）
+pub fn is_cjk(cp: Int) -> Bool:
+    return (cp >= 19968 and cp <= 40959) or (cp >= 13312 and cp <= 19903)
+
+## 英文/数字块：A-Z a-z 0-9 连续段为一个 token（原文 §5.3 分词规则一致）
+fn is_word(cp: Int) -> Bool:
+    return (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or (cp >= 48 and cp <= 57)
+
+## 切分并数值化：返回每个 token 的码点求和（数值化即完成，维度映射只差取模）
+## 规则：中文相邻二元组 bi-gram、单字兜底；英文/数字按连续块；标点/空白为分隔符。
+## while 游标形态（C4 批 while 落地，T-DM1-04「for + skip 标记」绕行退役；bi-gram 游标 +2）
+fn tokenize_values(cps: List[Int]) -> List[Int]:
+    let mut vals: List[Int] = []
+    let mut run = 0
+    let n = cps.len()
+    let mut i = 0
+    while i < n:
+        let cp = cps[i]
+        if is_cjk(cp):
+            if run > 0:
+                vals.push(run)
+                run = 0
+            if i + 1 < n and is_cjk(cps[i + 1]):
+                vals.push(cp + cps[i + 1])
+                i = i + 2
+            else:
+                vals.push(cp)
+                i = i + 1
+        else if is_word(cp):
+            run = run + cp
+            i = i + 1
+        else:
+            if run > 0:
+                vals.push(run)
+                run = 0
+            i = i + 1
+    if run > 0:
+        vals.push(run)
+    return vals
+
+## 维度映射：% 取模（C5 批落地，T-DM1-02 商差法绕行退役）+ 计数
+fn bucket_counts(vals: List[Int], dim: Int) -> List[Float]:
+    let mut counts: List[Float] = []
+    for j in 0..dim:
+        counts.push(0.0)
+    for v in vals:
+        let idx = v % dim
+        counts[idx] = counts[idx] + 1.0
+    return counts
+
+## L2 归一化（契约 §4：‖v‖=1）；无 token（空文本/纯标点）→ 零向量（避免除零）
+fn l2_normalize(v: List[Float]) -> List[Float]:
+    let mut sq = 0.0
+    for x in v:
+        sq = sq + x * x
+    if sq == 0.0:
+        return v
+    let nrm = math.sqrt(sq)
+    let mut out: List[Float] = []
+    for x in v:
+        out.push(x / nrm)
+    return out
+
+fn placeholder_embed(s: PhState, text: String) -> List[Float]:
+    return l2_normalize(bucket_counts(tokenize_values(text.codepoints()), s.dim))
+
+## 余弦相似度（一般形态，不假定已归一化；零向量 → 0.0）；同维度前提由调用方保证
+pub fn cosine(a: List[Float], b: List[Float]) -> Float:
+    let mut d = 0.0
+    let mut na = 0.0
+    let mut nb = 0.0
+    let n = a.len()
+    for i in 0..n:
+        let x = a[i]
+        let y = b[i]
+        d = d + x * y
+        na = na + x * x
+        nb = nb + y * y
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return d / math.sqrt(na * nb)
+
+## ── 测试 ─────────────────────────────────────────────────────────────
+
+fn expect_ph(dim: Int) -> Embedder:
+    match new_placeholder(dim):
+        case Ok(e) => return e
+        case Err(_) => assert(false)
+    return Embedder.Placeholder(PhState(dim: 0, threshold: 0.0))
+
+fn test_dim_cap_init_failure():
+    # 验收：dim 超 128（服务器档）初始化失败；下界非法同样拒绝
+    match new_placeholder(129):
+        case Err(InvalidQuery(_)) => assert(true)
+        case Ok(_) => assert(false)
+        case Err(_) => assert(false)
+    match new_placeholder(0):
+        case Err(InvalidQuery(_)) => assert(true)
+        case Ok(_) => assert(false)
+        case Err(_) => assert(false)
+    match new_placeholder(-1):
+        case Err(InvalidQuery(_)) => assert(true)
+        case Ok(_) => assert(false)
+        case Err(_) => assert(false)
+    # 上界与常规档可用
+    assert_eq(dim(expect_ph(128)), 128)
+    assert_eq(dim(expect_ph(64)), 64)
+    assert_eq(dim(expect_ph(1)), 1)
+
+fn test_dispatch_is_local_id_calibrate():
+    # 派发五方法冒烟：is_local 恒 true；id 稳定标识；calibrate 返回校准阈值（非 0.55）
+    let e = expect_ph(64)
+    assert(is_local(e))
+    assert_eq(id(e), "placeholder-v1")
+    let t = calibrate(e)
+    assert(t > 0.0)
+    assert(t < 1.0)
+    assert(t != 0.55)
+
+fn test_embed_same_text_same_vector_unit_norm():
+    # 验收：embed 同文同向量、‖v‖=1
+    let e = expect_ph(64)
+    let v1 = embed(e, "用户询问如何部署服务")
+    let v2 = embed(e, "用户询问如何部署服务")
+    let n = v1.len()
+    assert_eq(n, 64)
+    for i in 0..n:
+        assert_eq(v1[i], v2[i])
+    let mut sq = 0.0
+    for x in v1:
+        sq = sq + x * x
+    assert(math.abs(sq - 1.0) < 0.000000001)
+
+fn test_embed_empty_text_zero_vector():
+    # 空文本/纯标点无 token → 零向量（不除零、不 panic）
+    let e = expect_ph(16)
+    let v = embed(e, "")
+    assert_eq(v.len(), 16)
+    for x in v:
+        assert_eq(x, 0.0)
+    let v2 = embed(e, "！？。，")
+    for x in v2:
+        assert_eq(x, 0.0)
+
+fn test_tokenize_values_rules():
+    # 中文 bi-gram："中文" → 中(20013)+文(25991)=46004
+    # C9 批：value_eq 支持复合类型递归相等，assert_eq 可直比 List（逐元素辅助 vals_eq 退役）
+    assert_eq(tokenize_values("中文".codepoints()), [46004])
+    # 三字：一对 bi-gram + 单字兜底
+    assert_eq(tokenize_values("中文字".codepoints()), [46004, 23383])
+    # 英文连续块一个 token（码点和）；标点分隔
+    assert_eq(tokenize_values("abc".codepoints()), [97 + 98 + 99])
+    # 混合：英文块 + 标点分隔 + CJK bi-gram
+    assert_eq(tokenize_values("a1 你好！".codepoints()), [97 + 49, 20320 + 22909])
+    # 纯标点/空 → 无 token
+    assert_eq(tokenize_values("！？。".codepoints()), [])
+    assert_eq(tokenize_values("".codepoints()), [])
+
+fn test_cosine_basics():
+    # 归一化向量余弦 = 点积；零向量 → 0.0；同向 → 1.0
+    let e = expect_ph(64)
+    let a = embed(e, "用户询问如何部署服务")
+    assert_eq(cosine(a, a), 1.0)
+    let z: List[Float] = []
+    for j in 0..64:
+        z.push(0.0)
+    assert_eq(cosine(a, z), 0.0)
+    assert_eq(cosine(z, z), 0.0)
+    let u = embed(e, "部署服务的方法用户询问")
+    let s = cosine(a, u)
+    assert(s > 0.0)
+    assert(s <= 1.0)
+
+# TC-23 联验（embedder × storage.verify_fingerprint）放 engram.dyad 入口：
+# 依赖方向白名单（架构设计 §2）embedder → error，横向不依赖 storage，联验属入口职责。

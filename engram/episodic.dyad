@@ -1,0 +1,400 @@
+# T-DM1-06：EpisodeLog（L2 写入与过滤）（衍生需求 §3.2；契约 §3；原文 FR-L2-01/03）。
+# 形态定案：
+#   ①嵌入由上层随 Context 预计算提交（INV-8：远程嵌入不存在内核内变体）；本地嵌入器维度
+#     校验 = 记录嵌入 dim == 段头 embedder_dim，空向量拒绝入库（FR-L2-01 嵌入必填）。
+#   ②时钟倒退拒绝：ctx.now < 本层最近写入时间戳 → InvalidQuery（内核不自取时钟，now 由调用方提供）。
+#   ③limit ≤ 1,000 由 EpisodeFilter.must 在构造点锁定（契约 §2.4，违规 Panic 不进业务错误通道）；
+#     查询为纯判定过滤（FR-L2-03），limit 条数截断按写入序（最旧优先）。
+#   ④向量持久化：emb_csv 字符串字段（CSV 编码，DM1 定案保留——f64 最短往返表示，
+#     逐段 String.parse_float 精确还原——C5 批落地后 json.parse 标量形态退役）。
+#   ⑤grounded_keys DM1 恒空（无事实引用，T-DM2-02 扩展）；anchored 恒 false 以 0/1 Int 编码
+#     （无 json bool 提取辅助）。
+## episodic — L2 情景记忆（架构设计 Dyad 版 §2）
+use api.{Context, Episode, EpisodeFilter, Role, MemoryId}
+
+use error.{MemoryError}
+
+use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, read_segment, ns_load, ns_ensure, empty_map}
+
+use embedder.{Embedder, PhState, new_placeholder, id, dim, calibrate}   # C6 批：selective 导入名与本地模块 stem 同名不再被劫持，直调即可
+
+## L2 状态：episodes/vectors 为内存态（重启从段恢复）；table 为命名空间表（T-DM1-03）
+pub struct EpisodicLog:
+    ns_path: String
+    seg_path: String
+    meta: SegmentMeta          # 段头指纹（当前嵌入器 id/dim/calibration）
+    table: Map[String, Int]
+    episodes: List[Episode]
+    vectors: List[(Int, List[Float])]   # embedding_ref → 向量
+    next_ref: Int
+    next_seq: Int
+    last_now: Int              # 最近写入时间戳（时钟倒退判定，重启按 max(created_at) 恢复）
+
+## 解析 emb_csv 字符串字段（"0.1,0.2" 逗号分隔）→ 向量。
+## String.parse_float（C5 批，T-DM1-06「逐段 json.parse 标量」绕行退役）：
+## f64 Display 为最短往返表示，parse_float 精确还原；Err 分支不可达（写入侧 vec_csv 恒产合法数字）。
+fn parse_vec(text: String) -> List[Float]:
+    let mut out: List[Float] = []
+    if text == "":
+        return out
+    for p in text.split(","):
+        match p.parse_float():
+            case Ok(x) => out.push(x)
+            case Err(_) => assert(false)
+    return out
+
+## 向量 → 逗号分隔字符串（写入用）
+fn vec_csv(v: List[Float]) -> String:
+    let mut s = ""
+    let mut first = true
+    for x in v:
+        if first:
+            s = "{x}"
+            first = false
+        else:
+            s = s + ",{x}"
+    return s
+
+## 打开/恢复 L2：ns 表与段存在则恢复，否则建段（段头指纹来自当前嵌入器）
+pub fn ep_open(ns_path: String, seg_path: String, e: Embedder) -> Result[EpisodicLog, MemoryError]:
+    let mut table = empty_map()
+    if fs.exists(ns_path):
+        match ns_load(ns_path):
+            case Err(er) => return Err(er)
+            case Ok(t):
+                table = t
+    let mut episodes: List[Episode] = []
+    let mut vectors: List[(Int, List[Float])] = []
+    let mut next_ref = 0
+    let mut next_seq = 0
+    let mut last_now = 0
+    if fs.exists(seg_path):
+        match read_segment(seg_path):
+            case Err(er) => return Err(er)
+            case Ok((meta, recs, _line_count)):
+                for rec in recs:
+                    let body = json.stringify(rec)
+                    let role_str = json_str(body, "role", "User")
+                    let mut role = Role.User()
+                    if role_str == "Assistant":
+                        role = Role.Assistant()
+                    let anchored = json_int(body, "anchored", 0) == 1
+                    let vec = parse_vec(json_str(body, "emb_csv", ""))
+                    vectors.push((json_int(body, "embedding_ref", 0), vec))
+                    let r = json_int(body, "embedding_ref", 0)
+                    if r >= next_ref:
+                        next_ref = r + 1
+                    let s = json_int(body, "seq", 0)
+                    if s >= next_seq:
+                        next_seq = s + 1
+                    let c = json_int(body, "created_at", 0)
+                    if c > last_now:
+                        last_now = c
+                    episodes.push(Episode(
+                        id: MemoryId(prefix: json_int(body, "prefix", 0), layer: 2, seq: s),
+                        user_id: json_str(body, "user_id", ""),
+                        session_id: json_int(body, "session_id", 0),
+                        role: role,
+                        content: json_str(body, "content", ""),
+                        created_at: c,
+                        weight: json_float(body, "weight", 1.0),
+                        last_access: json_int(body, "last_access", 0),
+                        access_count: json_int(body, "access_count", 0),
+                        abstraction: json_float(body, "abstraction", 0.0),
+                        anchored: anchored,
+                        grounded_keys: [],
+                        embedding_ref: r,
+                    ))
+    else:
+        match create_segment(seg_path, SegmentMeta(format: 1, embedder_id: id(e), embedder_dim: dim(e), calibration: calibrate(e), max_seq: 0)):
+            case Ok(_) => assert(true)
+            case Err(er) => return Err(er)
+    return Ok(EpisodicLog(ns_path: ns_path, seg_path: seg_path, meta: SegmentMeta(format: 1, embedder_id: id(e), embedder_dim: dim(e), calibration: calibrate(e), max_seq: next_seq - 1), table: table, episodes: episodes, vectors: vectors, next_ref: next_ref, next_seq: next_seq, last_now: last_now))
+
+## 追加单条 Episode（User/Assistant 双轮共用）：
+## ns_ensure 取 prefix → seq 续号 → 记录行（含完整字段与 emb_json）+ 尾 _meta（max_seq）
+fn ep_append(ep: EpisodicLog, user_id: String, session_id: Int, role_str: String, content: String, embedding: List[Float], now: Int) -> Result[MemoryId, MemoryError]:
+    match ns_ensure(ep.ns_path, ep.table, user_id):
+        case Err(e) => return Err(e)
+        case Ok(prefix):
+            let seq = ep.next_seq
+            let r = ep.next_ref
+            let uj = json.stringify(user_id)
+            let rj = json.stringify(role_str)
+            let cj = json.stringify(content)
+            let ej = json.stringify(vec_csv(embedding))
+            let p = prefix
+            let s = seq
+            let sid = session_id
+            let ref_n = r
+            match json.parse("{{\"prefix\": {p}, \"layer\": 2, \"seq\": {s}, \"user_id\": {uj}, \"session_id\": {sid}, \"role\": {rj}, \"content\": {cj}, \"created_at\": {now}, \"weight\": 1.0, \"last_access\": {now}, \"access_count\": 0, \"abstraction\": 0.0, \"anchored\": 0, \"grounded_keys\": [], \"embedding_ref\": {ref_n}, \"emb_csv\": {ej}}}"):
+                case Err(reason) => return Err(MemoryError.Storage("episode record build failed: {reason}"))
+                case Ok(rec):
+                    match append_record(ep.seg_path, rec):
+                        case Err(e) => return Err(e)
+                        case Ok(_):
+                            match append_meta(ep.seg_path, SegmentMeta(format: 1, embedder_id: ep.meta.embedder_id, embedder_dim: ep.meta.embedder_dim, calibration: ep.meta.calibration, max_seq: seq)):
+                                case Err(e) => return Err(e)
+                                case Ok(_):
+                                    let mut role = Role.User()
+                                    if role_str == "Assistant":
+                                        role = Role.Assistant()
+                                    let eid = MemoryId(prefix: prefix, layer: 2, seq: seq)
+                                    ep.episodes.push(Episode(
+                                        id: eid,
+                                        user_id: user_id,
+                                        session_id: session_id,
+                                        role: role,
+                                        content: content,
+                                        created_at: now,
+                                        weight: 1.0,
+                                        last_access: now,
+                                        access_count: 0,
+                                        abstraction: 0.0,
+                                        anchored: false,
+                                        grounded_keys: [],
+                                        embedding_ref: r,
+                                    ))
+                                    ep.vectors.push((r, embedding))
+                                    ep.next_ref = r + 1
+                                    ep.next_seq = seq + 1
+                                    ep.last_now = now
+                                    return Ok(eid)
+
+## 双轮写入（FR-L2-01；契约 commit_turn 的 L2 子层形态）：
+## ctx.query_text → Role.User（embedding = ctx.query_embedding）、
+## ctx.reply_text → Role.Assistant（embedding = ctx.reply_embedding）；
+## 返回 Assistant 条目 MemoryId（契约 §3 commit_turn 返回形态）。
+## 校验链（DM1 范围）：嵌入必填非空、dim == 段头 embedder_dim（INV-4）、时钟倒退拒绝；
+## 任一失败零副作用（0 条 Episode）。
+pub fn ep_commit_turn(ep: EpisodicLog, ctx: Context) -> Result[MemoryId, MemoryError]:
+    if ctx.query_embedding.len() == 0:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: missing query embedding (embedding is required, INV-3)"))
+    if ctx.reply_embedding.len() == 0:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: missing reply embedding (embedding is required, INV-3)"))
+    if ctx.query_embedding.len() != ep.meta.embedder_dim or ctx.reply_embedding.len() != ep.meta.embedder_dim:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: embedding dim {ctx.query_embedding.len()}/{ctx.reply_embedding.len()} != embedder dim {ep.meta.embedder_dim}"))
+    if ctx.now < ep.last_now:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: clock moved backwards (now {ctx.now} < last write {ep.last_now})"))
+    match ep_append(ep, ctx.user_id, ctx.session_id, "User", ctx.query_text, ctx.query_embedding, ctx.now):
+        case Err(e) => return Err(e)
+        case Ok(_uid):
+            return ep_append(ep, ctx.user_id, ctx.session_id, "Assistant", ctx.reply_text, ctx.reply_embedding, ctx.now)
+
+## 过滤查询（FR-L2-03 纯判定）：user_id 完整字符串匹配（身份判定，prefix 仅快速过滤）+
+## session_id/from_ms/to_ms/role 可选过滤；limit 条数截断（写入序 = 最旧优先）。
+## limit ≤ 1,000 由 EpisodeFilter.must 构造点锁定（契约 §2.4）。
+pub fn ep_query(ep: EpisodicLog, filter: EpisodeFilter) -> Result[List[Episode], MemoryError]:
+    let mut out: List[Episode] = []
+    for e in ep.episodes:
+        if out.len() >= filter.limit:
+            return Ok(out)
+        # user_id 完整字符串匹配折入 ok 链（T-DM1-05 正分支占位绕行退役）
+        let mut ok = e.user_id == filter.user_id
+        if ok:
+            match filter.session_id:
+                case Some(s):
+                    ok = e.session_id == s
+                case None() => assert(true)
+        if ok:
+            match filter.from_ms:
+                case Some(f):
+                    ok = e.created_at >= f
+                case None() => assert(true)
+        if ok:
+            match filter.to_ms:
+                case Some(t):
+                    ok = e.created_at <= t
+                case None() => assert(true)
+        if ok:
+            match filter.role:
+                case Some(r):
+                    ok = r == e.role
+                case None() => assert(true)
+        if ok:
+            out.push(e)
+    return Ok(out)
+
+## 向量取用（T-DM1-08 recall 精排用）：embedding_ref → 向量；未命中 None
+pub fn ep_vector(ep: EpisodicLog, ref_id: Int) -> List[Float]?:
+    for (r, v) in ep.vectors:
+        if r == ref_id:
+            return Some(v)
+    return None
+
+## ── 测试 ─────────────────────────────────────────────────────────────
+
+fn fresh_dir(dir: String) -> Bool:
+    # fs.remove_all 幂等（语言 A2 批）：路径不存在 → Ok
+    let _ = fs.remove_all(dir)
+    match fs.mkdir(dir):
+        case Ok(_) => return true
+        case Err(_) => return false
+
+fn expect_ph(d: Int) -> Embedder:
+    match new_placeholder(d):
+        case Ok(e) => return e
+        case Err(_) => assert(false)
+    return Embedder.Placeholder(PhState(dim: 0, threshold: 0.0))
+
+fn vec4(a: Float, b: Float, c: Float, d: Float) -> List[Float]:
+    let v: List[Float] = []
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    return v
+
+fn expect_open(dir: String, e: Embedder) -> EpisodicLog:
+    match ep_open("{dir}/ns.jsonl", "{dir}/episodes.jsonl", e):
+        case Ok(ep) => return ep
+        case Err(_) => assert(false)
+    # 兜底不可达（上行 assert(false) 已 Panic），仅为类型完备
+    return EpisodicLog(ns_path: "", seg_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), table: empty_map(), episodes: [], vectors: [], next_ref: 0, next_seq: 0, last_now: 0)
+
+fn expect_ctx(user_id: String, now: Int) -> Context:
+    return Context(user_id: user_id, session_id: 7, now: now, query_text: "如何部署服务", query_embedding: vec4(0.1, 0.2, 0.3, 0.4), recall_tokens: [], consumed: [], reply_text: "先构建再运行测试", reply_embedding: vec4(0.5, 0.6, 0.7, 0.8))
+
+fn expect_commit(ep: EpisodicLog, ctx: Context) -> MemoryId:
+    match ep_commit_turn(ep, ctx):
+        case Ok(eid) => return eid
+        case Err(_) => assert(false)
+    return MemoryId(prefix: -1, layer: 2, seq: -1)
+
+fn expect_ep_err(ep: EpisodicLog, ctx: Context) -> MemoryError:
+    match ep_commit_turn(ep, ctx):
+        case Ok(_) => assert(false)
+        case Err(e) => return e
+    return MemoryError.Storage("unreachable")
+
+fn assert_invalid(e: MemoryError) -> Bool:
+    # match 穷尽（裸 MemoryError 非 Result）：仅 InvalidQuery 为期望
+    match e:
+        case InvalidQuery(_) => return true
+        case CapacityExceeded() => return false
+        case Storage(_) => return false
+        case CorruptedRecord(_) => return false
+        case EmbedderMismatch(_, _) => return false
+fn test_tc34_dual_write_and_refs():
+    # TC-34：commit_turn 后 User/Assistant 各 +1 条；embedding_ref 分别指向 query/reply 向量
+    fresh_dir("/tmp/engram_ep_tc34")
+    let e = expect_ph(4)
+    let ep = expect_open("/tmp/engram_ep_tc34", e)
+    let aid = expect_commit(ep, expect_ctx("alice", 1000))
+    assert_eq(ep.episodes.len(), 2)
+    # 返回 Assistant 条目 id
+    assert_eq(aid.seq, 1)
+    match ep_query(ep, EpisodeFilter(user_id: "alice", session_id: None, from_ms: None, to_ms: None, role: Some(Role.User()), limit: 100)):
+        case Ok(xs):
+            assert_eq(xs.len(), 1)
+            assert_eq(xs[0].content, "如何部署服务")
+            assert_eq(xs[0].id.seq, 0)
+        case Err(_) => assert(false)
+    match ep_query(ep, EpisodeFilter(user_id: "alice", session_id: None, from_ms: None, to_ms: None, role: Some(Role.Assistant()), limit: 100)):
+        case Ok(xs):
+            assert_eq(xs.len(), 1)
+            assert_eq(xs[0].id.seq, aid.seq)
+            assert_eq(xs[0].content, "先构建再运行测试")
+        case Err(_) => assert(false)
+    # embedding_ref 分别指向 query/reply 向量
+    match ep_query(ep, EpisodeFilter(user_id: "alice", session_id: None, from_ms: None, to_ms: None, role: Some(Role.User()), limit: 100)):
+        case Ok(xs):
+            match ep_vector(ep, xs[0].embedding_ref):
+                case Some(v) => assert_eq(v, vec4(0.1, 0.2, 0.3, 0.4))   # C9 批：List 可直比
+                case None() => assert(false)
+        case Err(_) => assert(false)
+    match ep_query(ep, EpisodeFilter(user_id: "alice", session_id: None, from_ms: None, to_ms: None, role: Some(Role.Assistant()), limit: 100)):
+        case Ok(xs):
+            match ep_vector(ep, xs[0].embedding_ref):
+                case Some(v) => assert_eq(v, vec4(0.5, 0.6, 0.7, 0.8))   # C9 批：List 可直比
+                case None() => assert(false)
+        case Err(_) => assert(false)
+
+fn test_missing_embedding_rejected_zero_side_effect():
+    # 无嵌入入库被拒（INV-3）→ InvalidQuery，零副作用（0 条 Episode）
+    fresh_dir("/tmp/engram_ep_noemb")
+    let ep = expect_open("/tmp/engram_ep_noemb", expect_ph(4))
+    let ctx = expect_ctx("bob", 1000)
+    ctx.query_embedding = []
+    assert(assert_invalid(expect_ep_err(ep, ctx)))
+    assert_eq(ep.episodes.len(), 0)
+    ctx.query_embedding = vec4(0.1, 0.2, 0.3, 0.4)
+    ctx.reply_embedding = []
+    assert(assert_invalid(expect_ep_err(ep, ctx)))
+    assert_eq(ep.episodes.len(), 0)
+
+fn test_dim_mismatch_rejected():
+    # INV-4：提交嵌入 dim 必须与段头 embedder_dim 匹配
+    fresh_dir("/tmp/engram_ep_dim")
+    let ep = expect_open("/tmp/engram_ep_dim", expect_ph(4))
+    let ctx = expect_ctx("bob", 1000)
+    ctx.reply_embedding = vec4(0.1, 0.2, 0.3, 0.4)
+    ctx.reply_embedding.push(0.5)   # dim 5 ≠ 段头 4
+    assert(assert_invalid(expect_ep_err(ep, ctx)))
+    assert_eq(ep.episodes.len(), 0)
+
+fn test_clock_rollback_rejected():
+    # 时钟倒退拒绝：now < 最近写入时间戳 → InvalidQuery；时间前进正常
+    fresh_dir("/tmp/engram_ep_clock")
+    let ep = expect_open("/tmp/engram_ep_clock", expect_ph(4))
+    let _ = expect_commit(ep, expect_ctx("carol", 5000))
+    assert_eq(ep.episodes.len(), 2)
+    let ctx = expect_ctx("carol", 4999)
+    assert(assert_invalid(expect_ep_err(ep, ctx)))
+    assert_eq(ep.episodes.len(), 2)   # 零副作用
+    let ctx2 = expect_ctx("carol", 5001)
+    let _ = expect_commit(ep, ctx2)
+    assert_eq(ep.episodes.len(), 4)
+
+fn test_restart_recovery_and_monotonic_seq():
+    # 重启恢复：episodes/vectors/last_now/续号——恢复后继续写入 seq 严格递增、时钟倒退仍拒绝
+    fresh_dir("/tmp/engram_ep_recover")
+    let e = expect_ph(4)
+    let ep1 = expect_open("/tmp/engram_ep_recover", e)
+    let _ = expect_commit(ep1, expect_ctx("dave", 100))
+    let _ = expect_commit(ep1, expect_ctx("dave", 200))
+    let ep2 = expect_open("/tmp/engram_ep_recover", e)
+    assert_eq(ep2.episodes.len(), 4)
+    assert_eq(ep2.next_seq, 4)
+    # 恢复的 last_now 使时钟倒退在重启后仍被拒
+    assert(assert_invalid(expect_ep_err(ep2, expect_ctx("dave", 150))))
+    # 恢复后续写 seq 4/5，prefix 不变；向量引用延续（ref 单调）
+    let aid = expect_commit(ep2, expect_ctx("dave", 300))
+    assert_eq(aid.seq, 5)
+    let aid2 = expect_commit(ep2, expect_ctx("dave", 400))
+    assert_eq(aid.prefix, aid2.prefix)
+    match ep_vector(ep2, 4):
+        case Some(v) => assert_eq(v, vec4(0.1, 0.2, 0.3, 0.4))   # C9 批：List 可直比
+        case None() => assert(false)
+
+fn test_filter_dimensions_and_limit_boundary():
+    # FR-L2-03：时间/会话/用户/角色过滤 + limit 边界（must 锁定 1..=1000）
+    fresh_dir("/tmp/engram_ep_filter")
+    let ep = expect_open("/tmp/engram_ep_filter", expect_ph(4))
+    let _ = expect_commit(ep, expect_ctx("erin", 1000))
+    let ctx = expect_ctx("erin", 2000)
+    ctx.session_id = 8
+    let _ = expect_commit(ep, ctx)
+    # 用户过滤：完整字符串身份判定（他人查询空）
+    match ep_query(ep, EpisodeFilter(user_id: "frank", session_id: None, from_ms: None, to_ms: None, role: None, limit: 100)):
+        case Ok(xs) => assert_eq(xs.len(), 0)
+        case Err(_) => assert(false)
+    # 会话过滤
+    match ep_query(ep, EpisodeFilter(user_id: "erin", session_id: Some(8), from_ms: None, to_ms: None, role: None, limit: 100)):
+        case Ok(xs) => assert_eq(xs.len(), 2)
+        case Err(_) => assert(false)
+    # 时间范围过滤 [1000, 1000]
+    match ep_query(ep, EpisodeFilter(user_id: "erin", session_id: None, from_ms: Some(1000), to_ms: Some(1000), role: None, limit: 100)):
+        case Ok(xs) => assert_eq(xs.len(), 2)
+        case Err(_) => assert(false)
+    # limit 截断：limit=1 只取最旧 1 条（写入序）
+    match ep_query(ep, EpisodeFilter(user_id: "erin", session_id: None, from_ms: None, to_ms: None, role: None, limit: 1)):
+        case Ok(xs):
+            assert_eq(xs.len(), 1)
+            assert_eq(xs[0].created_at, 1000)
+        case Err(_) => assert(false)
+    # limit 上界 1000 可用（must range(1..=1000) 构造点锁定；超限构造即 Panic，
+    # 不进业务错误通道——契约 §2.4 权威，milestone 旧文本"InvalidQuery"已按契约回改）
+    match ep_query(ep, EpisodeFilter(user_id: "erin", session_id: None, from_ms: None, to_ms: None, role: None, limit: 1000)):
+        case Ok(xs) => assert_eq(xs.len(), 4)
+        case Err(_) => assert(false)

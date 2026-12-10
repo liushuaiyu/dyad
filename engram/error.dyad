@@ -1,0 +1,57 @@
+## error — MemoryError（Dyad 权威定义，契约 §2.3）
+# 契约 §2.3 的 EmbedderMismatch 原为命名字段载荷；Dyad enum 仅支持元组载荷（解析器事实），
+# 落地为 EmbedderMismatch(Int, Int) = (expected, actual)，契约已同步修订。
+
+pub enum MemoryError:
+    CapacityExceeded
+    InvalidQuery(String)
+    Storage(String)
+    CorruptedRecord(Int)   # 段内行号（原 SRS u64 段内偏移的 Dyad 形态）
+    EmbedderMismatch(Int, Int)   # (expected, actual)：段头指纹维度 vs 当前 Embedder dim
+
+## 变体序号探针：供测试穷尽匹配使用，非业务接口
+fn variant_index(e: MemoryError) -> Int:
+    match e:
+        case CapacityExceeded() => return 0
+        case InvalidQuery(msg) => return 1
+        case Storage(path) => return 2
+        case CorruptedRecord(line) => return 3
+        case EmbedderMismatch(expected, actual) => return 4
+
+fn probe(v: Int) -> Result[Int, MemoryError]:
+    if v < 0:
+        return Err(MemoryError.CapacityExceeded)
+    return Ok(v * 2)
+
+fn test_error_variants_exhaustive():
+    assert_eq(variant_index(MemoryError.CapacityExceeded), 0)
+    assert_eq(variant_index(MemoryError.InvalidQuery("user u1 not found")), 1)
+    assert_eq(variant_index(MemoryError.Storage("seg-0001.jsonl append failed")), 2)
+    assert_eq(variant_index(MemoryError.CorruptedRecord(42)), 3)
+    assert_eq(variant_index(MemoryError.EmbedderMismatch(64, 128)), 4)
+
+fn test_error_payloads():
+    match MemoryError.EmbedderMismatch(64, 128):
+        case EmbedderMismatch(expected, actual):
+            assert_eq(expected, 64)
+            assert_eq(actual, 128)
+        case InvalidQuery(msg) => assert_eq(msg, "unreachable")
+        case Storage(path) => assert_eq(path, "unreachable")
+        case CorruptedRecord(line) => assert_eq(line, 0)
+        case CapacityExceeded() => assert(false)
+
+fn test_result_propagation():
+    match probe(3):
+        case Ok(v) => assert_eq(v, 6)
+        case Err(CapacityExceeded) => assert(false)
+        case Err(InvalidQuery(msg)) => assert_eq(msg, "unreachable")
+        case Err(Storage(path)) => assert_eq(path, "unreachable")
+        case Err(CorruptedRecord(line)) => assert_eq(line, 0)
+        case Err(EmbedderMismatch(expected, actual)) => assert_eq(expected, -1)
+    match probe(-1):
+        case Ok(v) => assert_eq(v, -2)
+        case Err(CapacityExceeded()) => assert(true)
+        case Err(InvalidQuery(msg)) => assert_eq(msg, "unreachable")
+        case Err(Storage(path)) => assert_eq(path, "unreachable")
+        case Err(CorruptedRecord(line)) => assert_eq(line, 0)
+        case Err(EmbedderMismatch(expected, actual)) => assert_eq(expected, -1)

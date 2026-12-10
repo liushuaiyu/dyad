@@ -1,0 +1,1 @@
+# rtr — 读时改写（三通道/漂移护栏/凭证链/rollback），T-DM3-03 起填充；依赖 api/index（横向白名单，不得绕过 engine 改索引）
