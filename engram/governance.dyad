@@ -1,1 +1,63 @@
-# governance — 治理（巩固容量/衰减/clear_user 分片状态机/审计段），T-DM2-05 起填充；依赖 api/semantic/graph/experience（横向白名单）
+## governance — 记忆治理（T-DM2-05；FR-G-01/FR-G-02、FR-L3-04；架构设计 Dyad 版 §3.6）
+## 职责：半衰期常量、衰减纯函数、L2/L3 衰减编排、L3 90% 容量清理编排、治理周期常量。
+## 衰减循环与持久化在记忆层模块（ep_decay/sem_decay/sem_cleanup），本模块持常量 +
+## 纯函数 + 编排（依赖白名单 governance → {episodic, semantic} 单向；engine 同级协调层，
+## episodic/semantic 不反依赖，不引环）。
+## 两形态（FR-G-02）：嵌入式档 = decay(ms, now)/consolidate(ms) 显式调用（engine 门面）；
+## 服务器档 = engine 事件循环 mono_ms 差值轮询（治理周期默认 10 分钟，TC-35 实测：
+## 时钟注入加速 + 空闲滴答执行计数 ≥1）。
+## 巩固不重复写（FR-L3-02：Fact 巩固已在提交时完成，治理周期不重复写 Fact）；
+## 孤儿节点回收属 L4 图谱，随 DM3 接线。
+use episodic.{EpisodicLog, ep_decay}
+
+use semantic.{SemanticStore, sem_decay, sem_cleanup}
+
+use error.{MemoryError}
+
+## ── 常量（Dyad 无 const 声明，零参函数定案）──────────────────────────
+
+## 半衰期（FR-G-01/§7.1：「半衰期」= 指数时间常数 τ，衰减与综合评分 recency 同式
+## exp(-Δt/τ)；非严格意义「减半周期」，命名沿用规格原文）
+pub fn half_life_ms_episodic() -> Int:
+    return 604800000        # L2 7 天
+pub fn half_life_ms_semantic() -> Int:
+    return 2592000000       # L3 30 天
+pub fn half_life_ms_experience() -> Int:
+    return 5184000000       # Exp 60 天（DM3 经验层接线）
+## L4 取 L3（半衰期跟随语义层；DM3 图谱层接线）
+
+pub fn l3_capacity_default() -> Int:
+    return 100000           # FR-L3-04 L3 上限（sem_open 默认值）
+pub fn l3_cleanup_min_weight() -> Float:
+    return 0.1              # 清理权重阈值（原文未定值 → Dyad 版定案，随里程碑偏差记录）
+pub fn govern_interval_ms() -> Int:
+    return 600000           # 治理周期默认 10 分钟（FR-G-02）
+pub fn shard_max() -> Int:
+    return 10000            # 分片批 ≤10,000（架构 §3.6：治理任务分片执行）
+
+## ── 衰减 ─────────────────────────────────────────────────────────────
+
+## 衰减纯函数（FR-G-01：基准 last_access；now <= last_access 时钟不前推零副作用）。
+## 确定性与单调性（验收口径）：给定 (weight, last_access, now) 输出确定，且随
+## (now - last_access) 单调不增。形态偏差：重复治理对同一 last_access 区间产生
+## 复利衰减（偏离连续衰减理论值），访问强化（DM3 RTR）重置基准后自然缓解
+pub fn gov_decay_weight(w: Float, last_access: Int, now: Int, half_life_ms: Int) -> Float:
+    if now <= last_access:
+        return w
+    let dt = (now - last_access) * 1.0
+    let t = half_life_ms * 1.0
+    return w * math.exp(-dt / t)
+
+## 衰减编排：L2（7 天）+ L3（30 天）一次跑完，返回改写条数；Exp/L4 随 DM3 接线
+## （L4 取 L3 半衰期；L1 工作记忆不衰减——decay 不触碰 working）
+pub fn gov_decay_all(ep: EpisodicLog, store: SemanticStore, now: Int) -> Result[Int, MemoryError]:
+    match ep_decay(ep, now, half_life_ms_episodic(), shard_max(), gov_decay_weight):
+        case Err(e) => return Err(e)
+        case Ok(n2):
+            match sem_decay(store, now, half_life_ms_semantic(), shard_max(), gov_decay_weight):
+                case Err(e2) => return Err(e2)
+                case Ok(n3) => return Ok(n2 + n3)
+
+## L3 容量清理编排（FR-L3-04：facts 达 capacity 90% 触发，移除权重低于阈值条目）
+pub fn gov_cleanup_l3(store: SemanticStore) -> Result[Int, MemoryError]:
+    return sem_cleanup(store, l3_cleanup_min_weight(), shard_max())

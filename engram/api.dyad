@@ -197,7 +197,7 @@ pub struct FactDraft:
     predicate: String
     object: String
     embedding: List[Float]
-    confidence: Float
+    confidence: Float must range(0.0..=1.0)   # T-DM2-02 回填：Float must range 实测可用（越界 = 调用方 bug，Panic）
     critical: Bool   # 上层显式提交，内核不推断
     source_episodes: List[MemoryId]
 

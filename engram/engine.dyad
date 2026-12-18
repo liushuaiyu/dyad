@@ -22,9 +22,15 @@ use api.{MemoryId, MemoryLayer, RetrievalQuery, RetrievalHit, RecallReceipt, Con
 
 use working.{WorkingEntry, WorkingMemory, wm_new, wm_put, wm_hit, wm_set_counter, wm_entry_count}
 
-use episodic.{EpisodicLog, ep_open, ep_query, ep_vector, ep_commit_turn}
+use episodic.{EpisodicLog, ep_open, ep_query, ep_vector, ep_commit_turn, ep_rotate, ep_cold_archive, ep_set_caps}
+
+use index.{InvertedIndex, index_new, index_rebuild, index_add, index_lookup, index_remove, index_id_key}
+
+use semantic.{SemanticStore, sem_open, sem_submit, sem_conflict_history, sem_conflict_champion, sem_set_capacity}
 
 use embedder.{Embedder, PhState, id, dim, embed, cosine, new_placeholder}
+
+use governance.{gov_decay_all, gov_cleanup_l3, govern_interval_ms, l3_cleanup_min_weight}
 
 use storage.{SegmentMeta, decode_body, recover_next_seq, create_segment, append_record, append_meta, ns_load, ns_ensure, read_segment, verify_fingerprint}
 
@@ -81,12 +87,16 @@ pub struct MemorySystem:
     seg_path: String
     embedder: Embedder
     episodic: EpisodicLog
+    index: InvertedIndex
+    semantic: SemanticStore
     sessions: Map[String, WorkingMemory]
     receipts: List[MsReceipt]
     next_token: Int
     writes_since_checkpoint: Int
     last_checkpoint_ms: Int
     checkpoint_count: Int
+    last_governance_ms: Int   # 治理周期时间基准（T-DM2-05，10 分钟档）
+    governance_count: Int
     rejected_count: Int
     reject_log_count: Int
     queue_depth: Int
@@ -153,6 +163,7 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
         case Ok(_) => assert(true)
     let ns_path = seg_dir + "/ns-0001.jsonl"
     let seg_path = seg_dir + "/episodes-0001.jsonl"
+    let cold_path = seg_dir + "/episodes-cold-0001.jsonl"
     if fs.exists(seg_path):
         match read_segment(seg_path):
             case Err(er) => return Err(er)
@@ -160,21 +171,49 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
                 match verify_fingerprint(seg_meta, id(e), dim(e)):
                     case Err(er) => return Err(er)
                     case Ok(_) => assert(true)
-    match ep_open(ns_path, seg_path, e):
+    let facts_path = seg_dir + "/facts-0001.jsonl"
+    if fs.exists(facts_path):
+        match read_segment(facts_path):
+            case Err(er) => return Err(er)
+            case Ok((fmeta, _, _)):
+                match verify_fingerprint(fmeta, id(e), dim(e)):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+    match ep_open(ns_path, seg_path, cold_path, e):
         case Err(er) => return Err(er)
         case Ok(ep):
-            return Ok(MemorySystem(
-                config: config,
-                ns_path: ns_path,
-                seg_path: seg_path,
-                embedder: e,
-                episodic: ep,
-                sessions: empty_sessions(),
+            match sem_open(facts_path, id(e), dim(e), 0.2335):
+                case Err(er) => return Err(er)
+                case Ok(sem):
+                    # grounded_keys 重建：facts 的 source_episodes 回填 episode（内存态，不落盘）
+                    for f in sem.facts:
+                        for e2 in ep.episodes:
+                            for x in f.source_episodes:
+                                if x.prefix == e2.id.prefix and x.seq == e2.id.seq:
+                                    let mut has = false
+                                    for k in e2.grounded_keys:
+                                        if k.0 == f.subject and k.1 == f.predicate and k.2 == f.object:
+                                            has = true
+                                    if not has:
+                                        e2.grounded_keys.push((f.subject, f.predicate, f.object))
+                    # 倒排索引不落盘：重启从段文件恢复的 episodes 全量重建（T-DM2-01 验收）
+                    let idx = index_rebuild(ep.episodes)
+                    return Ok(MemorySystem(
+                        config: config,
+                        ns_path: ns_path,
+                        seg_path: seg_path,
+                        embedder: e,
+                        episodic: ep,
+                        index: idx,
+                        semantic: sem,
+                        sessions: empty_sessions(),
                 receipts: [],
                 next_token: 0,
                 writes_since_checkpoint: 0,
                 last_checkpoint_ms: time.mono_ms(),
                 checkpoint_count: 0,
+                last_governance_ms: time.mono_ms(),
+                governance_count: 0,
                 rejected_count: 0,
                 reject_log_count: 0,
                 queue_depth: 0,
@@ -193,6 +232,7 @@ fn ms_now(ms: MemorySystem) -> Int:
 ## 收到事件循环滴答后重置时间基准（测试/形态层初始化用）
 pub fn ms_reset_timers(ms: MemorySystem):
     ms.last_checkpoint_ms = ms_now(ms)
+    ms.last_governance_ms = ms_now(ms)
     ms.writes_since_checkpoint = 0
 
 fn ms_checkpoint(ms: MemorySystem):
@@ -210,6 +250,31 @@ pub fn ms_note_write(ms: MemorySystem):
 pub fn ms_maybe_checkpoint(ms: MemorySystem):
     if ms_now(ms) - ms.last_checkpoint_ms >= 5000:
         ms_checkpoint(ms)
+
+## 治理一轮（T-DM2-05；FR-G-02 服务器档执行体）：L2/L3 衰减 + L3 容量清理；
+## 失败仅记日志不中断事件循环（治理是尽力而为的后台任务，下轮重试）；
+## 成功才推进时间基准与执行计数（TC-35 口径）
+fn ms_governance_pass(ms: MemorySystem):
+    let now = ms_now(ms)
+    let mut failed = false
+    match gov_decay_all(ms.episodic, ms.semantic, now):
+        case Err(_):
+            failed = true
+            log.warn("governance decay pass failed")
+        case Ok(_) => assert(true)
+    match gov_cleanup_l3(ms.semantic):
+        case Err(_):
+            failed = true
+            log.warn("governance cleanup pass failed")
+        case Ok(_) => assert(true)
+    if not failed:
+        ms.last_governance_ms = now
+        ms.governance_count = ms.governance_count + 1
+
+## 无请求滴答：距上次治理 ≥ 治理周期（默认 10 分钟）触发（mono_ms 差值轮询）
+pub fn ms_maybe_governance(ms: MemorySystem):
+    if ms_now(ms) - ms.last_governance_ms >= govern_interval_ms():
+        ms_governance_pass(ms)
 
 ## 会话取得/惰性创建（L1 会话级）
 pub fn ms_session(ms: MemorySystem, user_id: String, session_id: Int) -> WorkingMemory:
@@ -355,32 +420,55 @@ fn ms_l1_hits(ms: MemorySystem, q: RetrievalQuery, token: Int, session_id: Int) 
         case None() => assert(true)
     return hits
 
-## L2 全量扫描精排（FR-R-05）：手写余弦（math.sqrt）+ §7.1 综合评分
-fn ms_l2_hits(ms: MemorySystem, q: RetrievalQuery, now: Int, token: Int) -> List[RetrievalHit]:
+## 单条 L2 精排（FR-R-05）：手写余弦（math.sqrt）+ §7.1 综合评分 + 阈值/归属过滤
+fn score_episode(ms: MemorySystem, q: RetrievalQuery, up: Int, ep: Episode, now: Int, token: Int) -> Option[RetrievalHit]:
+    if ep.id.prefix != up or ep.user_id != q.user_id:
+        return None
+    match ep_vector(ms.episodic, ep.embedding_ref):
+        case Some(v):
+            if v.len() == q.embedding.len():
+                let sim = cosine(q.embedding, v)
+                if sim >= q.min_similarity:
+                    let score = composite_score(sim, MemoryLayer.Episodic(), ep.access_count, ep.abstraction, ep.last_access, now)
+                    return Some(RetrievalHit(
+                        id: MemoryId(prefix: ep.id.prefix, layer: ep.id.layer, seq: ep.id.seq),
+                        layer: MemoryLayer.Episodic(),
+                        score: score,
+                        content: ep.content,
+                        source_ref: None,
+                        embedding: copy_floats(v),
+                        is_critical: false,
+                        recall_token: token,
+                    ))
+        case None() => assert(true)
+    return None
+
+## L2 候选生成（T-DM2-01）：倒排粗筛 + 全量余弦精排并行（并集语义）。
+## 第一遍 = 粗筛候选优先精排；第二遍 = 其余条目补全。粗筛不作裁剪：placeholder-v1
+## 码点求和存在桶碰撞，token 覆盖不是余弦匹配的超集（无共享 token 仍可撞桶得分），
+## 裁剪会漏召回——待 HashFNV/LSH 落地后粗筛升格为裁剪式加速层（挂账）。
+## 两遍合计 = 全量扫描；cmp_hit 为全序，遍历序不影响最终排序（INV-10）。
+fn ms_l2_hits(ms: MemorySystem, q: RetrievalQuery, now: Int, token: Int, cands: List[MemoryId]) -> List[RetrievalHit]:
     let mut hits: List[RetrievalHit] = []
     if not wants_episodic(q.layers):
         return hits
     let up = ms_prefix(ms, q.user_id)
+    let candset: Map[String, Bool] = {}
+    for c in cands:
+        let _ = candset.insert(index_id_key(c), true)
+    for cid in cands:
+        for ep in ms.episodic.episodes:
+            if ep.id.prefix == cid.prefix and ep.id.layer == cid.layer and ep.id.seq == cid.seq:
+                match score_episode(ms, q, up, ep, now, token):
+                    case Some(h) => hits.push(h)
+                    case None() => assert(true)
     for ep in ms.episodic.episodes:
-        # 命名空间前缀快速过滤（FR-R-04）→ 再做完整 user_id 判定
-        if ep.id.prefix == up and ep.user_id == q.user_id:
-            match ep_vector(ms.episodic, ep.embedding_ref):
-                case Some(v):
-                    if v.len() == q.embedding.len():
-                        let sim = cosine(q.embedding, v)
-                        if sim >= q.min_similarity:
-                            let score = composite_score(sim, MemoryLayer.Episodic(), ep.access_count, ep.abstraction, ep.last_access, now)
-                            hits.push(RetrievalHit(
-                                id: MemoryId(prefix: ep.id.prefix, layer: ep.id.layer, seq: ep.id.seq),
-                                layer: MemoryLayer.Episodic(),
-                                score: score,
-                                content: ep.content,
-                                source_ref: None,
-                                embedding: copy_floats(v),
-                                is_critical: false,
-                                recall_token: token,
-                            ))
-                case None() => assert(true)
+        match candset.get(index_id_key(ep.id)):
+            case Some(_) => assert(true)
+            case None():
+                match score_episode(ms, q, up, ep, now, token):
+                    case Some(h) => hits.push(h)
+                    case None() => assert(true)
     return hits
 
 ## 召回门面（T-DM1-08：L1 + L2 融合 → 综合评分排序 → Top-K；恒生成留存凭据）
@@ -403,7 +491,11 @@ pub fn recall(ms: MemorySystem, q: RetrievalQuery) -> Result[List[RetrievalHit],
     let mut hits: List[RetrievalHit] = []
     for h in ms_l1_hits(ms, q, token, session_id):
         hits.push(h)
-    for h in ms_l2_hits(ms, q, now, token):
+    # 倒排粗筛候选生成（T-DM2-01）：与全量余弦精排并集（ms_l2_hits 内两遍合并）
+    let mut cands: List[MemoryId] = []
+    if wants_episodic(q.layers):
+        cands = index_lookup(ms.index, q.text)
+    for h in ms_l2_hits(ms, q, now, token, cands):
         hits.push(h)
     hits.sort_by(cmp_hit)
     while hits.len() > q.top_k:
@@ -567,6 +659,26 @@ pub fn commit_turn(ms: MemorySystem, ctx: Context) -> Result[MemoryId, MemoryErr
                         if ep.id.prefix == c.prefix and ep.id.layer == c.layer and ep.id.seq == c.seq:
                             ep.access_count = ep.access_count + 1
                             ep.last_access = ctx.now
+            # 倒排索引增量维护（T-DM2-01）：双 Episode（User/Assistant）内容入索引，
+            # 幂等（同文档键零副作用）；索引不落盘，重启走 ms_new 全量重建
+            let n = ms.episodic.episodes.len()
+            if n >= 2:
+                let uep = ms.episodic.episodes[n - 2]
+                let _ = index_add(ms.index, uep.id, uep.content)
+                let aep = ms.episodic.episodes[n - 1]
+                let _ = index_add(ms.index, aep.id, aep.content)
+            # L2 轮转与冷归档（T-DM2-04）：引用集合 = 全部 facts 的 source_episodes
+            # （Experience.source_trace 随 DM3 补入）；轮转/淘汰移出常规召回的事件同步出索引
+            let mut refs: List[MemoryId] = []
+            for f in ms.semantic.facts:
+                for x in f.source_episodes:
+                    if not id_in_list(refs, x):
+                        refs.push(x)
+            match ep_rotate(ms.episodic, refs):
+                case Err(er) => return Err(er)
+                case Ok(removed):
+                    for rid in removed:
+                        let _ = index_remove(ms.index, rid)
             ms_note_write(ms)
             ms_note_write(ms)
             return Ok(aid)
@@ -605,6 +717,7 @@ pub fn ms_loop_once(ms: MemorySystem, queue: Channel[MemoryRequest]):
                 case Err(_) => assert(true)
         case _ => assert(true)
     ms_maybe_checkpoint(ms)
+    ms_maybe_governance(ms)
 
 ## 主任务事件循环（形态层进入点；测试直接驱动 ms_loop_once）
 pub fn ms_run(ms: MemorySystem, queue: Channel[MemoryRequest]):
@@ -615,23 +728,45 @@ pub fn ms_run(ms: MemorySystem, queue: Channel[MemoryRequest]):
 fn not_implemented(name: String) -> MemoryError:
     return MemoryError.InvalidQuery("{name}: not implemented in DM1")
 
+## 提交事实草稿（T-DM2-02；契约 §3）：空草稿批 = Ok(0) 无操作；
+## 校验/巩固在 semantic 子层（整批 all-or-nothing），Err 时计数 reject_log_count
+## （semantic 自身已按契约 §2.5 格式 log.warn，依赖白名单不含 engine，计数由本层负责）
 pub fn submit_fact_drafts(ms: MemorySystem, drafts: List[FactDraft]) -> Result[Int, MemoryError]:
-    return Err(not_implemented("submit_fact_drafts"))
+    if drafts.len() == 0:
+        return Ok(0)
+    match sem_submit(ms.semantic, ms.episodic.episodes, ms.episodic.table, ms.ns_path, drafts, dim(ms.embedder)):
+        case Ok(n):
+            if n > 0:
+                ms_note_write(ms)
+            return Ok(n)
+        case Err(e):
+            ms.reject_log_count = ms.reject_log_count + 1
+            return Err(e)
 
 pub fn submit_relation_drafts(ms: MemorySystem, drafts: List[RelationDraft]) -> Result[Int, MemoryError]:
     return Err(not_implemented("submit_relation_drafts"))
 
+## consolidate（T-DM2-05；契约 §3 只读治理入口）：L3 容量检查与清理（达 90% 触发，
+## 移除权重低于阈值条目）；巩固不重复写（FR-L3-02：Fact 巩固已在提交时完成）
 pub fn consolidate(ms: MemorySystem) -> Result[Int, MemoryError]:
-    return Err(not_implemented("consolidate"))
+    return gov_cleanup_l3(ms.semantic)
 
+## decay（T-DM2-05；FR-G-01）：L2/L3 半衰期衰减一轮（L1 不衰减；Exp/L4 随 DM3 接线），
+## 返回改写条数；now < 0 违规按拒绝日志口径计数
 pub fn decay(ms: MemorySystem, now: Int) -> Result[Int, MemoryError]:
-    return Err(not_implemented("decay"))
+    if now < 0:
+        return Err(reject_invalid(ms, "decay", "", "invalid_source", "now must be >= 0"))
+    return gov_decay_all(ms.episodic, ms.semantic, now)
 
 pub fn clear_user(ms: MemorySystem, user_id: String) -> Result[Unit, MemoryError]:
     return Err(not_implemented("clear_user"))
 
+## conflict_history（T-DM2-03；契约 §3 只读接口）：同键冲突历史按时间序完整可查；
+## 未注册用户返回空表；user_id 长度违规按拒绝日志口径计数
 pub fn conflict_history(ms: MemorySystem, user_id: String, subject: String, predicate: String) -> Result[List[Fact], MemoryError]:
-    return Err(not_implemented("conflict_history"))
+    if not valid_user_id(user_id):
+        return Err(reject_invalid(ms, "conflict_history", user_id, "invalid_source", "user_id length must be 1..=256"))
+    return sem_conflict_history(ms.semantic, ms.episodic.table, user_id, subject, predicate)
 
 pub fn trace(ms: MemorySystem, user_id: String, id: MemoryId) -> Result[TraceResult, MemoryError]:
     return Err(not_implemented("trace"))
@@ -642,8 +777,13 @@ pub fn rollback(ms: MemorySystem, user_id: String, id: MemoryId, version: Int) -
 pub fn rollback_experience(ms: MemorySystem, user_id: String, id: MemoryId, version: Int) -> Result[Unit, MemoryError]:
     return Err(not_implemented("rollback_experience"))
 
+## query_cold_archive（T-DM2-04；契约 §3 只读接口）：冷归档显式查询（不进常规召回）
 pub fn query_cold_archive(ms: MemorySystem, user_id: String, since_ms: Int, limit: Int) -> Result[List[Episode], MemoryError]:
-    return Err(not_implemented("query_cold_archive"))
+    if not valid_user_id(user_id):
+        return Err(reject_invalid(ms, "query_cold_archive", user_id, "invalid_source", "user_id length must be 1..=256"))
+    if limit < 1 or limit > 1000:
+        return Err(reject_invalid(ms, "query_cold_archive", user_id, "invalid_source", "limit must be 1..=1000"))
+    return ep_cold_archive(ms.episodic, user_id, since_ms, limit)
 
 pub fn distill_experience(ms: MemorySystem, trace: TaskTrace, draft: ExperienceDraft) -> Result[Option[Experience], MemoryError]:
     return Err(not_implemented("distill_experience"))
@@ -862,7 +1002,8 @@ fn expect_ms(cfg: MemorySystemConfig, e: Embedder) -> MemorySystem:
         case Err(_) => assert(false)
     let dummy_meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: dim(e), calibration: 0.0, max_seq: 0)
     let dummy_ep = EpisodicLog(ns_path: "", seg_path: "", meta: dummy_meta, table: {}, episodes: [], vectors: [], next_ref: 0, next_seq: 0, last_now: 0)
-    return MemorySystem(config: cfg, ns_path: "", seg_path: "", embedder: e, episodic: dummy_ep, sessions: empty_sessions(), receipts: [], next_token: 0, writes_since_checkpoint: 0, last_checkpoint_ms: 0, checkpoint_count: 0, rejected_count: 0, reject_log_count: 0, queue_depth: 0, clock_override: None)
+    let dummy_sem = SemanticStore(seg_path: "", meta: dummy_meta, facts: [], next_seq: 0)
+    return MemorySystem(config: cfg, ns_path: "", seg_path: "", embedder: e, episodic: dummy_ep, index: index_new(), semantic: dummy_sem, sessions: empty_sessions(), receipts: [], next_token: 0, writes_since_checkpoint: 0, last_checkpoint_ms: 0, checkpoint_count: 0, last_governance_ms: 0, governance_count: 0, rejected_count: 0, reject_log_count: 0, queue_depth: 0, clock_override: None)
 
 fn expect_hits(r: Result[List[RetrievalHit], MemoryError]) -> List[RetrievalHit]:
     match r:
@@ -1215,3 +1356,378 @@ fn test_ms_new_config_validation():
     match expect_ms_err(MemorySystemConfig(data_dir: dir, max_memory_mb: 64, enable_rtr: true, enable_distillation: true, event_queue_capacity: 4), e128):
         case InvalidQuery(_) => assert(true)
         case _ => assert(false)
+
+## ── T-DM2-01 倒排索引接线测试 ────────────────────────────────────────
+
+fn postings_equal(a: InvertedIndex, b: InvertedIndex) -> Bool:
+    if a.postings.size() != b.postings.size():
+        return false
+    for (k, v) in a.postings.items():
+        match b.postings.get(k):
+            case Some(v2):
+                if v.len() != v2.len():
+                    return false
+                for i in 0..v.len():
+                    if v[i].prefix != v2[i].prefix or v[i].layer != v2[i].layer or v[i].seq != v2[i].seq:
+                        return false
+            case None() => return false
+    return true
+
+fn test_index_increment_and_restart_rebuild():
+    # T-DM2-01 验收：commit_turn 增量入索引 + 重启从段文件重建（全量一致性）
+    let dir = "/tmp/engram_dm2_t201_restart"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 10000)
+    let q1 = RetrievalQuery(text: "部署方案", embedding: embed(e, "部署方案"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    assert_eq(expect_hits(recall(ms, q1)).len(), 0)
+    let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, 1000, "部署方案", "使用 Docker 容器", [last_token(ms)], [])))
+    # 第二轮提交需先以同文召回取得凭据（嵌入与凭据一致校验）
+    let q2 = RetrievalQuery(text: "数据库索引", embedding: embed(e, "数据库索引"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let _ = expect_hits(recall(ms, q2))
+    let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, 2000, "数据库索引", "B+ 树结构", [last_token(ms)], [])))
+    # 增量索引：4 条 Episode（双轮写入）全部入索引；粗筛候选可查
+    assert_eq(ms.episodic.episodes.len(), 4)
+    assert_eq(ms.index.docs.size(), 4)
+    assert_eq(index_lookup(ms.index, "Docker").len(), 1)
+    assert_eq(index_lookup(ms.index, "部署方案").len(), 1)
+    assert_eq(index_lookup(ms.index, "数据库").len(), 1)
+    # 重启：内存全清 → ep_open 段文件恢复 + 索引全量重建
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.episodic.episodes.len(), 4)
+    assert_eq(ms2.index.docs.size(), 4)
+    # 全量一致性：逐 token 候选与增量维护索引完全一致
+    assert(postings_equal(ms.index, ms2.index))
+    assert_eq(index_lookup(ms2.index, "Docker").len(), 1)
+    assert_eq(index_lookup(ms2.index, "部署方案").len(), 1)
+    # 重建后召回与重启前一致（粗筛候选并入不改变命中集）
+    ms_set_clock(ms2, 10000)
+    let h1 = expect_hits(recall(ms, q1))
+    let h2 = expect_hits(recall(ms2, q1))
+    assert_eq(h1.len(), h2.len())
+    for i in 0..h1.len():
+        assert_eq(h1[i].id.seq, h2[i].id.seq)
+        assert_eq(h1[i].score, h2[i].score)
+
+fn test_index_coarse_candidates_do_not_restrict_recall():
+    # 并集语义回归锁：粗筛候选（token 覆盖）不裁剪余弦匹配——桶碰撞下无共享 token
+    # 仍可命中（placeholder-v1 噪声），全量精排补全保证结果与纯全量扫描一致
+    let dir = "/tmp/engram_dm2_t201_union"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 10000)
+    # 经 commit_turn 写入（走索引增量路径）：三轮六条 Episode
+    let texts = ["部署方案", "数据库索引", "网络超时"]
+    let replies = ["使用 Docker 容器", "B+ 树结构", "指数退避重试"]
+    for i in 0..3:
+        let t = texts[i]
+        let qt = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+        let _ = expect_hits(recall(ms, qt))
+        let now = (i + 1) * 1000
+        let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, now, t, replies[i], [last_token(ms)], [])))
+    assert_eq(ms.episodic.episodes.len(), 6)
+    assert_eq(ms.index.docs.size(), 6)
+    let text = "部署方案"
+    let q = RetrievalQuery(text: text, embedding: embed(e, text), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let with_index = expect_hits(recall(ms, q))
+    # 清空索引（模拟索引损坏）后全量路径兜底：结果必须一致
+    ms.index = index_new()
+    let without_index = expect_hits(recall(ms, q))
+    assert_eq(with_index.len(), without_index.len())
+    for i in 0..with_index.len():
+        assert_eq(with_index[i].id.seq, without_index[i].id.seq)
+        assert_eq(with_index[i].score, without_index[i].score)
+    assert_eq(with_index.len(), 6)
+
+## ── T-DM2-02 FactDraft 校验与巩固 ────────────────────────────────────
+
+fn fdraft(user: String, s: String, p: String, o: String, conf: Float, crit: Bool, e: Embedder, eps: List[MemoryId]) -> FactDraft:
+    return FactDraft(user_id: user, subject: s, predicate: p, object: o, embedding: embed(e, s + p + o), confidence: conf, critical: crit, source_episodes: eps)
+
+## 三轮 commit_turn（时刻 0 / 1h / 2h）→ 6 条 Episode；返回 ms（索引/语义均已接线）
+fn seed_three_turns(ms: MemorySystem, e: Embedder) -> Bool:
+    let qs = ["问题部署", "问题存储", "问题重试"]
+    let rs = ["回答缓存", "回答分片", "回答退避"]
+    for i in 0..3:
+        let t = qs[i]
+        let qt = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+        let _ = expect_hits(recall(ms, qt))
+        let now = i * 3600000
+        let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, now, t, rs[i], [last_token(ms)], [])))
+    return true
+
+fn test_tc02_fact_consolidation_via_ms():
+    # TC-02：3 事件跨 2h 草稿提交 → Fact 数 +1；重启恢复 + grounded_keys 回填
+    let dir = "/tmp/engram_dm2_t202_tc02"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    assert_eq(ms.episodic.episodes.len(), 6)
+    # 空草稿批 = Ok(0) 无操作
+    assert_eq(expect_int(submit_fact_drafts(ms, [])), 0)
+    # 证据 = User 轮 3 条（seq 0/2/4，时刻 0/1h/2h）
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let d = fdraft("alice", "Redis", "用于", "缓存", 0.9, false, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [d])), 1)
+    assert_eq(ms.semantic.facts.len(), 1)
+    assert_eq(ms.semantic.facts[0].confidence, 0.9)
+    assert_eq(ms.semantic.facts[0].created_at, 7200000)
+    # 证据 episode 的 grounded_keys 已回填
+    assert_eq(ms.episodic.episodes[0].grounded_keys.len(), 1)
+    # 重启：facts 段恢复 + grounded_keys 从 facts 回填 + 索引重建
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.semantic.facts.len(), 1)
+    assert_eq(ms2.semantic.facts[0].subject, "Redis")
+    assert_eq(ms2.semantic.facts[0].object, "缓存")
+    assert_eq(ms2.semantic.facts[0].source_episodes.len(), 3)
+    assert_eq(ms2.episodic.episodes[0].grounded_keys.len(), 1)
+    let gk0 = ms2.episodic.episodes[0].grounded_keys
+    assert_eq(gk0[0].0, "Redis")
+
+fn test_tc31_drafts_only_growth():
+    # TC-31（DM2 范围）：仅 FactDraft 提交驱动 Fact 增长（无 NLP 路径），双键均入库
+    let dir = "/tmp/engram_dm2_t202_tc31"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let d1 = fdraft("alice", "Redis", "用于", "缓存", 0.6, false, e, eps)
+    let d2 = fdraft("alice", "Redis", "部署于", "华东", 0.7, true, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [d1, d2])), 2)
+    assert_eq(ms.semantic.facts.len(), 2)
+    assert(ms.semantic.facts[1].critical)
+    # 未达巩固阈值（<3 事件）的草稿不落库
+    let d3 = fdraft("alice", "Nginx", "用于", "网关", 0.8, false, e, [MemoryId(prefix: 0, layer: 2, seq: 0)])
+    assert_eq(expect_int(submit_fact_drafts(ms, [d3])), 0)
+    assert_eq(ms.semantic.facts.len(), 2)
+
+fn expect_err_int(r: Result[Int, MemoryError]) -> MemoryError:
+    match r:
+        case Ok(_) => assert(false)
+        case Err(e) => return e
+    return MemoryError.Storage("unreachable")
+
+fn test_tc41_merge_and_same_event_conflict_via_ms():
+    # TC-41：重复提交合并不增数（confidence max、证据增长）；同键异值同事件拒绝零副作用
+    let dir = "/tmp/engram_dm2_t202_tc41"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let d1 = fdraft("alice", "Redis", "用于", "缓存", 0.6, false, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [d1])), 1)
+    # 第四轮 commit（Assistant 回答补充证据）
+    let qt4 = RetrievalQuery(text: "补充部署", embedding: embed(e, "补充部署"), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let _ = expect_hits(recall(ms, qt4))
+    let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, 7200000, "补充部署", "回答集群", [last_token(ms)], [])))
+    # 重复提交同键同客体：合并（证据并集 4、confidence max、critical 或），Fact 数不变
+    let d2 = fdraft("alice", "Redis", "用于", "缓存", 0.9, true, e, [MemoryId(prefix: 0, layer: 2, seq: 5)])
+    assert_eq(expect_int(submit_fact_drafts(ms, [d2])), 0)
+    assert_eq(ms.semantic.facts.len(), 1)
+    assert_eq(ms.semantic.facts[0].confidence, 0.9)
+    assert_eq(ms.semantic.facts[0].source_episodes.len(), 4)
+    assert(ms.semantic.facts[0].critical)
+    # 同键异值同事件（共享 ep0 证据）→ 拒绝，reject_log_count +1，零副作用
+    let before = ms.reject_log_count
+    let d3 = fdraft("alice", "Redis", "用于", "消息队列", 0.95, false, e, [MemoryId(prefix: 0, layer: 2, seq: 0)])
+    match expect_err_int(submit_fact_drafts(ms, [d3])):
+        case InvalidQuery(_) => assert(true)
+        case _ => assert(false)
+    assert_eq(ms.reject_log_count, before + 1)
+    assert_eq(ms.semantic.facts.len(), 1)
+    assert_eq(ms.semantic.facts[0].object, "缓存")
+
+fn test_tc32_cross_user_draft_rejected():
+    # TC-32（DM2 范围）：引用他人 Episode 的草稿被拒（cross_user）且条目数 +0
+    let dir = "/tmp/engram_dm2_t202_tc32"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let d = fdraft("bob", "Redis", "用于", "缓存", 0.9, false, e, eps)
+    match expect_err_int(submit_fact_drafts(ms, [d])):
+        case InvalidQuery(_) => assert(true)
+        case _ => assert(false)
+    assert_eq(ms.semantic.facts.len(), 0)
+    assert_eq(ms.reject_log_count, 1)
+
+fn test_tc03_conflict_via_ms():
+    # TC-03（门面口径）：同键异值异事件走消解（低置信度挑战者保留），
+    # conflict_history 长度 == 2 且按时间序；生效事实 = 高置信度者；user_id 违规计数
+    let dir = "/tmp/engram_dm2_t203_tc03"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    # 证据集 A = User 轮（seq 0/2/4）、B = Assistant 轮（seq 1/3/5），互不相交，各跨 2h
+    let epsA: List[MemoryId] = []
+    epsA.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    epsA.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    epsA.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let epsB: List[MemoryId] = []
+    epsB.push(MemoryId(prefix: 0, layer: 2, seq: 1))
+    epsB.push(MemoryId(prefix: 0, layer: 2, seq: 3))
+    epsB.push(MemoryId(prefix: 0, layer: 2, seq: 5))
+    let dA = fdraft("alice", "Redis", "用于", "缓存", 0.9, false, e, epsA)
+    assert_eq(expect_int(submit_fact_drafts(ms, [dA])), 1)
+    let dB = fdraft("alice", "Redis", "用于", "消息队列", 0.7, false, e, epsB)
+    assert_eq(expect_int(submit_fact_drafts(ms, [dB])), 1)
+    assert_eq(ms.semantic.facts.len(), 2)
+    # 生效事实 = 高置信度者（缓存 0.9）
+    match sem_conflict_champion(ms.semantic.facts, 0, "Redis", "用于"):
+        case Some(c):
+            assert_eq(c.object, "缓存")
+        case None():
+            assert(false)
+    # 门面 conflict_history：两 fact created_at 均 7200000（证据同刻）→ 平局按 seq 升序
+    match conflict_history(ms, "alice", "Redis", "用于"):
+        case Ok(h):
+            assert_eq(h.len(), 2)
+            assert_eq(h[0].object, "缓存")
+            assert_eq(h[1].object, "消息队列")
+        case Err(_):
+            assert(false)
+    # user_id 长度违规 → InvalidQuery + 拒绝日志计数
+    match conflict_history(ms, "", "Redis", "用于"):
+        case Err(_):
+            assert(true)
+        case Ok(_):
+            assert(false)
+    assert_eq(ms.reject_log_count, 1)
+
+fn test_tc27_cold_via_ms():
+    # TC-27（门面口径）：engine commit_turn 自动轮转 → 归档事件不进常规召回候选；
+    # query_cold_archive 显式可查；被移出事件同步出倒排索引（粗筛候选无归档 id）
+    let dir = "/tmp/engram_dm2_t204_tc27"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    ep_set_caps(ms.episodic, 10, 100)
+    # 5 轮 commit（时刻 0..4h）→ 10 条 Episode；第 5 轮触发单会话轮转（最旧 1 条归档）
+    for i in 0..5:
+        let t = "轮转问题{i}"
+        let qt = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+        let _ = expect_hits(recall(ms, qt))
+        let r = "轮转回答{i}"
+        let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, i * 3600000, t, r, [last_token(ms)], [])))
+    assert_eq(ms.episodic.episodes.len(), 9)
+    assert_eq(ms.episodic.archived.len(), 1)
+    # 归档事件 = 第 1 轮 User 条目（seq 0，created_at 0 平局按 seq 升序）
+    assert_eq(ms.episodic.archived[0].id.seq, 0)
+    # query_cold_archive 门面：显式可查
+    match query_cold_archive(ms, "alice", 0, 100):
+        case Ok(xs):
+            assert_eq(xs.len(), 1)
+            assert_eq(xs[0].id.seq, 0)
+        case Err(_) => assert(false)
+    # limit 违规 → InvalidQuery + 拒绝日志计数
+    let before = ms.reject_log_count
+    match query_cold_archive(ms, "alice", 0, 0):
+        case Err(_) => assert(true)
+        case Ok(_) => assert(false)
+    assert_eq(ms.reject_log_count, before + 1)
+    # 常规召回候选不含归档 id（全量精排扫描 ms.episodic.episodes，归档已剔除）
+    let qr = RetrievalQuery(text: "轮转问题", embedding: embed(e, "轮转问题"), user_id: "alice", session_id: Some(1), top_k: 50, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let hits = expect_hits(recall(ms, qr))
+    for h in hits:
+        if h.id.layer == 2 and h.id.seq == 0:
+            assert(false)
+    # 倒排索引出索引：粗筛候选无归档 id
+    let cands = index_lookup(ms.index, "轮转问题")
+    for c in cands:
+        if c.seq == 0:
+            assert(false)
+
+fn test_tc35_governance_timers():
+    # TC-35：治理周期（10 分钟档）mono_ms 差值轮询实测——时钟注入加速，
+    # 空闲滴答触发治理与 checkpoint 执行计数 ≥1（服务器档两形态之一）
+    let dir = "/tmp/engram_dm2_t205_tc35"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000000)
+    ms_reset_timers(ms)
+    let q = Channel[MemoryRequest](ms.config.event_queue_capacity)
+    ms_set_clock(ms, 1004999)
+    ms_loop_once(ms, q)
+    assert_eq(ms.checkpoint_count, 0)
+    assert_eq(ms.governance_count, 0)
+    ms_set_clock(ms, 1005000)
+    ms_loop_once(ms, q)
+    assert_eq(ms.checkpoint_count, 1)   # 空闲 5s 档
+    assert_eq(ms.governance_count, 0)
+    ms_set_clock(ms, 1600000)
+    ms_loop_once(ms, q)
+    assert_eq(ms.governance_count, 1)   # 空闲 10 分钟档
+    assert_eq(ms.checkpoint_count, 2)
+
+fn test_gov_decay_and_consolidate_via_ms():
+    # decay 门面：L2+L3 全部改写、L1 不衰减（FR-G-01）；now<0 违规计数；
+    # consolidate 门面：L3 90% 容量清理（FR-L3-04）
+    let dir = "/tmp/engram_dm2_t205_gov"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let d = fdraft("alice", "Redis", "用于", "缓存", 0.9, false, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [d])), 1)
+    # L1 基线：条目数快照（governance 不触碰 working）
+    let wm = ms_session(ms, "alice", 1)
+    let n1 = wm_entry_count(wm)
+    # decay(7200000 + 300 天)：L2 6 条（last_access ≤ 2h，Δt ≈ 300 天 ≫ 7 天档）
+    # + L3 1 条（last_access 7200000，Δt = 300 天 = 10τ）全部改写
+    let now2 = 7200000 + 300 * 86400000
+    match decay(ms, now2):
+        case Ok(n) => assert_eq(n, 7)
+        case Err(_) => assert(false)
+    assert_eq(wm_entry_count(wm), n1)   # L1 不衰减
+    let ep0 = ms.episodic.episodes[0]
+    assert(ep0.weight < 0.0001)         # exp(-42.86) ≈ 2.3e-19
+    let f0 = ms.semantic.facts[0]
+    assert(f0.weight < 0.1)             # exp(-10) ≈ 4.5e-5
+    # now < 0 → InvalidQuery + 拒绝日志计数
+    let before = ms.reject_log_count
+    match decay(ms, -1):
+        case Err(_) => assert(true)
+        case Ok(_) => assert(false)
+    assert_eq(ms.reject_log_count, before + 1)
+    # consolidate：capacity 1 → 触发线 0，facts 1 ≥ 0；fact weight < 0.1 → 移除
+    sem_set_capacity(ms.semantic, 1)
+    match consolidate(ms):
+        case Ok(removed) => assert_eq(removed, 1)
+        case Err(_) => assert(false)
+    assert_eq(ms.semantic.facts.len(), 0)
+    # 未达触发线零副作用（capacity 100 → 触发线 90 > 0）
+    sem_set_capacity(ms.semantic, 100)
+    match consolidate(ms):
+        case Ok(removed) => assert_eq(removed, 0)
+        case Err(_) => assert(false)

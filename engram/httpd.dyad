@@ -451,13 +451,10 @@ fn test_http_endpoint_error_mapping():
                         case BadRequest() => assert(true)
                         case _ => assert(false)
                 case Ok(_) => assert(false)
-            # 未实现门面 → 400（可判定错误，不静默成功）
+            # submit_fact_drafts 已实现（T-DM2-02）：空草稿批 = 空操作成功
             match http_submit_facts(st, "tok-alice"):
-                case Err(e):
-                    match e.code:
-                        case BadRequest() => assert(true)
-                        case _ => assert(false)
-                case Ok(_) => assert(false)
+                case Ok(ok) => assert(ok)
+                case Err(_) => assert(false)
             # end_session 幂等成功 → Ok(true)
             match http_end_session(st, EndSessionBody(user_id: "alice", session_id: 1), "tok-alice"):
                 case Ok(ok) => assert(ok)
@@ -478,13 +475,10 @@ fn test_http_admin_governance_403():
                         case Forbidden() => assert(true)
                         case _ => assert(false)
                 case Ok(_) => assert(false)
-            # admin 令牌通过鉴权 → DM1 未实现门面回 400
+            # admin 令牌通过鉴权 → 治理门面 T-DM2-05 起可用：Ok（L3 容量清理，空库 0 删除）
             match http_consolidate(st, "admin-secret"):
-                case Err(e):
-                    match e.code:
-                        case BadRequest() => assert(true)
-                        case _ => assert(false)
-                case Ok(_) => assert(false)
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
             # embedder:status：非 admin → 403；admin → 真实报告（Idle）
             match http_embedder_status(st, "tok-alice"):
                 case Err(e):

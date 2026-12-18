@@ -1,1 +1,267 @@
-# index — 倒排索引（DM1/DM2 精确 Top-K 替代 LSH），T-DM2-01 填充；仅依赖 api，不产错误（索引不落盘，损坏即重建）
+# T-DM2-01：倒排索引（衍生需求 §2.5；架构设计 §2 index）。
+# 原文分词规则原样保留：中文 bi-gram（单字兜底）/英文数字连续块，标点/空白分隔。
+# 形态偏差（键形态）：token 键 = 类型前缀 + 数值（"b:46004" bi-gram 码点和 /
+# "c:20013" 单字兜底 / "w:294" 英文数字块码点和）——Dyad 无 str.chr 与子串切片，
+# 无法由码点构造 token 文本；数值键与 embedder token 数值化同源（粗筛与占位嵌入器
+# 语义一致），类型前缀消除跨类碰撞（单字 vs bigram/词块码点和可能相等）。
+# 依赖白名单（架构设计 §2）：index 仅依赖 api，不产错误（索引不落盘，损坏即重建）。
+## index — 倒排索引（DM1/DM2 精确 Top-K 替代 LSH；粗筛候选并入全量余弦精排）
+use api.{MemoryId, Episode, Role}
+
+## 倒排索引状态：postings = token 键 → 记忆 ID 列表（追加序 = 入库序）；
+## docs = 文档键 → token 键列表（幂等去重 + 删除/轮转反查 T-DM2-04 复用）
+pub struct InvertedIndex:
+    postings: Map[String, List[MemoryId]]
+    docs: Map[String, List[String]]
+
+## 文档身份键（MemoryId → String；Map 仅字符串键）
+pub fn index_id_key(x: MemoryId) -> String:
+    return "{x.prefix}:{x.layer}:{x.seq}"
+
+pub fn index_new() -> InvertedIndex:
+    return InvertedIndex(postings: {}, docs: {})
+
+## 码点分类：与 embedder 同规则（CJK 基本区 + 扩展A；A-Za-z0-9 词块）。
+## 本地副本：依赖白名单 index 仅 api，不引 embedder（is_cjk pub 亦不跨用）
+fn idx_is_cjk(cp: Int) -> Bool:
+    return (cp >= 19968 and cp <= 40959) or (cp >= 13312 and cp <= 19903)
+
+fn idx_is_word(cp: Int) -> Bool:
+    return (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or (cp >= 48 and cp <= 57)
+
+## 分词（原文规则）：中文相邻二元组 bi-gram、单字兜底；英文/数字连续块一个 token；
+## 标点/空白为分隔符。返回 token 键列表（b:和 / c:码点 / w:和）。
+fn index_tokens(text: String) -> List[String]:
+    let cps = text.codepoints()
+    let mut keys: List[String] = []
+    let mut run = 0
+    let n = cps.len()
+    let mut i = 0
+    while i < n:
+        let cp = cps[i]
+        if idx_is_cjk(cp):
+            if run > 0:
+                keys.push("w:{run}")
+                run = 0
+            if i + 1 < n:
+                let nx = cps[i + 1]
+                if idx_is_cjk(nx):
+                    keys.push("b:{cp + nx}")
+                    i = i + 2
+                else:
+                    keys.push("c:{cp}")
+                    i = i + 1
+            else:
+                keys.push("c:{cp}")
+                i = i + 1
+        else if idx_is_word(cp):
+            run = run + cp
+            i = i + 1
+        else:
+            if run > 0:
+                keys.push("w:{run}")
+                run = 0
+            i = i + 1
+    if run > 0:
+        keys.push("w:{run}")
+    return keys
+
+## 入索引（幂等：同文档键已存在 → false 零副作用）；同文档重复 token 去重
+## （"天天" → 同一 bi-gram 键两次，postings 不重复记文档）；ID 拷贝入列（引用隔离）
+pub fn index_add(idx: InvertedIndex, id: MemoryId, text: String) -> Bool:
+    let idk = index_id_key(id)
+    match idx.docs.get(idk):
+        case Some(_) => return false
+        case None() => assert(true)
+    let keys = index_tokens(text)
+    let mut uniq: List[String] = []
+    for k in keys:
+        let mut seen = false
+        for u in uniq:
+            if u == k:
+                seen = true
+        if not seen:
+            uniq.push(k)
+    let _ = idx.docs.insert(idk, uniq)
+    for k in uniq:
+        let mut lst: List[MemoryId] = []
+        match idx.postings.get(k):
+            case Some(l):
+                lst = l
+            case None() => assert(true)
+        # get 返回值引用语义未对 List 值背书：remove+insert 落盘式更新（两态皆正确）
+        let _ = idx.postings.remove(k)
+        lst.push(MemoryId(prefix: id.prefix, layer: id.layer, seq: id.seq))
+        let _ = idx.postings.insert(k, lst)
+    return true
+
+## 查询（粗筛候选生成）：按查询 token 序遍历 postings，文档键去重；
+## 候选序 = token 序 × 入库序（确定性，INV-10）
+pub fn index_lookup(idx: InvertedIndex, text: String) -> List[MemoryId]:
+    let mut out: List[MemoryId] = []
+    let seen: Map[String, Bool] = {}
+    for k in index_tokens(text):
+        match idx.postings.get(k):
+            case Some(lst):
+                for id in lst:
+                    let idk = index_id_key(id)
+                    match seen.get(idk):
+                        case Some(_) => assert(true)
+                        case None():
+                            let _ = seen.insert(idk, true)
+                            out.push(MemoryId(prefix: id.prefix, layer: id.layer, seq: id.seq))
+            case None() => assert(true)
+    return out
+
+## 出索引（轮转/冷归档删除语义，T-DM2-04）：docs 反查文档 token 键 → postings 逐键
+## 摘除该文档 → 删除 docs 条目；未入库 → false 零副作用。postings 走 remove+insert
+## 落盘式更新（List 值引用语义未背书，同 index_add 口径）
+pub fn index_remove(idx: InvertedIndex, id: MemoryId) -> Bool:
+    let idk = index_id_key(id)
+    match idx.docs.get(idk):
+        case Some(keys):
+            for k in keys:
+                match idx.postings.get(k):
+                    case Some(l):
+                        let mut kept: List[MemoryId] = []
+                        for x in l:
+                            if x.prefix == id.prefix and x.layer == id.layer and x.seq == id.seq:
+                                assert(true)   # 摘除目标（可能出现在多个 token 键，各键各摘一次）
+                            else:
+                                kept.push(x)
+                        let _ = idx.postings.remove(k)
+                        let _ = idx.postings.insert(k, kept)
+                    case None() => assert(true)
+            let _ = idx.docs.remove(idk)
+            return true
+        case None() => return false
+
+## 全量重建（索引不落盘，重启从段文件恢复的 episodes 重建——验收：全量一致性）
+pub fn index_rebuild(episodes: List[Episode]) -> InvertedIndex:
+    let idx = index_new()
+    for ep in episodes:
+        let _ = index_add(idx, ep.id, ep.content)
+    return idx
+
+## ── 测试 ─────────────────────────────────────────────────────────────
+
+fn mid(p: Int, l: Int, s: Int) -> MemoryId:
+    return MemoryId(prefix: p, layer: l, seq: s)
+
+fn test_index_tokens_rules():
+    # 中文 bi-gram："中文" → 中(20013)+文(25991)=46004；三字 → bigram + 单字兜底
+    assert_eq(index_tokens("中文"), ["b:46004"])
+    assert_eq(index_tokens("中文字"), ["b:46004", "c:23383"])
+    # 英文连续块一个 token（码点和）；数字并入词块
+    assert_eq(index_tokens("abc"), ["w:294"])
+    assert_eq(index_tokens("a1"), ["w:146"])
+    # 混合：词块 + 标点分隔 + CJK bi-gram
+    assert_eq(index_tokens("a1 你好！"), ["w:146", "b:43229"])
+    # 纯标点/空 → 无 token
+    assert_eq(index_tokens("！？。"), [])
+    assert_eq(index_tokens(""), [])
+
+fn test_index_add_lookup_roundtrip():
+    # 入库 → 查询往返：中文/英文/混合；重复入索引幂等
+    let idx = index_new()
+    assert(index_add(idx, mid(0, 2, 0), "部署 Docker 服务"))
+    assert(index_add(idx, mid(0, 2, 1), "数据库索引 B+ 树"))
+    assert_eq(idx.docs.size(), 2)
+    # 中文 bi-gram 命中
+    assert_eq(index_lookup(idx, "部署"), [mid(0, 2, 0)])
+    assert_eq(index_lookup(idx, "服务"), [mid(0, 2, 0)])
+    assert_eq(index_lookup(idx, "数据库"), [mid(0, 2, 1)])
+    # 英文块命中
+    assert_eq(index_lookup(idx, "Docker"), [mid(0, 2, 0)])
+    # 混合查询：token 序决定候选序（"部署" 先于 "数据库"）
+    assert_eq(index_lookup(idx, "部署 数据库"), [mid(0, 2, 0), mid(0, 2, 1)])
+    # 无命中：无共享 token → 空候选
+    assert_eq(index_lookup(idx, "网络超时"), [])
+    # 纯标点查询 → 无 token → 空
+    assert_eq(index_lookup(idx, "！？"), [])
+    # 幂等：同 id 再入 → false，postings 无重复
+    assert(not index_add(idx, mid(0, 2, 0), "部署 Docker 服务"))
+    assert_eq(index_lookup(idx, "部署"), [mid(0, 2, 0)])
+    # 同 id 不同文本再入：同样拒绝（文档键幂等，防止 postings 重复）
+    assert(not index_add(idx, mid(0, 2, 0), "另外的文本"))
+
+fn make_ep(p: Int, s: Int, content: String) -> Episode:
+    return Episode(id: mid(p, 2, s), user_id: "alice", session_id: 1, role: Role.User(), content: content, created_at: 100, weight: 1.0, last_access: 100, access_count: 0, abstraction: 0.0, anchored: false, grounded_keys: [], embedding_ref: s)
+
+fn test_index_rebuild_matches_incremental():
+    # 全量重建 vs 增量入索引：逐 token 候选一致（重启一致性等价形态）
+    let incremental = index_new()
+    let _ = index_add(incremental, mid(0, 2, 0), "部署方案")
+    let _ = index_add(incremental, mid(0, 2, 1), "使用 Docker 容器")
+    let _ = index_add(incremental, mid(0, 2, 2), "部署方案与数据库索引")
+    let eps = [make_ep(0, 0, "部署方案"), make_ep(0, 1, "使用 Docker 容器"), make_ep(0, 2, "部署方案与数据库索引")]
+    let rebuilt = index_rebuild(eps)
+    assert_eq(rebuilt.docs.size(), 3)
+    assert_eq(incremental.postings.size(), rebuilt.postings.size())
+    for (k, v) in incremental.postings.items():
+        match rebuilt.postings.get(k):
+            case Some(v2):
+                assert_eq(v.len(), v2.len())
+                for i in 0..v.len():
+                    assert_eq(v[i].prefix, v2[i].prefix)
+                    assert_eq(v[i].seq, v2[i].seq)
+            case None() => assert(false)
+    # 反向：重建索引的键集与增量索引相同
+    for (k, _) in rebuilt.postings.items():
+        match incremental.postings.get(k):
+            case Some(_) => assert(true)
+            case None() => assert(false)
+    # 查询行为一致
+    assert_eq(index_lookup(rebuilt, "部署"), index_lookup(incremental, "部署"))
+    assert_eq(index_lookup(rebuilt, "Docker"), index_lookup(incremental, "Docker"))
+
+fn test_index_punctuation_and_empty():
+    # 标点/空白分隔语义：不产生 token、不粘连词块
+    let idx = index_new()
+    let _ = index_add(idx, mid(1, 2, 0), "真空！泵，压缩。机")
+    # 标点分隔后各自成单字/词块，跨标点无 bi-gram
+    assert_eq(index_lookup(idx, "真空"), [mid(1, 2, 0)])
+    assert_eq(index_lookup(idx, "压缩"), [mid(1, 2, 0)])
+    assert_eq(index_lookup(idx, "空泵"), [])
+    let idx2 = index_new()
+    assert_eq(index_lookup(idx2, "任意"), [])
+
+fn test_index_duplicate_token_dedup():
+    # 同文档重复 token（"天天" → 同 bi-gram 键两次）：postings 单条记录，不重复
+    let idx = index_new()
+    let _ = index_add(idx, mid(3, 2, 0), "天天 天天")
+    let c = index_lookup(idx, "天天")
+    assert_eq(c.len(), 1)
+    match idx.postings.get("b:45650"):
+        case Some(lst) => assert_eq(lst.len(), 1)
+        case None() => assert(false)
+    # 引用隔离：入列的是拷贝，外部改 episode id 字段不影响索引
+    let idx2 = index_new()
+    let ep = make_ep(3, 0, "隔离检查")
+    let _ = index_add(idx2, ep.id, ep.content)
+    ep.id.seq = 999
+    assert_eq(index_lookup(idx2, "隔离")[0].seq, 0)
+
+fn test_index_remove_and_readd():
+    # 出索引（T-DM2-04）：摘除后候选不再返回；其他文档不受影响；未入库返回 false；
+    # 摘除后可再入（docs 条目已删，幂等键可复用）
+    let idx = index_new()
+    let _ = index_add(idx, mid(0, 2, 0), "部署方案")
+    let _ = index_add(idx, mid(0, 2, 1), "部署数据库")
+    assert_eq(index_lookup(idx, "部署"), [mid(0, 2, 0), mid(0, 2, 1)])
+    # 未入库 id → false
+    assert(not index_remove(idx, mid(9, 2, 9)))
+    # 摘除 seq 0：两文档共享 token "部署"，postings 该键只剩 seq 1
+    assert(index_remove(idx, mid(0, 2, 0)))
+    assert_eq(index_lookup(idx, "部署"), [mid(0, 2, 1)])
+    assert_eq(index_lookup(idx, "方案"), [])
+    assert_eq(index_lookup(idx, "数据库"), [mid(0, 2, 1)])
+    assert_eq(idx.docs.size(), 1)
+    # 摘除后同 id 再入 → true（幂等键已释放）
+    assert(index_add(idx, mid(0, 2, 0), "部署方案"))
+    assert_eq(index_lookup(idx, "部署"), [mid(0, 2, 1), mid(0, 2, 0)])
+    # 摘除最后一个文档：postings 键留空列表（不删键，无害）
+    assert(index_remove(idx, mid(0, 2, 1)))
+    assert(index_remove(idx, mid(0, 2, 0)))
+    assert_eq(index_lookup(idx, "部署"), [])
+    assert_eq(idx.docs.size(), 0)

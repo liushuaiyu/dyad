@@ -17,6 +17,8 @@ use working.{WorkingEntry, WorkingMemory, builtin_token_counter, wm_new, wm_put,
 
 use episodic.{EpisodicLog, ep_open, ep_commit_turn, ep_query, ep_vector}
 
+use index.{InvertedIndex, index_new, index_add, index_lookup, index_rebuild, index_id_key}
+
 use api.{Context, Role}
 
 # 形态二入口纳入包编译与测试范围（T-DM1-11）：未导入的模块不会被 dyad check/test 加载。
@@ -120,7 +122,7 @@ fn test_episodic_wired_in():
     match new_placeholder(4):
         case Err(_) => assert(false)
         case Ok(e):
-            match ep_open("/tmp/engram_ep_wired/ns.jsonl", "/tmp/engram_ep_wired/ep.jsonl", e):
+            match ep_open("/tmp/engram_ep_wired/ns.jsonl", "/tmp/engram_ep_wired/ep.jsonl", "/tmp/engram_ep_wired/ep-cold.jsonl", e):
                 case Err(_) => assert(false)
                 case Ok(ep):
                     let ctx = Context(user_id: "gina", session_id: 1, now: 100, query_text: "接线冒烟", query_embedding: [0.1, 0.2, 0.3, 0.4], recall_tokens: [], consumed: [], reply_text: "冒烟回复", reply_embedding: [0.5, 0.6, 0.7, 0.8])
@@ -130,3 +132,17 @@ fn test_episodic_wired_in():
                     match ep_query(ep, EpisodeFilter(user_id: "gina", session_id: None, from_ms: None, to_ms: None, role: None, limit: 10)):
                         case Ok(xs) => assert_eq(xs.len(), 2)
                         case Err(_) => assert(false)
+
+fn test_index_wired_in():
+    # index 模块并入程序的可编译性冒烟（T-DM2-01）：入索引 + 粗筛候选查询可用
+    let idx = index_new()
+    let _ = index_add(idx, MemoryId(prefix: 2, layer: 3, seq: 1), "接线冒烟内容")
+    let _ = index_add(idx, MemoryId(prefix: 2, layer: 3, seq: 2), "smoke test content")
+    let c = index_lookup(idx, "冒烟")
+    assert_eq(c.len(), 1)
+    assert_eq(c[0].seq, 1)
+    let ce = index_lookup(idx, "smoke")
+    assert_eq(ce.len(), 1)
+    assert_eq(ce[0].seq, 2)
+    let rebuilt = index_rebuild([Episode(id: MemoryId(prefix: 2, layer: 3, seq: 1), user_id: "gina", session_id: 1, role: Role.User(), content: "接线冒烟内容", created_at: 1, weight: 1.0, last_access: 1, access_count: 0, abstraction: 0.0, anchored: false, grounded_keys: [], embedding_ref: 0)])
+    assert_eq(index_lookup(rebuilt, "冒烟").len(), 1)

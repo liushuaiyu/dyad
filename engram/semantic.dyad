@@ -1,1 +1,930 @@
-# semantic — L3 语义记忆（草稿校验/巩固/冲突消解），T-DM2-02 起填充；依赖 api/index/storage
+# T-DM2-02：FactDraft 校验与巩固（衍生需求 §3.3 FR-L3-01/02；架构设计 §3.4；契约 §3）。
+# 语义要点（V1.6）：
+#   ①巩固触发 = ≥3 事件且跨度 >1h（按 source_episodes 的 created_at），满足时在本次
+#     submit_fact_drafts 提交内写入；治理周期不重复写（consolidate 幂等，T-DM2-05 接线）。
+#   ②未达巩固阈值的草稿不落库、不报错（Ok 计数 0）——DM2 无 pending 草稿暂存形态（声明）。
+#   ③证据合并：同键同客体重复提交 → source_episodes 并集、confidence 取 max、critical 逻辑或；
+#     同键异值同事件（草稿与既有事实共享 source episode，或 episode 已 grounded 同键异客体）
+#     → 整批拒绝零副作用（同事件内矛盾是采集错误，不可消解）。
+#     同键异值异事件 → 冲突消解（T-DM2-03）：双方照常经巩固门限落库，生效事实按
+#     confidence 最高（平局取新 created_at）动态判定，被替换者不物理删除，
+#     同键全部版本经 conflict_history 按时间序可查。
+#   ④拒绝日志：semantic 自身 log.warn（契约 §2.5 四元组格式），engine 包装层对 Err 计数
+#     reject_log_count——semantic 依赖白名单不含 engine（防环），计数由包装层负责。
+#   ⑤事实更新持久化 = 墓碑 + 同 seq 重写（MemoryId 稳定；read_segment 返回含墓碑记录，
+#     sem_open 跳过 "_t" 行）；重启恢复 facts + 从 facts.source_episodes 回填 episode
+#     grounded_keys（grounded_keys 本身不持久化到 episode 记录）。
+#   ⑥事实 created_at = max(source_episodes.created_at)（确定性，不依赖时钟注入，INV-10）。
+## semantic — L3 语义记忆（架构设计 Dyad 版 §2）
+use api.{MemoryId, Fact, FactDraft, Episode, Role}
+
+use error.{MemoryError}
+
+use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, append_tombstone, read_segment, ns_ensure}
+
+## L3 状态：facts 内存态（重启从段恢复）；next_seq 段内续号；capacity 容量上限（T-DM2-05）
+pub struct SemanticStore:
+    seg_path: String
+    meta: SegmentMeta
+    facts: List[Fact]
+    next_seq: Int
+    capacity: Int   # FR-L3-04 默认 100,000；治理 90% 清理触发线（测试可覆盖）
+
+## ── 持久化编解码 ─────────────────────────────────────────────────────
+
+## emb_csv/src_csv 解析（与 episodic 同模式：逗号分隔，逐段解析）
+fn parse_vec(text: String) -> List[Float]:
+    let mut out: List[Float] = []
+    if text == "":
+        return out
+    for p in text.split(","):
+        match p.parse_float():
+            case Ok(x) => out.push(x)
+            case Err(_) => assert(false)
+    return out
+
+fn vec_csv(v: List[Float]) -> String:
+    let mut s = ""
+    let mut first = true
+    for x in v:
+        if first:
+            s = "{x}"
+            first = false
+        else:
+            s = s + ",{x}"
+    return s
+
+## source_episodes → "p:l:s,p:l:s"（Int 分段经 parse_float().to_int() 精确还原）
+fn src_csv(eps: List[MemoryId]) -> String:
+    let mut s = ""
+    let mut first = true
+    for e in eps:
+        if first:
+            s = "{e.prefix}:{e.layer}:{e.seq}"
+            first = false
+        else:
+            s = s + ",{e.prefix}:{e.layer}:{e.seq}"
+    return s
+
+fn parse_src(text: String) -> List[MemoryId]:
+    let mut out: List[MemoryId] = []
+    if text == "":
+        return out
+    for part in text.split(","):
+        let pieces = part.split(":")
+        let p = pieces[0].parse_float()
+        let l = pieces[1].parse_float()
+        let s = pieces[2].parse_float()
+        match p:
+            case Ok(pv):
+                match l:
+                    case Ok(lv):
+                        match s:
+                            case Ok(sv) => out.push(MemoryId(prefix: pv.to_int(), layer: lv.to_int(), seq: sv.to_int()))
+                            case Err(_) => assert(false)
+                    case Err(_) => assert(false)
+            case Err(_) => assert(false)
+    return out
+
+## Fact → 记录行 body（写入与墓碑重写共用；critical/anchored 以 0/1 Int 编码）。
+## 归属 = MemoryId.prefix（ns 表注册序号；Fact 无 user_id 字段，契约 §2.1）
+fn fact_record(f: Fact, prefix: Int) -> Result[Map[String, V], MemoryError]:
+    let sj = json.stringify(f.subject)
+    let pj = json.stringify(f.predicate)
+    let oj = json.stringify(f.object)
+    let ej = json.stringify(vec_csv(f.embedding))
+    let scj = json.stringify(src_csv(f.source_episodes))
+    let mut crit = 0
+    if f.critical:
+        crit = 1
+    let mut anch = 0
+    if f.anchored:
+        anch = 1
+    let p = prefix
+    let s = f.id.seq
+    let c = f.confidence
+    let a = f.abstraction
+    let w = f.weight
+    let t = f.created_at
+    let la = f.last_access
+    let ac = f.access_count
+    let cri = crit
+    let an = anch
+    match json.parse("{{\"prefix\": {p}, \"layer\": 3, \"seq\": {s}, \"subject\": {sj}, \"predicate\": {pj}, \"object\": {oj}, \"confidence\": {c}, \"critical\": {cri}, \"abstraction\": {a}, \"created_at\": {t}, \"last_access\": {la}, \"access_count\": {ac}, \"anchored\": {an}, \"weight\": {w}, \"emb_csv\": {ej}, \"src_csv\": {scj}}}"):
+        case Err(reason) => return Err(MemoryError.Storage("fact record build failed: {reason}"))
+        case Ok(rec) => return Ok(rec)
+
+## 打开/恢复 L3：段存在则恢复 facts，否则建段（段头指纹来自当前嵌入器）。
+## 两遍恢复（与 ep_open 同语义，T-DM2-05 修正）：append-only 下同 id 的墓碑行/
+## 同 seq 重写行可能并存，第一遍判定每个 id 的「最终状态」——最后一行为记录 →
+## 存活，最后一行为墓碑 → 已删除/清理；第二遍正向仅解析存活 id 的最终记录行，
+## 保持提交顺序。旧「正向解析 + 后记录胜出去重」不感知位于重写行之后的墓碑，
+## 被清理的衰减事实会复活（探针实测定位）；seq 只进不退：第一遍全行推进续号
+pub fn sem_open(seg_path: String, e_fingerprint_id: String, e_dim: Int, calibration: Float) -> Result[SemanticStore, MemoryError]:
+    let mut facts: List[Fact] = []
+    let mut next_seq = 0
+    if fs.exists(seg_path):
+        match read_segment(seg_path):
+            case Err(er) => return Err(er)
+            case Ok((meta, recs, _bad)):
+                let last_idx: Map[String, Int] = {}
+                let dead: Map[String, Bool] = {}
+                for j in 0..recs.len():
+                    let rec = recs[j]
+                    match rec.get("_t"):
+                        case Some(_):
+                            let tb = json.stringify(rec)
+                            let tp0 = json_int(tb, "prefix", -1)
+                            let ts0 = json_int(tb, "seq", -1)
+                            let _ = last_idx.insert("{tp0}:{ts0}", j)
+                            let _ = dead.insert("{tp0}:{ts0}", true)
+                            if ts0 >= next_seq:
+                                next_seq = ts0 + 1
+                        case None():
+                            let body0 = json.stringify(rec)
+                            let tp0 = json_int(body0, "prefix", 0)
+                            let ts0 = json_int(body0, "seq", 0)
+                            let _ = last_idx.insert("{tp0}:{ts0}", j)
+                            let _ = dead.insert("{tp0}:{ts0}", false)
+                            if ts0 >= next_seq:
+                                next_seq = ts0 + 1
+                for j in 0..recs.len():
+                    let rec = recs[j]
+                    match rec.get("_t"):
+                        case Some(_) => assert(true)
+                        case None():
+                            let body = json.stringify(rec)
+                            let tp = json_int(body, "prefix", 0)
+                            let ts = json_int(body, "seq", 0)
+                            let k = "{tp}:{ts}"
+                            match last_idx.get(k):
+                                case Some(li):
+                                    match dead.get(k):
+                                        case Some(d):
+                                            if li == j and not d:
+                                                let anchored = json_int(body, "anchored", 0) == 1
+                                                let critical = json_int(body, "critical", 0) == 1
+                                                facts.push(Fact(
+                                                    id: MemoryId(prefix: tp, layer: 3, seq: ts),
+                                                    subject: json_str(body, "subject", ""),
+                                                    predicate: json_str(body, "predicate", ""),
+                                                    object: json_str(body, "object", ""),
+                                                    confidence: json_float(body, "confidence", 0.0),
+                                                    embedding: parse_vec(json_str(body, "emb_csv", "")),
+                                                    critical: critical,
+                                                    abstraction: json_float(body, "abstraction", 0.0),
+                                                    source_episodes: parse_src(json_str(body, "src_csv", "")),
+                                                    created_at: json_int(body, "created_at", 0),
+                                                    last_access: json_int(body, "last_access", 0),
+                                                    access_count: json_int(body, "access_count", 0),
+                                                    anchored: anchored,
+                                                    weight: json_float(body, "weight", 1.0),
+                                                ))
+                                        case None() => assert(false)
+                                case None() => assert(false)
+    else:
+        match create_segment(seg_path, SegmentMeta(format: 1, embedder_id: e_fingerprint_id, embedder_dim: e_dim, calibration: calibration, max_seq: 0)):
+            case Ok(_) => assert(true)
+            case Err(er) => return Err(er)
+    return Ok(SemanticStore(seg_path: seg_path, meta: SegmentMeta(format: 1, embedder_id: e_fingerprint_id, embedder_dim: e_dim, calibration: calibration, max_seq: next_seq - 1), facts: facts, next_seq: next_seq, capacity: 100000))
+
+## 事实更新持久化（T-DM2-02 更新路径 + T-DM2-05 衰减改写共用）：墓碑旧行 + 同 seq 重写
+## （MemoryId 稳定）+ 尾 _meta 行刷新
+pub fn sem_persist_update(store: SemanticStore, f: Fact, prefix: Int) -> Result[Unit, MemoryError]:
+    match append_tombstone(store.seg_path, f.id):
+        case Err(er) => return Err(er)
+        case Ok(_):
+            match fact_record(f, prefix):
+                case Err(er) => return Err(er)
+                case Ok(rec):
+                    match append_record(store.seg_path, rec):
+                        case Err(er) => return Err(er)
+                        case Ok(_):
+                            return append_meta(store.seg_path, SegmentMeta(format: 1, embedder_id: store.meta.embedder_id, embedder_dim: store.meta.embedder_dim, calibration: store.meta.calibration, max_seq: store.next_seq - 1))
+
+## 容量上限覆盖（测试/调参入口；默认 100,000 由 sem_open 设定）
+pub fn sem_set_capacity(store: SemanticStore, capacity: Int):
+    store.capacity = capacity
+
+## L3 半衰期衰减改写（T-DM2-05）：逐 fact weight = decay_fn(weight, last_access, now, half_life_ms)，
+## 严格变小才改写（now <= last_access 时零副作用）；分片批 ≤ shard 条；衰减值随
+## last_access 单调确定（FR-G-01）。改写 = 内存先更新 + 持久化（墓碑 + 同 seq 重写）。
+## decay_fn 由 governance 传入（governance → semantic 单向依赖，纯函数不引环）
+pub fn sem_decay(store: SemanticStore, now: Int, half_life_ms: Int, shard: Int, decay_fn: fn(Float, Int, Int, Int) -> Float) -> Result[Int, MemoryError]:
+    let mut n = 0
+    let mut i = 0
+    while i < store.facts.len():
+        let batch_end = i + shard
+        while i < store.facts.len() and i < batch_end:
+            let f = store.facts[i]
+            let w2 = decay_fn(f.weight, f.last_access, now, half_life_ms)
+            if w2 < f.weight:
+                f.weight = w2
+                match sem_persist_update(store, f, f.id.prefix):
+                    case Err(er) => return Err(er)
+                    case Ok(_):
+                        n = n + 1
+            i = i + 1
+    return Ok(n)
+
+## L3 90% 容量清理（T-DM2-05；FR-L3-04）：facts ≥ 90% capacity 时移除 weight < min_weight
+## 的条目（物理删除 = 墓碑行，不归档）；单次移除 ≤ shard 条（余量下次治理继续）；
+## 未达触发线零副作用。删除后经 sem_open 墓碑跳过语义不复活
+pub fn sem_cleanup(store: SemanticStore, min_weight: Float, shard: Int) -> Result[Int, MemoryError]:
+    if store.facts.len() < store.capacity * 9 / 10:
+        return Ok(0)
+    let mut doomed: Map[String, Bool] = {}
+    for f in store.facts:
+        if doomed.size() < shard and f.weight < min_weight:
+            match append_tombstone(store.seg_path, f.id):
+                case Err(er) => return Err(er)
+                case Ok(_):
+                    let k = "{f.id.prefix}:{f.id.seq}"
+                    let _ = doomed.insert(k, true)
+    if doomed.size() == 0:
+        return Ok(0)
+    let mut keep: List[Fact] = []
+    for f in store.facts:
+        let k = "{f.id.prefix}:{f.id.seq}"
+        match doomed.get(k):
+            case Some(_) => assert(true)
+            case None() => keep.push(f)
+    store.facts = keep
+    return Ok(doomed.size())
+
+## ── T-DM2-05 衰减与清理测试 ──────────────────────────────────────────
+
+## 测试本地衰减函数（与 governance.gov_decay_weight 同式；依赖单向不引环，
+## 公式一致性由 engine 层 gov 回归锁定）
+fn t_decay3(w: Float, last_access: Int, now: Int, half_life_ms: Int) -> Float:
+    if now <= last_access:
+        return w
+    let dt = (now - last_access) * 1.0
+    let t = half_life_ms * 1.0
+    return w * math.exp(-dt / t)
+
+fn test_sem_decay_and_capacity_cleanup():
+    # T-DM2-05：L3 半衰期衰减（30 天档）+ 持久化；90% 容量清理触发与删除不复活
+    fresh_dir("/tmp/engram_sem_decay")
+    let store = expect_open("/tmp/engram_sem_decay")
+    let table: Map[String, Int] = {}
+    let ns = "/tmp/engram_sem_decay/ns.jsonl"
+    # 事实 A：证据 ep0/1/2（created 0/1h/2h → created_at/last_access 7200000）
+    # 事实 B（异键异证据）：ep3/4/5（created 300 天附近 → last_access 远晚于 A）
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000), make_ep(0, 3, "alice", 25920000000), make_ep(0, 4, "alice", 25923600000), make_ep(0, 5, "alice", 25927200000)]
+    let dA = make_draft("alice", "MySQL", "存储", "订单", 0.9, false, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store, eps, ns, table, [dA]), 1)
+    let dB = make_draft("alice", "Redis", "用于", "缓存", 0.9, false, [MemoryId(prefix: 0, layer: 2, seq: 3), MemoryId(prefix: 0, layer: 2, seq: 4), MemoryId(prefix: 0, layer: 2, seq: 5)])
+    assert_eq(expect_submit(store, eps, ns, table, [dB]), 1)
+    assert_eq(store.facts.len(), 2)
+    assert_eq(store.capacity, 100000)
+    # 时钟不前推：零改写
+    match sem_decay(store, 7200000, 2592000000, 10000, t_decay3):
+        case Ok(n) => assert_eq(n, 0)
+        case Err(_) => assert(false)
+    # now = B 的 last_access + 30 天：A/B 全部改写（A Δt≈300 天 ≈10τ；B Δt=30 天 =1τ）
+    match sem_decay(store, 25927200000 + 2592000000, 2592000000, 10000, t_decay3):
+        case Ok(n) => assert_eq(n, 2)
+        case Err(_) => assert(false)
+    match sem_conflict_champion(store.facts, 0, "MySQL", "存储"):
+        case Some(a):
+            assert(a.weight < 0.1)   # exp(-10.998) ≈ 1.7e-5
+        case None() => assert(false)
+    match sem_conflict_champion(store.facts, 0, "Redis", "用于"):
+        case Some(b):
+            assert(b.weight > 0.3 and b.weight < 0.4)   # exp(-1) ≈ 0.368
+        case None() => assert(false)
+    # 重启持久化
+    let store2 = expect_open("/tmp/engram_sem_decay")
+    match sem_conflict_champion(store2.facts, 0, "MySQL", "存储"):
+        case Some(a):
+            assert(a.weight < 0.1)
+        case None() => assert(false)
+    # 90% 容量清理：capacity 2 → 触发线 2*9/10=1，facts 2 ≥ 1；
+    # 仅移除 weight < 0.1 的 A，保留 B
+    sem_set_capacity(store2, 2)
+    match sem_cleanup(store2, 0.1, 10000):
+        case Ok(removed) => assert_eq(removed, 1)
+        case Err(_) => assert(false)
+    assert_eq(store2.facts.len(), 1)
+    match sem_conflict_champion(store2.facts, 0, "Redis", "用于"):
+        case Some(b):
+            assert_eq(b.object, "缓存")
+        case None() => assert(false)
+    # 重启：删除不复活（墓碑跳过）
+    let store3 = expect_open("/tmp/engram_sem_decay")
+    assert_eq(store3.facts.len(), 1)
+    # 未达触发线零副作用
+    sem_set_capacity(store3, 100)
+    match sem_cleanup(store3, 0.1, 10000):
+        case Ok(removed) => assert_eq(removed, 0)
+        case Err(_) => assert(false)
+
+## ── 校验与巩固 ───────────────────────────────────────────────────────
+
+fn id_in_list(xs: List[MemoryId], x: MemoryId) -> Bool:
+    for y in xs:
+        if y.prefix == x.prefix and y.layer == x.layer and y.seq == x.seq:
+            return true
+    return false
+
+## 证据并集（保序去重：先 a 后 b 新增项）
+fn eps_union(a: List[MemoryId], b: List[MemoryId]) -> List[MemoryId]:
+    let mut out: List[MemoryId] = []
+    for x in a:
+        if not id_in_list(out, x):
+            out.push(MemoryId(prefix: x.prefix, layer: x.layer, seq: x.seq))
+    for x in b:
+        if not id_in_list(out, x):
+            out.push(MemoryId(prefix: x.prefix, layer: x.layer, seq: x.seq))
+    return out
+
+fn copy_eps(xs: List[MemoryId]) -> List[MemoryId]:
+    return eps_union(xs, [])
+
+fn copy_floats(v: List[Float]) -> List[Float]:
+    let mut out: List[Float] = []
+    for x in v:
+        out.push(x)
+    return out
+
+## 巩固判定（FR-L3-02）：≥3 事件且跨度 >1h（按 source_episodes 对应 Episode 的
+## created_at；证据经校验必存在，缺失条目不计入）
+fn consolidation_met(eps: List[MemoryId], episodes: List[Episode]) -> Bool:
+    if eps.len() < 3:
+        return false
+    let mut mn = -1
+    let mut mx = -1
+    let mut count = 0
+    for e in eps:
+        for ep in episodes:
+            if ep.id.prefix == e.prefix and ep.id.layer == e.layer and ep.id.seq == e.seq:
+                count = count + 1
+                if mn < 0 or ep.created_at < mn:
+                    mn = ep.created_at
+                if mx < 0 or ep.created_at > mx:
+                    mx = ep.created_at
+    if count < 3:
+        return false
+    return mx - mn > 3600000
+
+## 拒绝日志（契约 §2.5 四元组；engine 包装层对 Err 计 reject_log_count）
+fn log_reject(user_id: String, reason: String, summary: String):
+    log.warn("log_reject caller=submit_fact_drafts user_id={user_id} reason={reason} summary={summary}")
+
+fn reject(user_id: String, reason: String, summary: String) -> MemoryError:
+    log_reject(user_id, reason, summary)
+    return MemoryError.InvalidQuery(summary)
+
+## 查找同前缀同键同客体的事实（合并目标；Fact 归属 = prefix，无 user_id 字段）
+fn find_fact(facts: List[Fact], prefix: Int, subject: String, predicate: String, object: String) -> Fact?:
+    for f in facts:
+        if f.id.prefix == prefix and f.subject == subject and f.predicate == predicate and f.object == object:
+            return Some(f)
+    return None
+
+## grounded_keys 已含某键判定
+fn grounded_has(ep: Episode, s: String, p: String, o: String) -> Bool:
+    for k in ep.grounded_keys:
+        if k.0 == s and k.1 == p and k.2 == o:
+            return true
+    return false
+
+## 提交草稿（契约 §3 submit_fact_drafts 的 L3 子层）：
+## 校验（整批 all-or-nothing，任一失败零副作用）→ 逐草稿巩固判定 → 写入/合并。
+## 返回新写入 Fact 数（合并不计）。
+pub fn sem_submit(store: SemanticStore, episodes: List[Episode], table: Map[String, Int], ns_path: String, drafts: List[FactDraft], embedder_dim: Int) -> Result[Int, MemoryError]:
+    # ── 校验阶段（零副作用）──
+    for d in drafts:
+        if d.user_id.len() == 0 or d.user_id.len() > 256:
+            return Err(reject(d.user_id, "invalid_source", "user_id length must be 1..=256"))
+        if d.embedding.len() == 0:
+            return Err(reject(d.user_id, "invalid_source", "missing fact embedding (INV-3)"))
+        let dl = d.embedding.len()
+        if dl != embedder_dim:
+            return Err(reject(d.user_id, "invalid_source", "fact embedding dim {dl} != embedder dim {embedder_dim}"))
+        if d.source_episodes.len() == 0:
+            return Err(reject(d.user_id, "invalid_source", "fact draft without source episodes"))
+        for e in d.source_episodes:
+            if e.layer != 2:
+                return Err(reject(d.user_id, "invalid_source", "source episode ({e.prefix},{e.layer},{e.seq}) is not layer 2"))
+            let mut found = false
+            for ep in episodes:
+                if ep.id.prefix == e.prefix and ep.id.seq == e.seq:
+                    found = true
+                    if ep.user_id != d.user_id:
+                        return Err(reject(d.user_id, "cross_user", "source episode ({e.prefix},{e.layer},{e.seq}) owned by {ep.user_id}"))
+            if not found:
+                return Err(reject(d.user_id, "invalid_source", "source episode ({e.prefix},{e.layer},{e.seq}) not found"))
+        # grounded_keys 冲突（同事件同键异客体，持久化形态）
+        for ep in episodes:
+            if id_in_list(d.source_episodes, ep.id):
+                for k in ep.grounded_keys:
+                    if k.0 == d.subject and k.1 == d.predicate and k.2 != d.object:
+                        return Err(reject(d.user_id, "invalid_source", "same-event key ({d.subject},{d.predicate}) already grounded with different object"))
+    # 批内互检：同批两草稿同键异值且共享证据 → 拒绝（防批内先后写入绕过同事件冲突检查）
+    for i in 0..drafts.len():
+        for j in 0..drafts.len():
+            if i < j:
+                let a = drafts[i]
+                let b = drafts[j]
+                if a.user_id == b.user_id and a.subject == b.subject and a.predicate == b.predicate and a.object != b.object:
+                    for e in b.source_episodes:
+                        if id_in_list(a.source_episodes, e):
+                            return Err(reject(b.user_id, "invalid_source", "conflicting objects for key ({b.subject},{b.predicate}) within batch sharing evidence"))
+    # 既有事实同键异值同事件冲突（与既有 facts 的 source_episodes 比对）。
+    # Fact 归属 = prefix（ns 表查得，不注册——避免校验阶段产生 ns 写副作用）
+    for d in drafts:
+        match table.get(d.user_id):
+            case Some(uprefix):
+                for f in store.facts:
+                    if f.id.prefix == uprefix and f.subject == d.subject and f.predicate == d.predicate and f.object != d.object:
+                        for e in d.source_episodes:
+                            if id_in_list(f.source_episodes, e):
+                                return Err(reject(d.user_id, "invalid_source", "conflicting object for key ({d.subject},{d.predicate}) from shared evidence"))
+            case None() => assert(true)
+    # ── 巩固阶段（校验全过才执行）──
+    let mut written = 0
+    for d in drafts:
+        # 归属前缀：已注册直取；未注册仅在新建落库前注册（校验阶段零 ns 写副作用）
+        let mut prefix = -1
+        match table.get(d.user_id):
+            case Some(p):
+                prefix = p
+            case None() => assert(true)
+        match find_fact(store.facts, prefix, d.subject, d.predicate, d.object):
+            case Some(f):
+                # 合并：证据并集 + confidence 取 max + critical 逻辑或（FR-L3-02 V1.6 重复提交）
+                let union = eps_union(f.source_episodes, d.source_episodes)
+                if consolidation_met(union, episodes):
+                    f.source_episodes = union
+                    if d.confidence > f.confidence:
+                        f.confidence = d.confidence
+                    if d.critical:
+                        f.critical = true
+                    match sem_persist_update(store, f, prefix):
+                        case Err(er) => return Err(er)
+                        case Ok(_) => assert(true)
+                    ground_evidence(episodes, d.source_episodes, d.subject, d.predicate, d.object)
+            case None():
+                # 新建：巩固判定不过 → 不落库不报错（Ok 计数不变）
+                let union = eps_union(d.source_episodes, [])
+                if consolidation_met(union, episodes):
+                    if prefix < 0:
+                        match ns_ensure(ns_path, table, d.user_id):
+                            case Err(er) => return Err(er)
+                            case Ok(p):
+                                prefix = p
+                    match write_new_fact(store, episodes, d, union, prefix):
+                        case Err(er) => return Err(er)
+                        case Ok(n):
+                            written = written + n
+    return Ok(written)
+
+## 证据 grounded_keys 回填（幂等：已 grounded 同键跳过）
+fn ground_evidence(episodes: List[Episode], eps: List[MemoryId], s: String, p: String, o: String):
+    for ep in episodes:
+        if id_in_list(eps, ep.id):
+            if not grounded_has(ep, s, p, o):
+                ep.grounded_keys.push((s, p, o))
+
+## 新建事实落库（调用方保证巩固门限已过、prefix 已注册）；created_at = max(证据 created_at)
+fn write_new_fact(store: SemanticStore, episodes: List[Episode], d: FactDraft, union: List[MemoryId], prefix: Int) -> Result[Int, MemoryError]:
+    let seq = store.next_seq
+    let mut created = 0
+    for ep in episodes:
+        if id_in_list(union, ep.id):
+            if ep.created_at > created:
+                created = ep.created_at
+    let f = Fact(
+        id: MemoryId(prefix: prefix, layer: 3, seq: seq),
+        subject: d.subject,
+        predicate: d.predicate,
+        object: d.object,
+        confidence: d.confidence,
+        embedding: copy_floats(d.embedding),
+        critical: d.critical,
+        abstraction: 0.0,
+        source_episodes: copy_eps(union),
+        created_at: created,
+        last_access: created,
+        access_count: 0,
+        anchored: false,
+        weight: 1.0,
+    )
+    match fact_record(f, prefix):
+        case Err(er) => return Err(er)
+        case Ok(rec):
+            match append_record(store.seg_path, rec):
+                case Err(er) => return Err(er)
+                case Ok(_):
+                    match append_meta(store.seg_path, SegmentMeta(format: 1, embedder_id: store.meta.embedder_id, embedder_dim: store.meta.embedder_dim, calibration: store.meta.calibration, max_seq: seq)):
+                        case Err(er) => return Err(er)
+                        case Ok(_):
+                            store.facts.push(f)
+                            store.next_seq = seq + 1
+                            ground_evidence(episodes, union, d.subject, d.predicate, d.object)
+                            return Ok(1)
+    return Ok(0)
+
+## ── 冲突消解与历史（T-DM2-03；FR-L3-03）─────────────────────────────
+## 消解模型：不引入额外状态字段/标记——同键（prefix+subject+predicate）全部事实
+## 版本共同构成冲突历史；「生效事实」按消解规则动态判定：
+##   confidence 最高者；平局取 created_at 更新者；再平局取 seq 更大者（后写入）。
+## 被替换者不物理删除（仍是 facts 成员并持久化），重启后按同规则重判（INV-10 确定性）。
+## 写入路径：同键异值异事件草稿照常经巩固门限落库（挑战失败者亦保留）。
+
+## 键冠军（生效事实）动态判定
+pub fn sem_conflict_champion(facts: List[Fact], prefix: Int, subject: String, predicate: String) -> Fact?:
+    let mut best: Fact? = None
+    for f in facts:
+        if f.id.prefix == prefix and f.subject == subject and f.predicate == predicate:
+            match best:
+                case None():
+                    best = Some(f)
+                case Some(b):
+                    let mut take = false
+                    if f.confidence > b.confidence:
+                        take = true
+                    else:
+                        if f.confidence == b.confidence:
+                            if f.created_at > b.created_at:
+                                take = true
+                            else:
+                                if f.created_at == b.created_at and f.id.seq > b.id.seq:
+                                    take = true
+                    if take:
+                        best = Some(f)
+    return best
+
+## 时间序比较：created_at 升序；平局按 seq 升序（后写入在后）
+fn fact_time_cmp(a: Fact, b: Fact) -> Int:
+    if a.created_at < b.created_at:
+        return -1
+    if a.created_at > b.created_at:
+        return 1
+    if a.id.seq < b.id.seq:
+        return -1
+    if a.id.seq > b.id.seq:
+        return 1
+    return 0
+
+## 冲突历史查询（契约 §3 conflict_history 的 L3 子层）：
+## 未注册用户（prefix 表查无）返回空表——无任何事实即无历史；
+## 同键全部事实按时间序升序返回
+pub fn sem_conflict_history(store: SemanticStore, table: Map[String, Int], user_id: String, subject: String, predicate: String) -> Result[List[Fact], MemoryError]:
+    let mut out: List[Fact] = []
+    match table.get(user_id):
+        case None():
+            return Ok(out)
+        case Some(prefix):
+            for f in store.facts:
+                if f.id.prefix == prefix and f.subject == subject and f.predicate == predicate:
+                    out.push(f)
+    out.sort_by(fact_time_cmp)
+    return Ok(out)
+
+## ── 测试 ─────────────────────────────────────────────────────────────
+
+fn fresh_dir(dir: String) -> Bool:
+    let _ = fs.remove_all(dir)
+    match fs.mkdir(dir):
+        case Ok(_) => return true
+        case Err(_) => return false
+
+fn vec4(a: Float, b: Float, c: Float, d: Float) -> List[Float]:
+    let v: List[Float] = []
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    return v
+
+fn make_ep(p: Int, s: Int, user: String, created: Int) -> Episode:
+    return Episode(id: MemoryId(prefix: p, layer: 2, seq: s), user_id: user, session_id: 1, role: Role.User(), content: "事件内容{s}", created_at: created, weight: 1.0, last_access: created, access_count: 0, abstraction: 0.0, anchored: false, grounded_keys: [], embedding_ref: s)
+
+fn make_draft(user: String, s: String, p: String, o: String, conf: Float, crit: Bool, eps: List[MemoryId]) -> FactDraft:
+    return FactDraft(user_id: user, subject: s, predicate: p, object: o, embedding: vec4(0.1, 0.2, 0.3, 0.4), confidence: conf, critical: crit, source_episodes: eps)
+
+fn expect_open(dir: String) -> SemanticStore:
+    match sem_open("{dir}/facts.jsonl", "placeholder-v1", 4, 0.2335):
+        case Ok(s) => return s
+        case Err(_) => assert(false)
+    return SemanticStore(seg_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), facts: [], next_seq: 0, capacity: 100000)
+
+fn expect_submit(store: SemanticStore, episodes: List[Episode], ns_path: String, table: Map[String, Int], drafts: List[FactDraft]) -> Int:
+    match sem_submit(store, episodes, table, ns_path, drafts, 4):
+        case Ok(n) => return n
+        case Err(_) => assert(false)
+    return -1
+
+fn expect_submit_err(store: SemanticStore, episodes: List[Episode], ns_path: String, table: Map[String, Int], drafts: List[FactDraft]) -> MemoryError:
+    match sem_submit(store, episodes, table, ns_path, drafts, 4):
+        case Ok(_) => assert(false)
+        case Err(e) => return e
+    return MemoryError.Storage("unreachable")
+
+fn assert_invalid(e: MemoryError) -> Bool:
+    match e:
+        case InvalidQuery(_) => return true
+        case CapacityExceeded() => return false
+        case Storage(_) => return false
+        case CorruptedRecord(_) => return false
+        case EmbedderMismatch(expected: _, actual: _) => return false
+
+fn ep_ids(s0: Int, s1: Int, s2: Int) -> List[MemoryId]:
+    let xs: List[MemoryId] = []
+    xs.push(MemoryId(prefix: 0, layer: 2, seq: s0))
+    xs.push(MemoryId(prefix: 0, layer: 2, seq: s1))
+    xs.push(MemoryId(prefix: 0, layer: 2, seq: s2))
+    return xs
+
+fn test_tc02_consolidate_three_events_two_hours():
+    # TC-02：3 事件跨 2h 草稿提交 → Fact 数 +1，字段按提交值/证据确定
+    fresh_dir("/tmp/engram_sem_tc02")
+    let store = expect_open("/tmp/engram_sem_tc02")
+    let table: Map[String, Int] = {}
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let d = make_draft("alice", "Redis", "用于", "缓存", 0.9, false, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store, eps, "/tmp/engram_sem_tc02/ns.jsonl", table, [d]), 1)
+    assert_eq(store.facts.len(), 1)
+    let f = store.facts[0]
+    assert_eq(f.id.layer, 3)
+    assert_eq(f.id.seq, 0)
+    assert_eq(f.subject, "Redis")
+    assert_eq(f.predicate, "用于")
+    assert_eq(f.object, "缓存")
+    assert_eq(f.confidence, 0.9)
+    assert_eq(f.source_episodes.len(), 3)
+    # created_at = max(证据 created_at)（确定性）
+    assert_eq(f.created_at, 7200000)
+    assert_eq(f.weight, 1.0)
+    assert(not f.critical)
+    # grounded_keys 回填：3 条证据 episode 均记 (subject, predicate, object)
+    # 实测语法事实：一条链上两个下标（X[i].field[j]）解析失败（D0006），拆局部量绕行
+    for i in 0..3:
+        let gk = eps[i].grounded_keys
+        assert_eq(gk.len(), 1)
+        let k = gk[0]
+        assert_eq(k.0, "Redis")
+        assert_eq(k.1, "用于")
+        assert_eq(k.2, "缓存")
+
+fn test_consolidation_gate_not_met():
+    # FR-L3-02 门限：<3 事件、跨度 ≤1h 均不落库不报错（Ok 0）；事实 key/值域均不变
+    fresh_dir("/tmp/engram_sem_gate")
+    let store = expect_open("/tmp/engram_sem_gate")
+    let table: Map[String, Int] = {}
+    # 2 事件跨 1h
+    let eps2 = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000)]
+    let d = make_draft("alice", "K", "P", "V", 0.8, false, ep_ids(0, 1, 1))
+    assert_eq(expect_submit(store, eps2, "/tmp/engram_sem_gate/ns.jsonl", table, [d]), 0)
+    assert_eq(store.facts.len(), 0)
+    # 3 事件同刻（跨度 0）
+    let eps3 = [make_ep(0, 0, "alice", 100), make_ep(0, 1, "alice", 100), make_ep(0, 2, "alice", 100)]
+    let ids: List[MemoryId] = []
+    ids.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    ids.push(MemoryId(prefix: 0, layer: 2, seq: 1))
+    ids.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    let d3 = make_draft("alice", "K", "P", "V", 0.8, false, ids)
+    assert_eq(expect_submit(store, eps3, "/tmp/engram_sem_gate/ns.jsonl", table, [d3]), 0)
+    assert_eq(store.facts.len(), 0)
+    # 3 事件跨度恰好 1h（严格 >1h 不满足）
+    let eps1h = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 3600000)]
+    let d1h = make_draft("alice", "K", "P", "V", 0.8, false, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store, eps1h, "/tmp/engram_sem_gate/ns.jsonl", table, [d1h]), 0)
+    assert_eq(store.facts.len(), 0)
+
+fn test_tc41_dual_keys_merge_confidence_critical():
+    # TC-41：同事件双事实键均入库；重复提交 Fact 数不变、source_episodes 增长、
+    # confidence == max(旧, 新)、critical 逻辑或
+    fresh_dir("/tmp/engram_sem_tc41")
+    let store = expect_open("/tmp/engram_sem_tc41")
+    let table: Map[String, Int] = {}
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let d1 = make_draft("alice", "Redis", "用于", "缓存", 0.6, false, ep_ids(0, 1, 2))
+    let d2 = make_draft("alice", "Redis", "部署于", "华东", 0.7, true, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store, eps, "/tmp/engram_sem_tc41/ns.jsonl", table, [d1, d2]), 2)
+    assert_eq(store.facts.len(), 2)
+    assert(store.facts[1].critical)
+    # 重复提交：同键同客体、更高置信度、额外证据（第 4 条 episode）、critical false
+    let dall = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000), make_ep(0, 3, "alice", 7200000)]
+    let d3 = make_draft("alice", "Redis", "用于", "缓存", 0.9, false, [MemoryId(prefix: 0, layer: 2, seq: 3)])
+    assert_eq(expect_submit(store, dall, "/tmp/engram_sem_tc41/ns.jsonl", table, [d3]), 0)
+    assert_eq(store.facts.len(), 2)
+    let f = store.facts[0]
+    assert_eq(f.source_episodes.len(), 4)
+    assert_eq(f.confidence, 0.9)   # max(0.6, 0.9)
+    assert(not f.critical)
+    # critical 逻辑或：critical=true 的草稿重复提交后 fact.critical 保持 true
+    let d4 = make_draft("alice", "Redis", "部署于", "华东", 0.5, false, [MemoryId(prefix: 0, layer: 2, seq: 3)])
+    assert_eq(expect_submit(store, dall, "/tmp/engram_sem_tc41/ns.jsonl", table, [d4]), 0)
+    assert(store.facts[1].critical)
+    assert_eq(store.facts[1].confidence, 0.7)   # max(0.7, 0.5)
+    # grounded_keys：新证据 episode 3 亦被两键 grounded（dall[3] 才是提交时传入的对象）
+    assert_eq(dall[3].grounded_keys.len(), 2)
+
+fn test_same_key_diff_object_same_event_rejected():
+    # TC-41：同键异值同事件被拒——与既有事实共享证据 / episode 已 grounded 同键异客体，
+    # 整批拒绝零副作用
+    fresh_dir("/tmp/engram_sem_conflict")
+    let store = expect_open("/tmp/engram_sem_conflict")
+    let table: Map[String, Int] = {}
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let d1 = make_draft("alice", "Redis", "用于", "缓存", 0.6, false, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store, eps, "/tmp/engram_sem_conflict/ns.jsonl", table, [d1]), 1)
+    # 路径①：与既有事实共享 source episode（ep0）+ 异客体
+    let d2 = make_draft("alice", "Redis", "用于", "消息队列", 0.9, false, [MemoryId(prefix: 0, layer: 2, seq: 0)])
+    assert(assert_invalid(expect_submit_err(store, eps, "/tmp/engram_sem_conflict/ns.jsonl", table, [d2])))
+    assert_eq(store.facts.len(), 1)
+    assert_eq(store.facts[0].object, "缓存")
+    # 路径②：episode 已 grounded 同键异客体（grounded_keys 持久形态，不依赖 facts 扫描）
+    let eps_fresh = [make_ep(0, 5, "bob", 0), make_ep(0, 6, "bob", 3600000), make_ep(0, 7, "bob", 7200000)]
+    eps_fresh[0].grounded_keys.push(("MySQL", "存储", "订单"))
+    let d3 = make_draft("bob", "MySQL", "存储", "日志", 0.8, false, [MemoryId(prefix: 0, layer: 2, seq: 5), MemoryId(prefix: 0, layer: 2, seq: 6), MemoryId(prefix: 0, layer: 2, seq: 7)])
+    assert(assert_invalid(expect_submit_err(store, eps_fresh, "/tmp/engram_sem_conflict/ns.jsonl", table, [d3])))
+    assert_eq(store.facts.len(), 1)
+    # 同键异值但证据不相交：不拒绝（异事件冲突走消解，见 T-DM2-03；双方均落库可查）
+    let eps_b = [make_ep(0, 8, "carol", 0), make_ep(0, 9, "carol", 3600000), make_ep(0, 10, "carol", 7200000)]
+    let d4 = make_draft("carol", "Redis", "用于", "锁", 0.8, false, [MemoryId(prefix: 0, layer: 2, seq: 8), MemoryId(prefix: 0, layer: 2, seq: 9), MemoryId(prefix: 0, layer: 2, seq: 10)])
+    assert_eq(expect_submit(store, eps_b, "/tmp/engram_sem_conflict/ns.jsonl", table, [d4]), 1)
+    assert_eq(store.facts.len(), 2)
+
+fn test_cross_user_source_rejected():
+    # TC-32：引用他人 Episode 的草稿被拒（reason=cross_user）且条目数 +0
+    fresh_dir("/tmp/engram_sem_cross")
+    let store = expect_open("/tmp/engram_sem_cross")
+    let table: Map[String, Int] = {}
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let d = make_draft("bob", "Redis", "用于", "缓存", 0.9, false, ep_ids(0, 1, 2))
+    assert(assert_invalid(expect_submit_err(store, eps, "/tmp/engram_sem_cross/ns.jsonl", table, [d])))
+    assert_eq(store.facts.len(), 0)
+
+fn test_invalid_drafts_rejected_zero_side_effect():
+    # 来源不存在 / 非 L2 层引用 / 嵌入缺失 / dim 不符 / 无证据 → InvalidQuery 零副作用
+    fresh_dir("/tmp/engram_sem_invalid")
+    let store = expect_open("/tmp/engram_sem_invalid")
+    let table: Map[String, Int] = {}
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let ns = "/tmp/engram_sem_invalid/ns.jsonl"
+    # 引用不存在的 episode
+    let d1 = make_draft("alice", "K", "P", "V", 0.8, false, [MemoryId(prefix: 0, layer: 2, seq: 99), MemoryId(prefix: 0, layer: 2, seq: 1), MemoryId(prefix: 0, layer: 2, seq: 2)])
+    assert(assert_invalid(expect_submit_err(store, eps, ns, table, [d1])))
+    # 引用非 L2 层
+    let d2 = make_draft("alice", "K", "P", "V", 0.8, false, [MemoryId(prefix: 0, layer: 3, seq: 0), MemoryId(prefix: 0, layer: 2, seq: 1), MemoryId(prefix: 0, layer: 2, seq: 2)])
+    assert(assert_invalid(expect_submit_err(store, eps, ns, table, [d2])))
+    assert_eq(store.facts.len(), 0)
+    # 嵌入缺失 / dim 不符 / 无证据
+    let d3 = FactDraft(user_id: "alice", subject: "K", predicate: "P", object: "V", embedding: [], confidence: 0.8, critical: false, source_episodes: ep_ids(0, 1, 2))
+    assert(assert_invalid(expect_submit_err(store, eps, ns, table, [d3])))
+    let d4 = FactDraft(user_id: "alice", subject: "K", predicate: "P", object: "V", embedding: vec4(0.1, 0.2, 0.3, 0.5), confidence: 0.8, critical: false, source_episodes: ep_ids(0, 1, 2))
+    let _ = d4.embedding.pop()
+    assert(assert_invalid(expect_submit_err(store, eps, ns, table, [d4])))
+    let d5 = FactDraft(user_id: "alice", subject: "K", predicate: "P", object: "V", embedding: vec4(0.1, 0.2, 0.3, 0.4), confidence: 0.8, critical: false, source_episodes: [])
+    assert(assert_invalid(expect_submit_err(store, eps, ns, table, [d5])))
+    assert_eq(store.facts.len(), 0)
+
+fn test_batch_pairwise_conflict_rejected():
+    # 批内互检：同批两草稿同键异值共享证据 → 整批拒绝零副作用（防先后写入双落库）
+    fresh_dir("/tmp/engram_sem_batch")
+    let store = expect_open("/tmp/engram_sem_batch")
+    let table: Map[String, Int] = {}
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let d1 = make_draft("alice", "K", "P", "V1", 0.8, false, ep_ids(0, 1, 2))
+    let d2 = make_draft("alice", "K", "P", "V2", 0.9, false, ep_ids(0, 1, 2))
+    assert(assert_invalid(expect_submit_err(store, eps, "/tmp/engram_sem_batch/ns.jsonl", table, [d1, d2])))
+    assert_eq(store.facts.len(), 0)
+
+fn test_restart_recovery_and_update_persistence():
+    # 重启恢复：facts 从段文件还原、续号延续；合并更新（墓碑+同 seq 重写）重启后仍合并态
+    fresh_dir("/tmp/engram_sem_restart")
+    let store1 = expect_open("/tmp/engram_sem_restart")
+    let table: Map[String, Int] = {}
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let d1 = make_draft("alice", "Redis", "用于", "缓存", 0.6, false, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store1, eps, "/tmp/engram_sem_restart/ns.jsonl", table, [d1]), 1)
+    # 重启：段文件恢复（ns 表跨重启共享 = engine 层语义：表随 ms 常驻）
+    let store2 = expect_open("/tmp/engram_sem_restart")
+    assert_eq(store2.facts.len(), 1)
+    assert_eq(store2.next_seq, 1)
+    let f1 = store2.facts[0]
+    assert_eq(f1.id.seq, 0)
+    assert_eq(f1.confidence, 0.6)
+    assert_eq(f1.source_episodes.len(), 3)
+    assert_eq(f1.embedding.len(), 4)
+    assert_eq(f1.embedding[0], 0.1)
+    # 合并更新（证据 +1、confidence max）→ 墓碑 + 同 seq 重写
+    let eps4 = [make_ep(0, 3, "alice", 7200000)]
+    let dall = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000), make_ep(0, 3, "alice", 7200000)]
+    let d2 = make_draft("alice", "Redis", "用于", "缓存", 0.9, true, [MemoryId(prefix: 0, layer: 2, seq: 3)])
+    assert_eq(expect_submit(store2, dall, "/tmp/engram_sem_restart/ns.jsonl", table, [d2]), 0)
+    assert_eq(store2.facts.len(), 1)
+    assert_eq(store2.facts[0].id.seq, 0)
+    # 再次重启：合并态恢复（墓碑行被跳过、新版本生效）
+    let store3 = expect_open("/tmp/engram_sem_restart")
+    assert_eq(store3.facts.len(), 1)
+    assert_eq(store3.facts[0].id.seq, 0)
+    assert_eq(store3.facts[0].confidence, 0.9)
+    assert(store3.facts[0].critical)
+    assert_eq(store3.facts[0].source_episodes.len(), 4)
+    assert_eq(store3.next_seq, 1)
+
+fn test_fact_ids_unique_and_multi_user():
+    # 多用户注册 prefix 一致共享（ns 表复用 episodic 的表）；同用户多事实 seq 递增
+    fresh_dir("/tmp/engram_sem_users")
+    let store = expect_open("/tmp/engram_sem_users")
+    let table: Map[String, Int] = {}
+    let eps_a = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000)]
+    let eps_b = [make_ep(0, 3, "bob", 0), make_ep(0, 4, "bob", 3600000), make_ep(0, 5, "bob", 7200000)]
+    let da = make_draft("alice", "K", "P", "V", 0.8, false, ep_ids(0, 1, 2))
+    let db = make_draft("bob", "K", "P", "V", 0.8, false, [MemoryId(prefix: 0, layer: 2, seq: 3), MemoryId(prefix: 0, layer: 2, seq: 4), MemoryId(prefix: 0, layer: 2, seq: 5)])
+    let all_eps: List[Episode] = []
+    all_eps.push(eps_a[0])
+    all_eps.push(eps_a[1])
+    all_eps.push(eps_a[2])
+    all_eps.push(eps_b[0])
+    all_eps.push(eps_b[1])
+    all_eps.push(eps_b[2])
+    assert_eq(expect_submit(store, all_eps, "/tmp/engram_sem_users/ns.jsonl", table, [da, db]), 2)
+    assert_eq(store.facts[0].id.prefix, 0)
+    assert_eq(store.facts[1].id.prefix, 1)
+    assert_eq(store.facts[1].id.seq, 1)
+
+fn test_tc03_conflict_resolution_and_history():
+    # TC-03：同键异值（异事件）保留高置信度者为生效事实；被替换者保留；
+    # conflict_history 长度 == 2 且按时间序（created_at 升序）；未注册用户空表；重启语义一致
+    fresh_dir("/tmp/engram_sem_tc03")
+    let store = expect_open("/tmp/engram_sem_tc03")
+    let table: Map[String, Int] = {}
+    let ns = "/tmp/engram_sem_tc03/ns.jsonl"
+    # 证据集 A（ep0/1/2）与 B（ep3/4/5）互不相交，各自跨度 2h
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000), make_ep(0, 3, "alice", 10800000), make_ep(0, 4, "alice", 14400000), make_ep(0, 5, "alice", 18000000)]
+    let dA = make_draft("alice", "MySQL", "存储", "订单", 0.9, false, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store, eps, ns, table, [dA]), 1)
+    # 同键异值异事件：挑战者（低置信度 0.7）仍落库保留（被替换者不物理删除）
+    let dB = make_draft("alice", "MySQL", "存储", "日志", 0.7, false, [MemoryId(prefix: 0, layer: 2, seq: 3), MemoryId(prefix: 0, layer: 2, seq: 4), MemoryId(prefix: 0, layer: 2, seq: 5)])
+    assert_eq(expect_submit(store, eps, ns, table, [dB]), 1)
+    assert_eq(store.facts.len(), 2)
+    # 生效事实 = 高置信度者（0.9 订单）
+    match sem_conflict_champion(store.facts, 0, "MySQL", "存储"):
+        case Some(c):
+            assert_eq(c.object, "订单")
+            assert_eq(c.confidence, 0.9)
+        case None():
+            assert(false)
+    # conflict_history：长度 2、按时间序（订单 created 7200000 在前、日志 18000000 在后）
+    match sem_conflict_history(store, table, "alice", "MySQL", "存储"):
+        case Ok(h):
+            assert_eq(h.len(), 2)
+            assert_eq(h[0].object, "订单")
+            assert_eq(h[1].object, "日志")
+            assert(h[0].created_at <= h[1].created_at)
+        case Err(_):
+            assert(false)
+    # 未注册用户 → 空历史
+    match sem_conflict_history(store, table, "ghost", "MySQL", "存储"):
+        case Ok(h):
+            assert_eq(h.len(), 0)
+        case Err(_):
+            assert(false)
+    # 重启：双方保留、冠军不变、历史不丢
+    let store2 = expect_open("/tmp/engram_sem_tc03")
+    assert_eq(store2.facts.len(), 2)
+    match sem_conflict_champion(store2.facts, 0, "MySQL", "存储"):
+        case Some(c):
+            assert_eq(c.object, "订单")
+        case None():
+            assert(false)
+    match sem_conflict_history(store2, table, "alice", "MySQL", "存储"):
+        case Ok(h):
+            assert_eq(h.len(), 2)
+        case Err(_):
+            assert(false)
+
+fn test_conflict_tie_newer_created_at_wins():
+    # FR-L3-03 平局规则：置信度相同 → 保留 created_at 更新者为生效事实
+    fresh_dir("/tmp/engram_sem_tc03tie")
+    let store = expect_open("/tmp/engram_sem_tc03tie")
+    let table: Map[String, Int] = {}
+    let ns = "/tmp/engram_sem_tc03tie/ns.jsonl"
+    let eps = [make_ep(0, 0, "alice", 0), make_ep(0, 1, "alice", 3600000), make_ep(0, 2, "alice", 7200000), make_ep(0, 3, "alice", 10800000), make_ep(0, 4, "alice", 14400000), make_ep(0, 5, "alice", 18000000)]
+    let dA = make_draft("alice", "MySQL", "存储", "订单", 0.9, false, ep_ids(0, 1, 2))
+    assert_eq(expect_submit(store, eps, ns, table, [dA]), 1)
+    # 同置信度 0.9 挑战者，证据时间戳更新（created_at 18000000 > 7200000）→ 生效者易主
+    let dC = make_draft("alice", "MySQL", "存储", "审计", 0.9, false, [MemoryId(prefix: 0, layer: 2, seq: 3), MemoryId(prefix: 0, layer: 2, seq: 4), MemoryId(prefix: 0, layer: 2, seq: 5)])
+    assert_eq(expect_submit(store, eps, ns, table, [dC]), 1)
+    assert_eq(store.facts.len(), 2)
+    match sem_conflict_champion(store.facts, 0, "MySQL", "存储"):
+        case Some(c):
+            assert_eq(c.object, "审计")
+            assert_eq(c.created_at, 18000000)
+        case None():
+            assert(false)
+    # 历史仍完整：旧生效者保留
+    match sem_conflict_history(store, table, "alice", "MySQL", "存储"):
+        case Ok(h):
+            assert_eq(h.len(), 2)
+            assert_eq(h[0].object, "订单")
+            assert_eq(h[1].object, "审计")
+        case Err(_):
+            assert(false)

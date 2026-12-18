@@ -10,8 +10,8 @@
 
 | 里程碑 | 交付物 | 出口条件（可执行） | 状态 |
 |---|---|---|---|
-| DM1 | 存储层（JSONL 段+校验和+续号）+ L1/L2 + 占位嵌入器 + 精确 Top-K 召回 + HTTP 形态 | TC-01/05/16/23/29/30/34/37 通过；写入吞吐与 L1 延迟实测回填衍生需求 §7.1 | todo |
-| DM2 | L3 语义记忆（巩固/冲突/衰减）+ 倒排索引 + clear_user compaction + 冷归档 + 命名空间 | TC-02/03/06/26/27/31/32/35/41 通过；重建时限实测回填；512 MB 分账回填 | todo |
+| DM1 | 存储层（JSONL 段+校验和+续号）+ L1/L2 + 占位嵌入器 + 精确 Top-K 召回 + HTTP 形态 | TC-01/05/16/23/29/30/34/37 通过；写入吞吐与 L1 延迟实测回填衍生需求 §7.1 | done（T-DM1-01~12 全部完成，`dyad test` 65/65 双后端绿） |
+| DM2 | L3 语义记忆（巩固/冲突/衰减）+ 倒排索引 + clear_user compaction + 冷归档 + 命名空间 | TC-02/03/06/26/27/31/32/35/41 通过；重建时限实测回填；512 MB 分账回填 | doing（T-DM2-01~05 done，97/97 双后端绿；余 T-DM2-06/07） |
 | DM3 | L4 图谱 + 扩散激活 + RTR 全管线 + 经验沉淀 + 维度迁移 | TC-04/07~14/19/20/22/24/28/33/36/38/39/40/42 通过 | todo |
 | DM4 | MCP stdio 形态 + 源码包形态 + 隐私验收 + 集成 | TC-15/17/25 通过，全量回归（42 条全绿） | todo |
 | （挂账） | LSH 索引、FNV 正式嵌入器（HashFNV 变体） | 依赖 P1 RFC #8/#9 落地 | todo |
@@ -109,30 +109,40 @@
 
 ### DM2 L3 语义记忆 + 倒排 + 冷归档 + 命名空间收口
 
-- [ ] **T-DM2-01 倒排索引**
-  - 产出：`index.dyad`——中文 bi-gram（单字兜底）+英文/数字块分词（codepoints 实现）、token → List[MemoryId]、标点分隔；接入 recall 候选生成（与精确 Top-K 并行：倒排粗筛 + 全量余弦精排）
-  - 依据：衍生需求 §2.5；架构设计 §2（index）
-  - 验收：中文/英文/混合查询候选生成单测；重启从段文件重建（全量一致性）
+- [x] **T-DM2-01 倒排索引**（done 2026-12-10）
+  - 产出：`index.dyad`——分词（中文 bi-gram 单字兜底 + 英文/数字连续块，标点/空白分隔，while 游标，与 embedder 同规则）、token 键 → List[MemoryId] 倒排（`index_add` 幂等 + 同文档重复 token 去重 + ID 拷贝入列引用隔离）、`index_lookup` 粗筛候选生成（token 序 × 入库序，文档键去重，确定性 INV-10）、`index_rebuild` 全量重建；engine 接线——MemorySystem.index 字段、ms_new 从 ep_open 恢复的 episodes 全量重建（索引不落盘）、commit_turn 双 Episode 增量入索引、recall 候选生成接入（ms_l2_hits 两遍合并：粗筛候选优先精排 + 其余条目全量并集补全，单条精排抽取 `score_episode`）
+  - 依据：衍生需求 §2.5/FR-R-05；架构设计 §2（index）
+  - 验收：`dyad test engram/engram.dyad` **73/73 双后端（vm+interp）全绿** ✅；中文/英文/混合查询候选生成单测（bi-gram/单字兜底/词块/标点分隔/无命中/纯标点/重复 token 去重）✅；重启从段文件重建全量一致性（commit_turn 增量索引 vs 重启重建索引逐 token 候选一致 + 重建后召回结果逐元素一致）✅；并集语义回归锁（清空索引后 recall 与有索引完全一致，6/6 命中）✅；`cargo test --workspace` 全绿 ✅；`dyad check` 零告警 ✅
+  - 形态偏差：token 键 = 类型前缀+数值（`b:46004`/`c:20013`/`w:294`）——Dyad 无 str.chr 与子串切片，无法由码点构造 token 文本；数值键与 embedder token 数值化同源（粗筛与占位嵌入器语义一致），类型前缀消除跨类碰撞（单字码点 vs bigram/词块码点和可能相等）；**粗筛不作裁剪**——placeholder-v1 码点求和桶碰撞下 token 覆盖不是余弦匹配超集（无共享 token 仍可撞桶得分），裁剪会漏召回，故 recall 采用「粗筛候选优先 + 全量并集补全」（两遍合计 = 全量扫描，结果与纯全量扫描一致），粗筛升格裁剪式加速层随 HashFNV/LSH 挂账；依赖白名单 index 仅 api（is_cjk/is_word 本地副本，不引 embedder）
+  - 实测语法事实（追加）：Map 值为 List 的引用语义未背书 → remove+insert 落盘式更新（两态皆正确）；空 Map 字面量在 struct 构造实参位置可由字段类型推断（RFC-0009 后首次实测）；`case X => 赋值` 报 D0006 再犯 1 次（块形式肌肉记忆待养成）；跨 MemorySystem 比分需同注入时钟（mono_ms 实时值进 recency 致 0.779997 ≠ 0.78 级微差）
   - 依赖：T-DM1-01
-- [ ] **T-DM2-02 FactDraft 校验与巩固**
-  - 产出：`semantic.dyad`——来源校验（Episode 存在同 user）、grounded_keys 冲突检查、巩固判定（≥3 事件跨 1h，**提交时写入**、治理周期不重复写）、证据合并（source_episodes 并集、confidence 取 max）、critical 原样落库（重复提交取逻辑或）
+- [x] **T-DM2-02 FactDraft 校验与巩固**（done 2026-12-10）
+  - 产出：`semantic.dyad`——SemanticStore（facts 内存态 + facts-0001.jsonl 段持久化 + next_seq 续号）+ `sem_open`（重启恢复：跳墓碑行 + 同 id 多版本"后记录胜出"去重）+ `sem_submit`（整批 all-or-nothing 校验 → 逐草稿巩固判定 → 写入/合并）——校验链：user_id 长度/嵌入必填 INV-3/dim 与嵌入器一致/证据存在且同 user（cross_user 记日志）/非 L2 层引用/无证据/grounded_keys 同事件同键异客体/批内互检（同批同键异值共享证据）→ InvalidQuery 零副作用；巩固判定（≥3 事件且跨度 >1h，按 source_episodes 的 created_at）；合并（source_episodes 并集、confidence 取 max、critical 逻辑或，持久化 = 墓碑+同 seq 重写，MemoryId 稳定）；created_at = max(证据 created_at)（确定性 INV-10，不依赖时钟）；grounded_keys 回填证据 episode（幂等，重启从 facts.source_episodes 重建）。engine 接线：MemorySystem.semantic 字段 + ms_new（facts 段指纹校验 + 恢复 + grounded_keys 重建）+ `submit_fact_drafts` 门面（空批 = Ok(0) 空操作；Err 计数 reject_log_count，semantic 自身按契约 §2.5 格式 log.warn——依赖白名单不含 engine 防环，计数由包装层负责）
   - 依据：衍生需求 §3.3；架构设计 §3.4；契约 §3
-  - 验收：TC-02（3 事件跨 2h → Fact 数 +1）；TC-31（仅草稿提交、无 NLP 路径）；TC-41（同事件双事实键均入库、重复提交合并取 max、同键异值同事件拒绝）；critical 重提取 true
+  - 验收：`dyad test engram/engram.dyad` **86/86 双后端（vm+interp）全绿** ✅；TC-02（3 事件跨 2h → Fact 数 +1，字段按提交值/证据确定，经 ms 门面）✅；TC-31（仅草稿提交驱动 Fact 增长，双键均入库；未达阈值草稿不落库）✅；TC-41（同事件双事实键均入库、重复提交 Fact 数不变 + 证据并集 + confidence == max + critical 逻辑或、同键异值同事件两路径〔共享证据/grounded_keys〕整批拒绝零副作用）✅；TC-32（引用他人 Episode 草稿被拒 cross_user 日志 + 条目数 +0 + reject_log_count +1）✅；重启恢复 + 合并更新持久化（墓碑+同 seq 重写后重启仍合并态）✅；批内互检单测 ✅；`cargo test --workspace` 全绿 ✅；`dyad check` 零告警 ✅
+  - 形态偏差：未达巩固阈值（<3 事件或跨度 ≤1h）的草稿不落库不报错（Ok 计数 0）——DM2 无 pending 草稿暂存形态（声明，consolidate() 治理周期补写随 T-DM2-05 接线）；Fact 无 user_id 字段，归属 = MemoryId.prefix（ns 表注册序号，契约 §2.1），同键冲突扫描经 table.get 不注册（校验阶段零 ns 写副作用）；grounded_keys 不持久化到 episode 记录（内存态，重启从 facts 回填）；Fact 更新 = 墓碑 + 同 seq 重写（read_segment 返回全部记录，sem_open 按 id 去重"后记录胜出"，compaction 时物理合并）；api.dyad `FactDraft.confidence` 回填 `must range(0.0..=1.0)`（Float must range 实测可用，越界 = 调用方 bug Panic，契约 §2.4 挂账销号）；同键异值异事件本任务双写（冲突消解/conflict_history 随 T-DM2-03）
+  - 实测语法事实（追加）：**一条 postfix 链上两个下标解析失败**（`X[i].field[j]` → D0006"此处应为类型"，`g[0].0` 局部变量下标+元组字段可用）→ 链式取元组拆局部量；`case Some(p) => prefix = p` 赋值臂 D0006 再犯（块形式）；**python 辅助改文件风险实例**：`l[:-0]` = 空串清空了 9 行（已恢复）——脚本改动必须逐行 diff 校验；Map 引用语义实测成立（ns_ensure 插入对调用方 Map 可见，批内多草稿共享注册）
   - 依赖：T-DM1-06
-- [ ] **T-DM2-03 冲突消解与历史**
-  - 产出：同键不同客体保留高置信度（平局取新时间戳）、被替换者保留、`conflict_history`（按时间序完整可查）
-  - 依据：衍生需求 §3.3；契约 §3
-  - 验收：TC-03（同键异值保留高置信度者；conflict_history 长度 == 2 且按时间序）
+- [x] **T-DM2-03 冲突消解与历史**（done 2026-12-10）
+  - 产出：`semantic.dyad` 冲突消解与历史子层 + engine 门面接线——`sem_conflict_champion`（键冠军/生效事实动态判定：同键全部事实中 confidence 最高者，平局取 created_at 更新者，再平局取 seq 更大者即后写入）+ `sem_conflict_history`（同键全部事实版本按时间序〔created_at 升序，平局按 seq 升序，fact_time_cmp + List.sort_by 稳定排序〕返回；未注册用户返回空表——无任何事实即无历史）+ engine `conflict_history` 门面替换 not_implemented（user_id 长度违规走 reject_invalid 计数 reject_log_count；查表经 ms.episodic.table，与 submit_fact_drafts 同源）。写入路径不变：同键异值异事件草稿照常经巩固门限落库（挑战失败者亦保留），消解语义 = 生效事实动态判定，不引入额外状态字段
+  - 依据：衍生需求 §3.3（FR-L3-03 原文：保留置信度更高者、平局保留时间戳更新者并标记冲突历史、被替换者不物理删除按 (subject,predicate) 保留、conflict_history 按时间顺序查完整历史）；契约 §3
+  - 验收：`dyad test engram/engram.dyad` **89/89 双后端（vm+interp）全绿** ✅；TC-03 双层实现——semantic 层 `test_tc03_conflict_resolution_and_history`（高置信度 0.9 者为生效事实、挑战者 0.7 落库保留、conflict_history 长度 == 2 且按时间序〔订单 created 7200000 在前、日志 18000000 在后〕、未注册用户空表、重启后双方保留 + 冠军不变 + 历史不丢）+ engine 层 `test_tc03_conflict_via_ms`（门面口径：User 轮 0/2/4 与 Assistant 轮 1/3/5 两不相交证据集，生效事实 = 高置信度者，history 长度 2 且按时间序〔created_at 同刻平局按 seq 升序〕，user_id 长度违规 InvalidQuery + reject_log_count == 1）✅；平局规则单测 `test_conflict_tie_newer_created_at_wins`（同置信度 0.9 → created_at 更新者 18000000 易主生效，旧生效者保留、历史完整）✅；同键异值同事件两路径拒绝语义不变（回归）✅；`cargo test --workspace` 全绿 ✅；`dyad check` 零告警（410 顶层声明）✅
+  - 形态偏差：「标记冲突历史」不引入 superseded 状态字段/独立段——同键全部事实版本共同构成冲突历史，生效者动态判定（重启后按同规则重判，INV-10 确定性；L3 recall 未接线，生效/被替换区分的召回级可见性随 DM3 L3 精排接线兑现）；「被替换者保留」= 挑战失败者照常经巩固门限落库（不提前淘汰），后续同客体草稿合并进该事实（confidence max 可反超易主，动态判定自然处理）；同键异值同事件仍整批拒绝（同事件内矛盾是采集错误，不可消解，T-DM2-02 语义不变）；conflict_history 为只读接口，门面直调不经事件队列（与 query_episodes 同模式）
+  - 实测语法事实（追加）：命名函数作值传递 `out.sort_by(fact_time_cmp)` 实测可用（先例 `hits.sort_by(cmp_hit)`）；`let mut best: Fact? = None` 类型注解 + 裸 None 初始化实测可用
   - 依赖：T-DM2-02
-- [ ] **T-DM2-04 L2 轮转与冷归档**
-  - 产出：单会话 10,000/全局 50,000 双层轮转、最旧 10% 转冷归档、全局淘汰跳过被引用事件（引用集合由 semantic/experience 提供）、`query_cold_archive`
-  - 依据：衍生需求 §3.2；架构设计 §2（episodic）
-  - 验收：TC-27（归档可显式查询、不进常规召回候选）；引用保护单测
+- [x] **T-DM2-04 L2 轮转与冷归档**（done 2026-12-10）
+  - 产出：`episodic.dyad` 轮转子层 + `index.dyad` 出索引 + engine 接线——①`ep_rotate(ep, referenced)`（engine 在 commit_turn 成功后调用）：单会话轮转（会话键 len:user:sid 分组计数，任一会话 ≥ `session_cap` → 该会话最旧 floor(count/10) 条〔episode_time_cmp：created_at 升序、平局 seq 升序〕转冷归档，**不跳过被引用**——归档保留记录，溯源不悬空）+ 全局淘汰（活跃总数 ≥ `global_cap` → 按 created_at 淘汰最旧事件直至 < cap，**跳过被引用事件**〔引用集合 = 调用方传入 Fact.source_episodes，DM3 补 Experience.source_trace；episodic 依赖白名单不含 semantic，防环〕）；②冷归档持久化 = 冷段（`episodes-cold-0001.jsonl`，惰性建段、段头指纹与主段一致、只追加不墓碑）+ 主段墓碑；淘汰 = 仅墓碑不进冷段；③`ep_open` 两遍扫描跳过主段墓碑行（续号含墓碑 seq 只进不退）+ 冷段恢复 `archived` 列表（不加载冷向量，ref 复用无害已文档化）；④`ep_cold_archive`（user 精确匹配 + since_ms 下界 + limit 截断，archived 追加序 = 时间序）；⑤`ep_set_caps`（测试/调参入口，默认 10,000/50,000）；⑥`index_remove`（docs 反查 token 键 → postings 逐键摘除 → 删 docs 条目；T-DM2-01 预留兑现）；engine commit_turn 轮转后对移出事件逐一出索引 + `query_cold_archive` 门面替换 not_implemented（user_id/limit〔1..=1000〕违规走 reject_invalid 计数）
+  - 依据：衍生需求 §3.2（FR-L2-02 原文：单会话 10,000 轮转、最旧 10% 转冷归档而非直接删除、全局 50,000 按 created_at 淘汰最旧非归档事件、全局淘汰跳过被引用事件、冷归档不参与召回、query_cold_archive 显式查询）；架构设计 §2；契约 §3
+  - 验收：`dyad test engram/engram.dyad` **93/93 双后端（vm+interp）全绿** ✅；TC-27 双层——episodic 层 `test_tc27_cold_archive_rotation`（默认上限 10,000/50,000 断言；session_cap=10 达限 → 最旧 1 条〔seq 0〕归档、活跃 9、向量同步移出；query user 过滤/since_ms 下界/limit 截断；未达限零归档幂等；重启墓碑跳过 + 冷段恢复 + 续号含墓碑）+ engine 层 `test_tc27_cold_via_ms`（commit_turn 自动轮转；归档事件不进常规召回 hits、不出现在倒排粗筛候选；query_cold_archive 门面可查；limit 违规 InvalidQuery + reject_log_count）✅；引用保护单测 `test_global_eviction_skips_referenced`（global_cap=8：淘汰序 seq0→跳过被引用 seq1→seq2/seq3 淘汰至 7<8 停、淘汰≠归档、重启后被引用者仍在）✅；`index_remove` 回归 `test_index_remove_and_readd`（摘除/未入库 false/再入幂等键释放/共享 token 键余项保留）✅；`cargo test --workspace` 全绿 ✅；`dyad check` 零告警（425 顶层声明）✅
+  - 形态偏差：①"最旧 10%" 实现取 floor(count/10)（10,000 恰为 1,000；count 超限时近似 10%）；②归档事件向量不随冷段恢复内存（archived 不进召回，embedding_ref 可能与活跃 ref 复用——next_ref 只按活跃记录推算；ref 仅经 ep_vector 解析活跃向量，无碰撞路径）；③轮转/淘汰的移出判定每 commit_turn 全量扫描（O(活跃数)/commit，受控规模可接受；增量计数随 T-DM2-07 分账实测一并评估）；④全局淘汰遇全量被引用时零淘汰（best-effort，FR 未要求报错）
+  - 实测语法事实（追加）：**空 Map 字面量默认推断 Map[String, ?]**——`let mut m: Map[Int, Bool] = {}` 报 D0122「空 Map 字面量缺少类型上下文」且注解不参与推断 → 非字符串键用字符串化键规避（`"{ref}"`）；`Map.items()` 迭代中重建列表字段安全（counts 先建后用）
   - 依赖：T-DM2-02
-- [ ] **T-DM2-05 衰减与容量治理**
-  - 产出：`governance.dyad`——各层半衰期衰减（L2 7 天/L3 30 天/Exp 60 天/L4 取 L3；L1 不衰减；基准 last_access；math.exp）、L3 90% 触发清理、治理周期两形态（嵌入式档上层显式调用；服务器档 spawn+join_timeout 轮询）、分片执行（批 ≤10,000）
-  - 依据：衍生需求 §3.6 FR-G-01/02；架构设计 §3.6；契约 §3
-  - 验收：TC-35（mono_ms 差值轮询实测：空闲时 checkpoint/治理执行计数 ≥1）；衰减值随 last_access 单调确定；L1 权重不随 decay 变化；服务器档轮询可靠性结论落开放问题 #5
+- [x] **T-DM2-05 衰减与容量治理**（done 2026-12-10）
+  - 产出：`governance.dyad`（常量 + 纯函数 + 编排；Dyad 无 const 声明 → 零参 pub fn 定案：half_life_ms_episodic 7 天/semantic 30 天/experience 60 天〔L4 取 L3，随 DM3〕、l3_capacity_default 100,000、l3_cleanup_min_weight 0.1、govern_interval_ms 10 分钟、shard_max 10,000）+ 记忆层衰减循环——`ep_decay`/`sem_decay`（分片 while 双层循环批 ≤shard 条；w2 < f.weight 严格变小才改写 = now ≤ last_access 时钟不前推零副作用；衰减值随 last_access 单调确定；改写 = 内存引用突变 + 墓碑 + 同 seq 重写持久化〔`ep_persist_update`/`sem_persist_update`（T-DM2-02 私有改名公开）〕；decay_fn 由 governance 传入避免治理 → 记忆层反依赖成环）+ `sem_cleanup`（facts ≥ capacity*9/10 触发线 → 移除 weight < min_weight 条目〔墓碑物理删除不归档〕，单次 ≤shard 条余量下次治理继续，未达触发线零副作用）+ `sem_set_capacity`（测试覆盖入口）+ engine 接线——`gov_decay_weight` 纯函数（exp(-Δt/τ)，基准 last_access）、`gov_decay_all`（L2+L3 一次跑完）、`gov_cleanup_l3`、MemorySystem += last_governance_ms/governance_count（ms_new/expect_ms 两处构造 + ms_reset_timers 重置）、`ms_governance_pass`（衰减 + 清理，失败仅 log.warn 不中断循环、成功才推进基准与计数）、`ms_maybe_governance`（ms_now 差值 ≥ 10 分钟触发，服务器档挂在 ms_loop_once 空闲滴答）、`decay`/`consolidate` 门面替换 not_implemented（now<0 走 reject_invalid 计数；consolidate = gov_cleanup_l3，巩固不重复写 FR-L3-02）
+  - 依据：衍生需求 §3.6 FR-G-01/FR-G-02、FR-L3-04；架构设计 §3.6；契约 §3
+  - 验收：`dyad test engram/engram.dyad` **97/97 双后端（vm+interp）全绿** ✅；TC-35 双形态——`test_tc35_governance_timers`（时钟注入：1000000 重置基准 → 1004999 滴答双计数 0〔未达 5s/10min 档〕→ 1005000 checkpoint 1/governance 0〔空闲 5s 档〕→ 1600000 governance 1/checkpoint 2〔空闲 10 分钟档〕）+ 嵌入式档 `test_gov_decay_and_consolidate_via_ms`（decay 门面：L2 6 条 + L3 1 条全部改写 n==7、L1 条目数不变、ep0.weight < 1e-4〔exp(-42.9)〕、f0.weight < 0.1〔exp(-10)〕、now<0 InvalidQuery + reject_log_count；consolidate 门面：L3 90% 清理）✅；衰减层单测 `test_ep_decay_weights`（7 天档：时钟不前推 n==0、now = last_access+1τ 全部改写 n==6、末条 weight ∈ (0.367,0.368)、更早条目衰减更深〔单调确定〕、重启墓碑+同 seq 重写恢复权重）+ `test_sem_decay_and_capacity_cleanup`（30 天档 + capacity=2 触发线 1：A〔Δt≈11τ，w≈1.7e-5〕清理、B〔Δt=1τ，w≈0.368〕保留、重启删除不复活、未达触发线零副作用）✅；治理接线回归（test_tc35 之后全量 97 项含既有 TC 全绿）✅；`cargo test --workspace` 全绿 ✅；`dyad check` 零告警（449 顶层声明）✅；服务器档轮询可靠性结论落开放问题 #5（连续运行偏差实测报告随 DM3 轮询任务，本任务交付时钟注入单档实测）
+  - 形态偏差：①「半衰期」= 指数时间常数 τ（衰减与综合评分 recency 同式 exp(-Δt/τ)，非严格减半周期，命名沿用规格原文）；②重复治理对同一 last_access 区间产生复利衰减（偏离连续衰减理论值，声明；访问强化 DM3 RTR 重置基准后自然缓解）；③清理阈值 0.1 为 Dyad 版定案（原文未定值）；④episodic/semantic 测试持本地 t_decay 函数副本（依赖白名单 governance → {episodic, semantic} 单向防环，公式一致性由 engine 层 gov 回归锁定）；⑤治理失败仅日志不推进基准（下轮重试，不中断事件循环）
+  - 实测语法事实（追加）：**「墓碑 + 同 seq 重写」更新与正向恢复扫描冲突**——ep_open 正向两遍扫描〔先收集全部墓碑键再跳过〕会把墓碑**之后**的同 seq 重写行误判为墓碑命中，衰减过的条目重启后**全部消失**（探针实测：reopen episodes=0）；sem_open 正向「后记录胜出」去重则相反——清理墓碑位于衰减重写行**之后**时不感知，被清理事实复活（reopen facts=2≠1）。正确形态 = **两遍终态判定**：第一遍记录每 id 最后行位置 + 最后一行是记录（存活）还是墓碑（已删），第二遍正向仅解析存活 id 的最终记录行（跳过被重写覆盖的旧版本与已删除 id，保持提交顺序）；**逆序单遍扫描不可取**——恢复顺序颠倒（episodes[0]=seq5）破坏提交序断言。`case Err(_) =>` 后赋值/多语句必须块形式 `case Err(_):`（ms_governance_pass 再犯同修）
   - 依赖：T-DM2-03
 - [ ] **T-DM2-06 clear_user 与命名空间收口**
   - 产出：`ClearTask` 分片状态机（墓碑 → 强制 compaction → P3 复扫 → 清除凭证追加审计段，不通过返回值暴露）；不存在/已清除幂等 Ok
@@ -228,3 +238,7 @@
 | 2026-12-09 | T-DM1-02 完成（JSONL 段存储与行级校验，16/16 双后端全绿；TC-37 关闭）；写路径 Bool 化回写契约 §3；行形态取校验信封；换行走 JSON `\n` 转义、`%` 缺失走商差法、V 单变量规则记入任务栏 | storage.dyad 编译实测（详见任务栏） |
 | 2026-12-09 | T-DM1-03 完成（MemoryId 续号与命名空间表，22/22 双后端全绿）；命名空间表 Map→`List[(String, Int)]`（Dyad Map 无插入原语），挂架构设计 §2 同步项；元组 `.0` 不支持与臂内赋值坑记入任务栏 | engine.dyad + storage.recover_next_seq 编译实测（详见任务栏） |
 | 2026-12-09 | 语言更新 A+B 批（Dyad 本身）：json `\uXXXX` 转义修复（A1）、fs.remove_all 幂等（A2）、裸变体模式告警 D0117（B1）、`case =>` 报错定位修正（B2）；T-DM1-01~03 代码回访——裸 `case None` 改 `case None()`、`nl()` 简化、4 处清理分支简化，`dyad check` 零告警、22/22 双后端回归绿 | 全量 687 测试绿 + release 构建（详见待办清单「语言更新批」） |
+| 2026-12-09 | T-DM1-04~06 完成（占位嵌入器与校准 34/34、WorkingMemory 41/41、EpisodeLog 48/48 双后端绿）；TC-30/34 关闭 | 详见任务栏 |
+| 2026-12-10 | T-DM1-07~12 完成（engine 骨架 54/54、精确 Top-K 召回 56/56、commit_turn 校验链 58/58、归属校验 59/59、HTTP 形态 65/65、性能实测回填）；**DM1 出口达标**（TC-01/05/16/23/29/30/34/37 通过） | 详见任务栏与测试计划 §7 |
+| 2026-12-10 | T-DM2-01~05 完成（倒排索引 73/73、FactDraft 巩固 86/86、冲突消解 89/89、L2 轮转冷归档 93/93、衰减与容量治理 97/97 双后端绿）；TC-02/03/27/31/41 关闭，TC-05/32/35 按 DM2 范围部分验收 | 详见任务栏；下一步 T-DM2-06 |
+| 2026-12-10 | 文档同步修正：总览表状态列（DM1 done / DM2 doing）、待办清单下一步与 json.parse 已知限制表述、测试计划 TC 状态列 | 消除文档滞后 |

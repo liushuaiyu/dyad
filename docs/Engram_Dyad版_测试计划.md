@@ -22,10 +22,10 @@
 | TC | 测试位置 | 量化断言要点 | 任务 | 状态 |
 |---|---|---|---|---|
 | TC-01 | `tests_working.dyad::test_tc01_cache_hit` | 第 2 次同上下文命中；`mono_ms` 差值 < 1 ms（32 轮满载）；返回条数 1 | T-DM1-05 | done |
-| TC-02 | `tests_consolidate.dyad::test_tc02_consolidate` | 3 事件跨 2h 草稿提交后 Fact 数 +1；confidence == 提交值（首次取草稿值；重复提交取 max 由 TC-41 断言） | T-DM2-02 | todo |
-| TC-03 | `tests_consolidate.dyad::test_tc03_conflict` | 同键异值保留高置信度者；conflict_history 长度 == 2 且按时间序 | T-DM2-03 | todo |
+| TC-02 | `tests_consolidate.dyad::test_tc02_consolidate` | 3 事件跨 2h 草稿提交后 Fact 数 +1；confidence == 提交值（首次取草稿值；重复提交取 max 由 TC-41 断言） | T-DM2-02 | done |
+| TC-03 | `tests_consolidate.dyad::test_tc03_conflict` | 同键异值保留高置信度者；conflict_history 长度 == 2 且按时间序 | T-DM2-03 | done |
 | TC-04 | `tests_graph.dyad::test_tc04_diffusion` | 2 跳候选按激活值降序；结果集不含第 3 跳节点（深度均 ≤2） | T-DM3-02 | todo |
-| TC-05 | `tests_namespace.dyad::test_tc05_isolation` | A 对 B 的 ID 执行 pin/trace/rollback → 各返回 `InvalidQuery`；HTTP 令牌 A 请求 user_id=B → 403；拒绝日志条数 == 操作次数（DM1 先验 pin+403，DM3 补 trace/rollback 后复验全表） | T-DM1-10 / T-DM4-04 | todo |
+| TC-05 | `tests_namespace.dyad::test_tc05_isolation` | A 对 B 的 ID 执行 pin/trace/rollback → 各返回 `InvalidQuery`；HTTP 令牌 A 请求 user_id=B → 403；拒绝日志条数 == 操作次数（DM1 先验 pin+403，DM3 补 trace/rollback 后复验全表） | T-DM1-10 / T-DM4-04 | doing（DM1 范围已验：跨用户 pin 拒绝 + 403 + reject_log_count；trace/rollback 随 DM3） |
 | TC-06 | `tests_namespace.dyad::test_tc06_clear` | clear_user 后：该用户 recall 空结果；P3 复扫（按完整 user_id 逐行扫描全部段与审计段）残留 == 0 | T-DM2-06 | todo |
 | TC-07 | `tests_rtr.dyad::test_tc07_assimilation` | 5 次同向消费后 receipt.drift_after 严格递增；cos(e', q) > cos(e0, q) | T-DM3-03 | todo |
 | TC-08 | `tests_rtr.dyad::test_tc08_drift_guard` | D>0.15 后 `anchored==true` 持久化（JSONL 条目字段）；随后 20 次消费 channel 恒为 Anchored、e==e0；rollback 至未锚定版本后 anchored==false | T-DM3-03/04 | todo |
@@ -36,7 +36,7 @@
 | TC-13 | `tests_experience.dyad::test_tc13_reuse` | 相似度 0.8 任务召回含该经验；hit.content == guidance 原文；召回并经 commit_turn 消费后 reuse_count 与 access_count 各 +1（recall 本身不更新持久化计数） | T-DM3-06 | todo |
 | TC-14 | `tests_experience.dyad::test_tc14_conflict` | 新 V > 旧 value → 旧经验 `superseded_by == 新 id`；溯源链含判定依据标记（结构化/显式） | T-DM3-06 | todo |
 | TC-15 | `tests_forms.dyad::test_tc15_lib`（改写） | 宿主 import 源码包：同一操作序列与 HTTP 形态语义相等（content/score/receipt 值相等；浮点经 JSON 序列化不要求逐字节一致） | T-DM4-02 | todo |
-| TC-16 | `tests_forms.dyad::test_tc16_http` | 127.0.0.1:port 可达；0.0.0.0 bind 被拒（脚本断言）；同序列结果一致（除库形态专属接口与 admin 限制外能力集一致） | T-DM1-11 | todo |
+| TC-16 | `tests_forms.dyad::test_tc16_http` | 127.0.0.1:port 可达；0.0.0.0 bind 被拒（脚本断言）；同序列结果一致（除库形态专属接口与 admin 限制外能力集一致） | T-DM1-11 | done（DM1：回环可达/非回环拒绝/curl 冒烟通过；跨形态同序列一致随 T-DM4-02 复验） |
 | TC-17 | `tests_forms.dyad::test_tc17_mcp` | stdio 子进程双向 JSON-RPC 往返成功（io.stdin_line 回环）；stdout 无协议外字节；除库形态专属接口外能力集一致（全局治理直接可用） | T-DM4-01 | todo |
 | TC-18 | `tests_forms.dyad::test_tc18_single_facade`（改写） | 源码扫描：门面函数集仅 1 处定义（api.dyad 导出面）；三形态同用例回归通过 | T-DM4-02 | todo |
 | TC-19 | `tests_rtr.dyad::test_tc19_trigger_chain` | consumed=2（均非 Working 层）→ receipt 恰 2 条；Working 层 consumed 不产生凭证；双召回合并提交通过；伪造 token / 跨用户 consumed → `InvalidQuery` 且 0 条 Episode、0 条 receipt | T-DM3-03/05 | todo |
@@ -47,21 +47,21 @@
 | TC-24 | `tests_migration.dyad::test_tc24_reindex` | 迁移期并发召回可用；切换后段首 _meta 行指纹 == 新 Embedder id/dim；注入失败 → status==RolledBack；成功 → Succeeded 且 failed==0 | T-DM3-07 | todo |
 | TC-25 | `tests_privacy.dyad::test_tc25_p123` | P1：API 面无向量反演接口（签名审计）；P2：JSONL 行扫描命中数 == 0（身份证/银行卡/API Key 模式）；P3：clear_user 后按完整 user_id 复扫 == 0 | T-DM4-03 | todo |
 | TC-26 | `tests_namespace.dyad::test_tc26_prefix`（改写） | 300 用户注册：prefix 序号两两唯一（0..299 连续分配）；各自写入/读取/清除互不影响；清除其一后其余用户数据完整；身份判定按完整 user_id（原"碰撞加盐重算"场景不复存在，衍生需求 §2.2） | T-DM2-06 | todo |
-| TC-27 | `tests_episodic.dyad::test_tc27_cold` | 轮转触发后 query_cold_archive 返回 ≥1 条；常规 recall 候选中不含归档 ID | T-DM2-04 | todo |
+| TC-27 | `tests_episodic.dyad::test_tc27_cold` | 轮转触发后 query_cold_archive 返回 ≥1 条；常规 recall 候选中不含归档 ID | T-DM2-04 | done |
 | TC-28 | `tests_engine.dyad::test_tc28_abstraction` | a=0.9 与 a=0.2 同查询：得分差 == base×0.2×0.7（±1e-6）；凭证含 a | T-DM3-06 | todo |
 | TC-29 | `tests_working.dyad::test_tc29_counter` | 注入计数器后条目按新计量重算；超限淘汰条数 == 重算后超限数；以 `builtin_token_counter` 重新注入后恢复内置近似计量（无独立移除接口） | T-DM1-05 | done |
 | TC-30 | `engram/calibrate.dyad::main` | 受控语料输出相似度分布 + 建议阈值（placeholder-v1，**不沿用 0.55**）；同语料两次运行结果一致；阈值回填衍生需求 §3.9 | T-DM1-04 | done（阈值 0.2335，正负例不分离见 §3.9 回填） |
-| TC-31 | `tests_draft.dyad::test_tc31_drafts` | 仅提交 FactDraft/RelationDraft（无任何 NLP 路径）→ Fact 与边数正确增长 | T-DM2-02 | todo |
-| TC-32 | `tests_draft.dyad::test_tc32_cross_user` | 引用他人 Episode/Fact 的草稿被拒且条目数 +0；日志 reason==cross_user | T-DM2-02 / T-DM3-01 | todo |
+| TC-31 | `tests_draft.dyad::test_tc31_drafts` | 仅提交 FactDraft/RelationDraft（无任何 NLP 路径）→ Fact 与边数正确增长 | T-DM2-02 | done（DM2：FactDraft 驱动增长；RelationDraft 边数随 T-DM3-01） |
+| TC-32 | `tests_draft.dyad::test_tc32_cross_user` | 引用他人 Episode/Fact 的草稿被拒且条目数 +0；日志 reason==cross_user | T-DM2-02 / T-DM3-01 | doing（Episode/Fact 侧已验；Relation 随 T-DM3-01） |
 | TC-33 | `tests_experience.dyad::test_tc33_guidance` | 复用时 hit.content == guidance；空/超 2048 拒绝入库 | T-DM3-06 | todo |
 | TC-34 | `tests_episodic.dyad::test_tc34_reply` | 先 recall 取得有效 recall_tokens，commit 后 User/Assistant 各 +1 条 Episode，embedding_ref 分别指向 query/reply 向量 | T-DM1-06 | done（DM1 范围：凭据校验链随 T-DM1-09 接入，当前双轮写入与向量引用已验） |
-| TC-35 | `tests_event_loop.dyad::test_tc35_timer` | 空闲 10min/5s（时钟注入加速 + mono_ms 差值轮询实测）→ 治理与 checkpoint 执行计数 ≥1；迁移任务推进 ≥1 批 | T-DM2-05 / T-DM3-07 | todo |
+| TC-35 | `tests_event_loop.dyad::test_tc35_timer` | 空闲 10min/5s（时钟注入加速 + mono_ms 差值轮询实测）→ 治理与 checkpoint 执行计数 ≥1；迁移任务推进 ≥1 批 | T-DM2-05 / T-DM3-07 | doing（治理/checkpoint 时钟注入双档已验；迁移批推进随 T-DM3-07） |
 | TC-36 | `tests_rtr.dyad::test_tc36_tx_a/_b` | a：注入索引更新失败 → 向量段无新 RewriteDelta、embedding_ref 未变、无悬挂状态（副本-提交回滚）；b：注入 RTR 失败 → 0 条 Episode、L1 与 access_count 不变（commit_turn 整笔回滚） | T-DM3-05 | todo |
 | TC-37 | `engram/storage.dyad::test_tc37_corrupted_line_skipped`（内联） | 篡改 1 行 JSONL 内容使 checksum 失配 → 重读时跳过该行 + log.warn 1 条 + 进程存活；其余 N-1 行全部可读 | T-DM1-02 | done |
 | TC-38 | `tests_rtr.dyad::test_tc38_archive` | >100 万凭证触发 FIFO → trace.archived_count>0；oldest_available_version == 窗口内最早可回滚版本；rollback 至归档且窗口内版本成功（冷存储读取）；至窗口外返回 InvalidQuery | T-DM3-04 | todo |
 | TC-39 | `tests_migration.dyad::test_tc39_remote` | 远程路径下 reindex_embeddings → InvalidQuery；pending/submit 分批期间并发召回可用；内核 embed 调用计数（本地占位嵌入器埋点）== 0 | T-DM3-07 | todo |
 | TC-40 | `tests_graph.dyad::test_tc40_activation_threshold` | 激活 0.2 的 2 跳节点 + min_similarity=0.55 → 返回该节点 | T-DM3-02 | todo |
-| TC-41 | `tests_consolidate.dyad::test_tc41_reuse` | 同事件双事实键均入库；重复提交后 Fact 数不变、source_episodes 长度增加、confidence == max(旧值, 新草稿值)；同键异值同事件被拒 | T-DM2-02 | todo |
+| TC-41 | `tests_consolidate.dyad::test_tc41_reuse` | 同事件双事实键均入库；重复提交后 Fact 数不变、source_episodes 长度增加、confidence == max(旧值, 新草稿值)；同键异值同事件被拒 | T-DM2-02 | done |
 | TC-42 | `tests_rtr.dyad::test_tc42_snapshot` | 改写 20 次（v21）→ rollback v21 成功；rollback v1 → InvalidQuery；trace 可查 v1 元数据 | T-DM3-04 | todo |
 
 ## 3. 不变量测试
