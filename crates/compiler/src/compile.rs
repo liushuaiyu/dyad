@@ -32,7 +32,7 @@ const BUILTIN_SINGLE: [&str; 17] = [
 ];
 
 /// 内建两段路径（log/env/time/math/io/fs/csv/json/http/concurrent，按 segs.len()==2 分派）
-const BUILTIN_TWO: [(&str, &str); 39] = [
+const BUILTIN_TWO: [(&str, &str); 40] = [
     ("log", "info"),
     ("log", "warn"),
     ("log", "error"),
@@ -42,6 +42,7 @@ const BUILTIN_TWO: [(&str, &str); 39] = [
     ("time", "unix_ms"),
     ("time", "mono_us"),
     ("time", "unix_us"),
+    ("process", "rss_kb"),
     ("math", "exp"),
     ("math", "ln"),
     ("math", "sqrt"),

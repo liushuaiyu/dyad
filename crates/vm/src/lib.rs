@@ -732,11 +732,7 @@ impl Vm {
             TaskState::Cancelled => "Cancelled",
             TaskState::Panicked(_) => "Failed",
         };
-        Ok(Value::EnumVariant {
-            enum_name: "TaskStatus".into(),
-            variant: variant.into(),
-            payload: vec![],
-        })
+        Ok(Value::enum_variant("TaskStatus", variant, vec![]))
     }
 
     /// 任务树文本渲染（决策 #15）：concurrent.dump()。
@@ -925,7 +921,7 @@ impl Vm {
         match &t.state {
             TaskState::Done(v) => {
                 let v = v.clone();
-                if matches!(&v, Value::EnumVariant { enum_name, .. } if enum_name == "Result") {
+                if matches!(&v, Value::EnumVariant(ev) if ev.enum_name == "Result") {
                     Ok(Some(v))
                 } else {
                     Ok(Some(Value::result_ok(v)))
@@ -1217,13 +1213,9 @@ impl Vm {
             Instr::OrElseJump(target) => {
                 let matched = match self.stack.last().expect("VM 内部错误：栈下溢") {
                     // orelse（决策 #4）：Some → 载荷跳转；None → 弹出继续
-                    Value::EnumVariant {
-                        enum_name,
-                        variant,
-                        payload,
-                    } if enum_name == "Option" => {
-                        if variant == "Some" && payload.len() == 1 {
-                            OrOut::Some(payload[0].clone())
+                    Value::EnumVariant(ev) if ev.enum_name == "Option" => {
+                        if ev.variant == "Some" && ev.payload.len() == 1 {
+                            OrOut::Some(ev.payload[0].clone())
                         } else {
                             OrOut::Fall
                         }
@@ -1447,11 +1439,8 @@ impl Vm {
                         payload.len()
                     )));
                 }
-                self.stack.push(Value::EnumVariant {
-                    enum_name: ename,
-                    variant: vname,
-                    payload,
-                });
+                self.stack
+                    .push(Value::enum_variant(ename, vname, payload));
             }
             Instr::StrBuild { lits, n_interp } => {
                 let parts = self.pop_n(n_interp as usize);
@@ -1752,11 +1741,11 @@ impl Vm {
                     .unwrap_or(Value::Unit);
                 let nme = self.const_name(name);
                 match v {
-                    Value::EnumVariant {
-                        variant, payload, ..
-                    } if variant == nme && payload.len() == n as usize => {
-                        for p in payload {
-                            self.stack.push(p);
+                    Value::EnumVariant(ev)
+                        if ev.variant == nme && ev.payload.len() == n as usize =>
+                    {
+                        for p in ev.payload.iter() {
+                            self.stack.push(p.clone());
                         }
                     }
                     _ => self.jump(fail),
@@ -1775,8 +1764,8 @@ impl Vm {
                 // 裸 Ident 匹配空载荷变体 → 不绑定；否则绑定值（对齐 interp match_pattern）
                 let is_bare = matches!(
                     &v,
-                    Value::EnumVariant { variant, payload, .. }
-                        if variant == &nme && payload.is_empty()
+                    Value::EnumVariant(ev)
+                        if ev.variant == nme && ev.payload.is_empty()
                 );
                 if !is_bare {
                     let f = self.frames.last_mut().unwrap();
@@ -1943,20 +1932,12 @@ impl Vm {
             "Err" => {
                 need(1, args.len())?;
                 let e = args.into_iter().next().unwrap();
-                Ok(Some(Value::EnumVariant {
-                    enum_name: "Result".into(),
-                    variant: "Err".into(),
-                    payload: vec![e],
-                }))
+                Ok(Some(Value::enum_variant("Result", "Err", vec![e])))
             }
             "Some" => {
                 need(1, args.len())?;
                 let v = args.into_iter().next().unwrap();
-                Ok(Some(Value::EnumVariant {
-                    enum_name: "Option".into(),
-                    variant: "Some".into(),
-                    payload: vec![v],
-                }))
+                Ok(Some(Value::enum_variant("Option", "Some", vec![v])))
             }
             "None" => {
                 need(0, args.len())?;
@@ -2071,6 +2052,21 @@ impl Vm {
                     )))
                 }
             }
+            "print" | "println" => {
+                need(1, args.len())?;
+                let Value::Str(s) = &args[0] else {
+                    return Err(Flow::Panic(format!(
+                        "{path} 参数应为 String，得到 {}",
+                        display(&args[0])
+                    )));
+                };
+                if path == "print" {
+                    print!("{s}");
+                } else {
+                    println!("{s}");
+                }
+                Ok(Some(Value::Unit))
+            }
             "log.info" | "log.warn" | "log.error" => {
                 need(1, args.len())?;
                 let msg = display(&args[0]);
@@ -2087,6 +2083,10 @@ impl Vm {
                 // 决策 #15：任务树文本渲染（观测只读，AI Agent 诊断入口）
                 need(0, args.len())?;
                 Ok(Some(self.dump_tasks()))
+            }
+            "process.rss_kb" => {
+                need(0, args.len())?;
+                Ok(Some(Value::Int(dyad_interp::process_rss_kb())))
             }
             "time.mono_ms" | "time.unix_ms" | "time.mono_us" | "time.unix_us" => {
                 // 基础内建广度 P0 + T-DM1-12 微秒版：时钟值不做 parity 等值
@@ -2200,11 +2200,7 @@ impl Vm {
                     return Err(Flow::Panic("env.get 参数应为 String".into()));
                 };
                 Ok(Some(match std::env::var(k) {
-                    Ok(v) => Value::EnumVariant {
-                        enum_name: "Option".into(),
-                        variant: "Some".into(),
-                        payload: vec![Value::Str(v)],
-                    },
+                    Ok(v) => Value::enum_variant("Option", "Some", vec![Value::Str(v)]),
                     Err(_) => Value::option_none(),
                 }))
             }
@@ -2393,7 +2389,7 @@ impl Vm {
                 }
             }
         }
-        Ok(Value::Struct(sname.to_string(), Rc::new(RefCell::new(map))))
+        Ok(Value::struct_val(sname.to_string(), Rc::new(RefCell::new(map))))
     }
 
     /// 方法分派（对齐 interp call_method）：内建表 → impl 表
@@ -2406,7 +2402,7 @@ impl Vm {
     ) -> Result<MethodOut, Flow> {
         // 命名实参：impl 方法按签名绑定；内建方法按 std.dyi 契约形参名对位
         // （复用 dyad_interp::rebind_builtin_named，对齐 interp）；无契约内建仍拒绝
-        let impl_recv = matches!(recv, Value::Struct(..) | Value::EnumVariant { .. });
+        let impl_recv = matches!(recv, Value::Struct(..) | Value::EnumVariant(..));
         if !named.is_empty() && !impl_recv {
             match dyad_interp::rebind_builtin_named(&recv, name, pos, &named) {
                 None => return Err(Flow::Panic(format!("{name} 不支持命名实参"))),
@@ -2419,6 +2415,19 @@ impl Vm {
         }
         match (&recv, name) {
             // Float.to_int（2026-12-10）：截断向零（Rust `as i64`：NaN→0，溢出饱和）
+            (Value::Int(n), "chr") => {
+                // P1：Unicode 码点 → 单字符 String（非法码点/代理区 → Panic）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("chr 不需要参数".into()));
+                }
+                if *n < 0 || *n > 0x10FFFF {
+                    return Err(Flow::Panic(format!("chr 码点越界：{n}")));
+                }
+                match char::from_u32(*n as u32) {
+                    Some(c) => Ok(MethodOut::Value(Value::Str(c.to_string()))),
+                    None => Err(Flow::Panic(format!("chr 非法 Unicode 标量值：{n}"))),
+                }
+            }
             (Value::Float(x), "to_int") => {
                 if !pos.is_empty() {
                     return Err(Flow::Panic("to_int 不需要参数".into()));
@@ -2497,6 +2506,52 @@ impl Vm {
                 }
                 let out: Vec<Value> = s.chars().map(|c| Value::Int(c as u32 as i64)).collect();
                 Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
+            }
+            (Value::Str(s), "parse_int") => {
+                // P1：先 trim 再按 i64 严格解析；非法 → Err（文案双后端同源 Rust）
+                if !pos.is_empty() {
+                    return Err(Flow::Panic("parse_int 不需要参数".into()));
+                }
+                Ok(MethodOut::Value(match s.trim().parse::<i64>() {
+                    Ok(v) => Value::result_ok(Value::Int(v)),
+                    Err(e) => Value::result_err(Value::Str(e.to_string())),
+                }))
+            }
+            (Value::Str(s), "starts_with") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("starts_with 需要 1 个参数".into()));
+                }
+                let Value::Str(p) = &pos[0] else {
+                    return Err(Flow::Panic("starts_with 参数应为 String".into()));
+                };
+                Ok(MethodOut::Value(Value::Bool(s.starts_with(p.as_str()))))
+            }
+            (Value::Str(s), "ends_with") => {
+                if pos.len() != 1 {
+                    return Err(Flow::Panic("ends_with 需要 1 个参数".into()));
+                }
+                let Value::Str(p) = &pos[0] else {
+                    return Err(Flow::Panic("ends_with 参数应为 String".into()));
+                };
+                Ok(MethodOut::Value(Value::Bool(s.ends_with(p.as_str()))))
+            }
+            (Value::Str(s), "slice") => {
+                // P1：字符下标半开区间 [start, end)，与 len/find 字符语义一致
+                if pos.len() != 2 {
+                    return Err(Flow::Panic("slice 需要 2 个参数".into()));
+                }
+                let (Value::Int(a), Value::Int(b)) = (&pos[0], &pos[1]) else {
+                    return Err(Flow::Panic("slice 参数应为 Int".into()));
+                };
+                let chars: Vec<char> = s.chars().collect();
+                if *a < 0 || *b < *a || (*b as usize) > chars.len() {
+                    return Err(Flow::Panic(format!(
+                        "slice 下标越界：{a}..{b}（长度 {}）",
+                        chars.len()
+                    )));
+                }
+                let out: String = chars[*a as usize..*b as usize].iter().collect();
+                Ok(MethodOut::Value(Value::Str(out)))
             }
             (Value::Str(s), "parse_float") => {
                 // C5 批：先 trim 再按 f64 严格解析；非法 → Err（文案双后端同源 Rust）
@@ -2807,11 +2862,11 @@ impl Vm {
                 };
                 match id_or {
                     Some(id) => Ok(MethodOut::Value(self.task_status_value(id)?)),
-                    None => Ok(MethodOut::Value(Value::EnumVariant {
-                        enum_name: "TaskStatus".into(),
-                        variant: "Done".into(),
-                        payload: vec![],
-                    })),
+                    None => Ok(MethodOut::Value(Value::enum_variant(
+                        "TaskStatus",
+                        "Done",
+                        vec![],
+                    ))),
                 }
             }
             (Value::Task(t), "join") => {
@@ -2830,7 +2885,7 @@ impl Vm {
                         let inner = (**t).clone();
                         if matches!(
                             &inner,
-                            Value::EnumVariant { enum_name, .. } if enum_name == "Result"
+                            Value::EnumVariant(ev) if ev.enum_name == "Result"
                         ) {
                             Ok(MethodOut::Value(inner))
                         } else {
@@ -2874,7 +2929,7 @@ impl Vm {
                         let inner = (**t).clone();
                         if matches!(
                             &inner,
-                            Value::EnumVariant { enum_name, .. } if enum_name == "Result"
+                            Value::EnumVariant(ev) if ev.enum_name == "Result"
                         ) {
                             Ok(MethodOut::Value(inner))
                         } else {
@@ -3105,11 +3160,7 @@ impl Vm {
                 match m {
                     "status" => {
                         let (variant, payload) = status_code_variant(r.status);
-                        Ok(MethodOut::Value(Value::EnumVariant {
-                            enum_name: "Status".into(),
-                            variant: variant.into(),
-                            payload,
-                        }))
+                        Ok(MethodOut::Value(Value::enum_variant("Status", variant, payload)))
                     }
                     "body" => Ok(MethodOut::Value(Value::Str(r.body.clone()))),
                     _ => Ok(MethodOut::Value(match dyad_interp::json_parse(&r.body) {
@@ -3167,8 +3218,8 @@ impl Vm {
         named: Vec<(String, Value)>,
     ) -> Result<Option<(u32, Vec<Value>)>, Flow> {
         let tname = match recv {
-            Value::Struct(name, _) => name.clone(),
-            Value::EnumVariant { enum_name, .. } => enum_name.clone(),
+            Value::Struct(name, _) => name.to_string(),
+            Value::EnumVariant(ev) => ev.enum_name.clone(),
             _ => String::new(),
         };
         let Some(&idx) = self.prog.methods.get(&tname).and_then(|m| m.get(name)) else {
@@ -3271,12 +3322,10 @@ impl Vm {
         };
         // 只处理 Result.Err 单载荷（JoinError 同名直通；Option 无错误收敛概念）
         let (payload_ty, payload) = match &v {
-            Value::EnumVariant {
-                enum_name,
-                variant,
-                payload,
-            } if enum_name == "Result" && variant == "Err" && payload.len() == 1 => {
-                (payload_type_name(&payload[0]), payload[0].clone())
+            Value::EnumVariant(ev)
+                if ev.enum_name == "Result" && ev.variant == "Err" && ev.payload.len() == 1 =>
+            {
+                (payload_type_name(&ev.payload[0]), ev.payload[0].clone())
             }
             _ => return Ok(v),
         };
@@ -3445,15 +3494,11 @@ impl Vm {
         // 可空字段：None 直通；Some(x) 解包校验
         let v_opt;
         let v = match v {
-            Value::EnumVariant {
-                variant, payload, ..
-            } if variant == "None" && payload.is_empty() => {
+            Value::EnumVariant(ev) if ev.variant == "None" && ev.payload.is_empty() => {
                 return Ok(());
             }
-            Value::EnumVariant {
-                variant, payload, ..
-            } if variant == "Some" && payload.len() == 1 => {
-                v_opt = &payload[0];
+            Value::EnumVariant(ev) if ev.variant == "Some" && ev.payload.len() == 1 => {
+                v_opt = &ev.payload[0];
                 &v_opt
             }
             v => v,
@@ -3626,8 +3671,8 @@ impl Vm {
 /// FFI：`?` From 转换判据——err 侧载荷的类型名（Struct 名 / 枚举名，对齐 interp）
 fn payload_type_name(v: &Value) -> Option<String> {
     match v {
-        Value::Struct(name, _) => Some(name.clone()),
-        Value::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
+        Value::Struct(name, _) => Some(name.to_string()),
+        Value::EnumVariant(ev) => Some(ev.enum_name.clone()),
         _ => None,
     }
 }

@@ -20,7 +20,7 @@ use api.{MemoryId, Fact, FactDraft, Episode, Role}
 
 use error.{MemoryError}
 
-use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, append_tombstone, read_segment, ns_ensure}
+use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, append_tombstone, read_segment, ns_ensure, rewrite_segment}
 
 ## L3 状态：facts 内存态（重启从段恢复）；next_seq 段内续号；capacity 容量上限（T-DM2-05）
 pub struct SemanticStore:
@@ -182,6 +182,9 @@ pub fn sem_open(seg_path: String, e_fingerprint_id: String, e_dim: Int, calibrat
                                                 ))
                                         case None() => assert(false)
                                 case None() => assert(false)
+                # 续号只进不退（T-DM2-06）：强制 compaction 重写后由尾 meta.max_seq 保留历史最大 seq
+                if meta.max_seq + 1 > next_seq:
+                    next_seq = meta.max_seq + 1
     else:
         match create_segment(seg_path, SegmentMeta(format: 1, embedder_id: e_fingerprint_id, embedder_dim: e_dim, calibration: calibration, max_seq: 0)):
             case Ok(_) => assert(true)
@@ -251,6 +254,48 @@ pub fn sem_cleanup(store: SemanticStore, min_weight: Float, shard: Int) -> Resul
             case None() => keep.push(f)
     store.facts = keep
     return Ok(doomed.size())
+
+## ── T-DM2-06 clear_user 子层（FR-G-03；Fact 无 user_id，归属 = MemoryId.prefix）──
+
+## 清除阶段一：对目标 prefix 的全部 Fact 打墓碑并从内存态移除；prefix < 0（未注册）零操作
+pub fn sem_clear_user(store: SemanticStore, prefix: Int, shard: Int) -> Result[Int, MemoryError]:
+    if prefix < 0:
+        return Ok(0)
+    let mut doomed: Map[String, Bool] = {}
+    let mut n = 0
+    for f in store.facts:
+        if f.id.prefix == prefix:
+            match append_tombstone(store.seg_path, f.id):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            let k = "{f.id.prefix}:{f.id.seq}"
+            let _ = doomed.insert(k, true)
+            n = n + 1
+    if n == 0:
+        return Ok(0)
+    let mut keep: List[Fact] = []
+    for f in store.facts:
+        let k = "{f.id.prefix}:{f.id.seq}"
+        match doomed.get(k):
+            case Some(_) => assert(true)
+            case None() => keep.push(f)
+    store.facts = keep
+    return Ok(n)
+
+## 清除阶段二：强制 compaction——facts 段按内存终态重建（仅存活 Fact，保留 next_seq 续号 meta）
+pub fn sem_clear_compact(store: SemanticStore) -> Result[Unit, MemoryError]:
+    let mut recs: List[Map[String, V]] = []
+    for f in store.facts:
+        match fact_record(f, f.id.prefix):
+            case Err(er) => return Err(er)
+            case Ok(rec):
+                recs.push(rec)
+    let meta = SegmentMeta(format: store.meta.format, embedder_id: store.meta.embedder_id, embedder_dim: store.meta.embedder_dim, calibration: store.meta.calibration, max_seq: store.next_seq - 1)
+    if fs.exists(store.seg_path):
+        match rewrite_segment(store.seg_path, meta, recs):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
+    return Ok(())
 
 ## ── T-DM2-05 衰减与清理测试 ──────────────────────────────────────────
 

@@ -284,6 +284,8 @@ arg         = expr | IDENT ":" expr ;    (* 命名参数必须在位置参数之
 ```
 match_expr  = "match" expr ":" INDENT match_arm { NEWLINE match_arm } DEDENT ;
 match_arm   = "case" pattern "=>" expr          (* 单表达式臂 *)
+            | "case" pattern "=>" assign        (* 同行单条赋值臂（P1 2026-12-18） *)
+            | "case" pattern "=>" block         (* 换行缩进块臂（P1 2026-12-18） *)
             | "case" pattern block ;            (* 多语句臂 *)
 ```
 

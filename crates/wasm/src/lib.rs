@@ -342,14 +342,15 @@ impl WasmBackend {
         // vec![Value::Unit; size]——线性内存重跑幂等；wasmtime 50 无 fill，
         // 用 write 写零页）
         let size = dyad_native::lower::buf_sizes(&self.prog)[main_idx as usize];
-        let zeros = vec![0u8; size * 80];
+        let vsz = std::mem::size_of::<Value>();
+        let zeros = vec![0u8; size * vsz];
         self.memory
             .write(&mut self.store, self.fb_off as usize, &zeros)
             .map_err(|e| format!("主帧清零失败：{e}"))?;
         // 直调帧栈指针复位（帧栈区基址 = 主帧末尾；正常路径各层直调/shim 已
         // LIFO 恢复，此处防御异常中断后的重跑幂等）。槽位 = 线性内存镜像区
         // 末尾 8B
-        let fsp_bytes = (self.fb_off + (size * 80) as u32) as i32;
+        let fsp_bytes = (self.fb_off + (size * vsz) as u32) as i32;
         self.memory
             .write(
                 &mut self.store,

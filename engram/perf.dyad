@@ -9,11 +9,13 @@
 #
 # 时钟：time.mono_us 微秒分辨率（T-DM1-12 能力），样本统一换算为毫秒输出。
 
-use api.{MemorySystemConfig, RetrievalQuery, Context, MemoryLayer, RecallReceipt, MemoryId}
+use api.{MemorySystemConfig, RetrievalQuery, Context, MemoryLayer, RecallReceipt, MemoryId, Episode, Fact, Role}
 
 use embedder.{Embedder, new_placeholder, embed}
 
 use engine.{MemorySystem, MsReceipt, MemoryRequest, MemoryResponse, ms_new, recall, commit_turn, ms_enqueue, ms_loop_once}
+
+use index.{InvertedIndex, index_rebuild}
 
 ## 一组样本的统计量（毫秒）
 pub struct PerfStats:
@@ -101,6 +103,226 @@ fn perf_turn(ms: MemorySystem, text: String, reply: String, now: Int):
     match commit_turn(ms, ctx):
         case Ok(_) => assert(true)
         case Err(_) => assert(false)
+
+## ── T-DM2-07 内存分账与索引重建时限实测 ────────────────────────────
+## 口径：process.rss_kb()（P2 跨平台内建：Linux /proc → Unix ps → Windows PowerShell，
+## 不可用返回 -1）；分阶段常驻不释放，取相邻阶段 RSS 增量除以对象数 →
+## 每条常驻内存（含 Dyad 值模型装箱开销：struct = Rc<RefCell<HashMap>>）。
+
+fn rss_kb() -> Int:
+    return process.rss_kb()
+
+fn perf_float_vec(dim: Int, seed: Int) -> List[Float]:
+    let mut v: List[Float] = []
+    let mut i = 0
+    while i < dim:
+        v.push((seed + i) * 0.001)
+        i = i + 1
+    return v
+
+fn perf_ep(p: Int, s: Int, text: String) -> Episode:
+    return Episode(id: MemoryId(prefix: p, layer: 2, seq: s), user_id: "alice", session_id: 1, role: Role.User(), content: text, created_at: 100 + s, weight: 1.0, last_access: 100 + s, access_count: 0, abstraction: 0.0, anchored: false, grounded_keys: [], embedding_ref: s)
+
+fn perf_fact(p: Int, s: Int, emb: List[Float]) -> Fact:
+    return Fact(id: MemoryId(prefix: p, layer: 3, seq: s), subject: "subj{s}", predicate: "pred{s}", object: "obj{s}", confidence: 0.9, embedding: emb, critical: false, abstraction: 0.0, source_episodes: [MemoryId(prefix: p, layer: 2, seq: s)], created_at: 100 + s, last_access: 100 + s, access_count: 0, anchored: false, weight: 1.0)
+
+fn perf_receipt(s: Int, emb: List[Float]) -> MsReceipt:
+    let mut cands: List[MemoryId] = []
+    let mut j = 0
+    while j < 8:
+        cands.push(MemoryId(prefix: 0, layer: 2, seq: s + j))
+        j = j + 1
+    return MsReceipt(user_id: "alice", session_id: 1, receipt: RecallReceipt(token: s, query_embedding: emb, candidate_ids: cands))
+
+## 分账实测结果（含服务器档 dim=128 / 嵌入式档 dim=64 两口径与 512/64 MB 投影）
+pub struct MemBundle:
+    base_kb: Int
+    ep_n: Int
+    ep128_kb: Int
+    ep64_kb: Int
+    idx_kb: Int
+    fact128_n: Int
+    fact128_kb: Int
+    fact64_n: Int
+    fact64_kb: Int
+    rcpt_n: Int
+    rcpt128_kb: Int
+    rcpt64_kb: Int
+    bytes_ep128: Float
+    bytes_ep64: Float
+    bytes_idx: Float
+    bytes_fact128: Float
+    bytes_fact64: Float
+    bytes_rcpt128: Float
+    bytes_rcpt64: Float
+    # 服务器档（dim=128，原始上限：L2 5 万 / L3 10 万 / 凭据 1 万）
+    srv_l2_mb: Float
+    srv_l3_mb: Float
+    srv_idx_mb: Float
+    srv_rcpt_mb: Float
+    srv_total_mb: Float
+    # 嵌入式档（dim=64，L3 5 千 / 凭据 1 万；L2 原始 5 万与缩减 1 万两口径）
+    emb_l2_50k_mb: Float
+    emb_l2_10k_mb: Float
+    emb_l3_mb: Float
+    emb_idx_50k_mb: Float
+    emb_idx_10k_mb: Float
+    emb_rcpt_mb: Float
+    emb_total_50k_mb: Float
+    emb_total_10k_mb: Float
+    rss_after_kb: Int
+    objects: Int
+
+pub fn perf_mem_run() -> Option[MemBundle]:
+    let base = rss_kb()
+    if base <= 0:
+        return None
+    # 阶段 1：Episode + dim=128 向量
+    let ep_n = 5000
+    let mut eps128: List[Episode] = []
+    let mut vecs128: List[(Int, List[Float])] = []
+    let mut i = 0
+    while i < ep_n:
+        eps128.push(perf_ep(0, i, "记忆 {i} 部署 docker 服务缓存"))
+        vecs128.push((i, perf_float_vec(128, i)))
+        i = i + 1
+    let r1 = rss_kb()
+    # 阶段 2：倒排索引（由 dim=128 的 5000 条 Episode 重建）
+    let idx = index_rebuild(eps128)
+    let r2 = rss_kb()
+    # 阶段 3：Episode + dim=64 向量
+    let mut eps64: List[Episode] = []
+    let mut vecs64: List[(Int, List[Float])] = []
+    let mut j = 0
+    while j < ep_n:
+        eps64.push(perf_ep(0, j, "记忆 {j} 部署 docker 服务缓存"))
+        vecs64.push((j, perf_float_vec(64, j)))
+        j = j + 1
+    let r3 = rss_kb()
+    # 阶段 4：Fact + dim=128 向量
+    let fact128_n = 3000
+    let mut facts128: List[Fact] = []
+    let mut k = 0
+    while k < fact128_n:
+        facts128.push(perf_fact(0, k, perf_float_vec(128, k)))
+        k = k + 1
+    let r4 = rss_kb()
+    # 阶段 5：Fact + dim=64 向量
+    let fact64_n = 2000
+    let mut facts64: List[Fact] = []
+    let mut k2 = 0
+    while k2 < fact64_n:
+        facts64.push(perf_fact(0, k2, perf_float_vec(64, k2)))
+        k2 = k2 + 1
+    let r5 = rss_kb()
+    # 阶段 6：凭据（dim=128 与 dim=64 各 2000 条，候选 8 条）
+    let rcpt_n = 2000
+    let mut rcpts128: List[MsReceipt] = []
+    let mut m = 0
+    while m < rcpt_n:
+        rcpts128.push(perf_receipt(m, perf_float_vec(128, m)))
+        m = m + 1
+    let r6 = rss_kb()
+    let mut rcpts64: List[MsReceipt] = []
+    let mut m2 = 0
+    while m2 < rcpt_n:
+        rcpts64.push(perf_receipt(m2, perf_float_vec(64, m2)))
+        m2 = m2 + 1
+    let r7 = rss_kb()
+    let ep128_kb = r1 - base
+    let idx_kb = r2 - r1
+    let ep64_kb = r3 - r2
+    let fact128_kb = r4 - r3
+    let fact64_kb = r5 - r4
+    let rcpt128_kb = r6 - r5
+    let rcpt64_kb = r7 - r6
+    let mb = 1024.0 * 1024.0
+    let b_ep128 = ep128_kb * 1024.0 / (ep_n * 1.0)
+    let b_ep64 = ep64_kb * 1024.0 / (ep_n * 1.0)
+    let b_idx = idx_kb * 1024.0 / (ep_n * 1.0)
+    let b_fact128 = fact128_kb * 1024.0 / (fact128_n * 1.0)
+    let b_fact64 = fact64_kb * 1024.0 / (fact64_n * 1.0)
+    let b_rcpt128 = rcpt128_kb * 1024.0 / (rcpt_n * 1.0)
+    let b_rcpt64 = rcpt64_kb * 1024.0 / (rcpt_n * 1.0)
+    # 服务器档（dim=128）原始上限投影：L2 50,000 / L3 100,000 / 凭据 10,000
+    let srv_l2 = 50000.0 * b_ep128 / mb
+    let srv_l3 = 100000.0 * b_fact128 / mb
+    let srv_idx = 50000.0 * b_idx / mb
+    let srv_rcpt = 10000.0 * b_rcpt128 / mb
+    let srv_total = srv_l2 + srv_l3 + srv_idx + srv_rcpt
+    # 嵌入式档（dim=64）：L3 5,000 / 凭据 10,000；L2 原始 50,000 与 10,000 两口径
+    let emb_l2_50k = 50000.0 * b_ep64 / mb
+    let emb_l2_10k = 10000.0 * b_ep64 / mb
+    let emb_l3 = 5000.0 * b_fact64 / mb
+    let emb_idx_50k = 50000.0 * b_idx / mb
+    let emb_idx_10k = 10000.0 * b_idx / mb
+    let emb_rcpt = 10000.0 * b_rcpt64 / mb
+    let emb_total_50k = emb_l2_50k + emb_l3 + emb_idx_50k + emb_rcpt
+    let emb_total_10k = emb_l2_10k + emb_l3 + emb_idx_10k + emb_rcpt
+    let objects = eps128.len() + vecs128.len() + idx.docs.size() + eps64.len() + vecs64.len() + facts128.len() + facts64.len() + rcpts128.len() + rcpts64.len()
+    return Some(MemBundle(
+        base_kb: base,
+        ep_n: ep_n,
+        ep128_kb: ep128_kb,
+        ep64_kb: ep64_kb,
+        idx_kb: idx_kb,
+        fact128_n: fact128_n,
+        fact128_kb: fact128_kb,
+        fact64_n: fact64_n,
+        fact64_kb: fact64_kb,
+        rcpt_n: rcpt_n,
+        rcpt128_kb: rcpt128_kb,
+        rcpt64_kb: rcpt64_kb,
+        bytes_ep128: b_ep128,
+        bytes_ep64: b_ep64,
+        bytes_idx: b_idx,
+        bytes_fact128: b_fact128,
+        bytes_fact64: b_fact64,
+        bytes_rcpt128: b_rcpt128,
+        bytes_rcpt64: b_rcpt64,
+        srv_l2_mb: srv_l2,
+        srv_l3_mb: srv_l3,
+        srv_idx_mb: srv_idx,
+        srv_rcpt_mb: srv_rcpt,
+        srv_total_mb: srv_total,
+        emb_l2_50k_mb: emb_l2_50k,
+        emb_l2_10k_mb: emb_l2_10k,
+        emb_l3_mb: emb_l3,
+        emb_idx_50k_mb: emb_idx_50k,
+        emb_idx_10k_mb: emb_idx_10k,
+        emb_rcpt_mb: emb_rcpt,
+        emb_total_50k_mb: emb_total_50k,
+        emb_total_10k_mb: emb_total_10k,
+        rss_after_kb: r7,
+        objects: objects,
+    ))
+
+## 索引重建时限实测结果
+pub struct RebuildBundle:
+    n: Int
+    total_ms: Int
+    ms_per_1k: Float
+    docs: Int
+    postings: Int
+    rss_before_kb: Int
+    rss_after_kb: Int
+
+## 全量重建：N 条 Episode 内存态 → index_rebuild 计时（10 万条验收口径）
+pub fn perf_rebuild_run(n: Int) -> RebuildBundle:
+    let rb = rss_kb()
+    let mut eps: List[Episode] = []
+    let mut i = 0
+    while i < n:
+        eps.push(perf_ep(0, i, "第 {i} 条记忆 部署 docker 服务 缓存 索引 重建"))
+        i = i + 1
+    let t0 = time.mono_us()
+    let idx = index_rebuild(eps)
+    let t1 = time.mono_us()
+    let ms = (t1 - t0) / 1000
+    let mut per1k = ms * 1.0 / (n * 1.0 / 1000.0)
+    if n <= 0:
+        per1k = 0.0
+    return RebuildBundle(n: n, total_ms: ms, ms_per_1k: per1k, docs: idx.docs.size(), postings: idx.postings.size(), rss_before_kb: rb, rss_after_kb: rss_kb())
 
 ## 主入口：返回 None = 环境准备失败；成功则返回全部实测值
 pub fn perf_run(dir: String) -> Option[PerfBundle]:

@@ -9,7 +9,8 @@ mod value;
 
 pub use interp::{
     apply_binop, csv_read_rows, fs_io, http_client_request, json_parse, json_stringify, num_cmp,
-    rebind_builtin_named, require_args, status_code_variant, unwrap_err, value_order,
+    process_rss_kb, rebind_builtin_named, require_args, status_code_variant, unwrap_err,
+    value_order,
 };
 pub use interp::{value_eq, wildcard_match, Flow, Interp, RunOutcome, SnippetOut};
 pub use value::{

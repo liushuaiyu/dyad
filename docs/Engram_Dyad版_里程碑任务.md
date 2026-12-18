@@ -11,7 +11,7 @@
 | 里程碑 | 交付物 | 出口条件（可执行） | 状态 |
 |---|---|---|---|
 | DM1 | 存储层（JSONL 段+校验和+续号）+ L1/L2 + 占位嵌入器 + 精确 Top-K 召回 + HTTP 形态 | TC-01/05/16/23/29/30/34/37 通过；写入吞吐与 L1 延迟实测回填衍生需求 §7.1 | done（T-DM1-01~12 全部完成，`dyad test` 65/65 双后端绿） |
-| DM2 | L3 语义记忆（巩固/冲突/衰减）+ 倒排索引 + clear_user compaction + 冷归档 + 命名空间 | TC-02/03/06/26/27/31/32/35/41 通过；重建时限实测回填；512 MB 分账回填 | doing（T-DM2-01~05 done，97/97 双后端绿；余 T-DM2-06/07） |
+| DM2 | L3 语义记忆（巩固/冲突/衰减）+ 倒排索引 + clear_user compaction + 冷归档 + 命名空间 | TC-02/03/06/26/27/31/32/35/41 通过；重建时限实测回填；512 MB 分账回填 | done（T-DM2-01~07 全部完成，99/99 双后端绿；DM2 出口达标） |
 | DM3 | L4 图谱 + 扩散激活 + RTR 全管线 + 经验沉淀 + 维度迁移 | TC-04/07~14/19/20/22/24/28/33/36/38/39/40/42 通过 | todo |
 | DM4 | MCP stdio 形态 + 源码包形态 + 隐私验收 + 集成 | TC-15/17/25 通过，全量回归（42 条全绿） | todo |
 | （挂账） | LSH 索引、FNV 正式嵌入器（HashFNV 变体） | 依赖 P1 RFC #8/#9 落地 | todo |
@@ -144,16 +144,23 @@
   - 形态偏差：①「半衰期」= 指数时间常数 τ（衰减与综合评分 recency 同式 exp(-Δt/τ)，非严格减半周期，命名沿用规格原文）；②重复治理对同一 last_access 区间产生复利衰减（偏离连续衰减理论值，声明；访问强化 DM3 RTR 重置基准后自然缓解）；③清理阈值 0.1 为 Dyad 版定案（原文未定值）；④episodic/semantic 测试持本地 t_decay 函数副本（依赖白名单 governance → {episodic, semantic} 单向防环，公式一致性由 engine 层 gov 回归锁定）；⑤治理失败仅日志不推进基准（下轮重试，不中断事件循环）
   - 实测语法事实（追加）：**「墓碑 + 同 seq 重写」更新与正向恢复扫描冲突**——ep_open 正向两遍扫描〔先收集全部墓碑键再跳过〕会把墓碑**之后**的同 seq 重写行误判为墓碑命中，衰减过的条目重启后**全部消失**（探针实测：reopen episodes=0）；sem_open 正向「后记录胜出」去重则相反——清理墓碑位于衰减重写行**之后**时不感知，被清理事实复活（reopen facts=2≠1）。正确形态 = **两遍终态判定**：第一遍记录每 id 最后行位置 + 最后一行是记录（存活）还是墓碑（已删），第二遍正向仅解析存活 id 的最终记录行（跳过被重写覆盖的旧版本与已删除 id，保持提交顺序）；**逆序单遍扫描不可取**——恢复顺序颠倒（episodes[0]=seq5）破坏提交序断言。`case Err(_) =>` 后赋值/多语句必须块形式 `case Err(_):`（ms_governance_pass 再犯同修）
   - 依赖：T-DM2-03
-- [ ] **T-DM2-06 clear_user 与命名空间收口**
-  - 产出：`ClearTask` 分片状态机（墓碑 → 强制 compaction → P3 复扫 → 清除凭证追加审计段，不通过返回值暴露）；不存在/已清除幂等 Ok
+- [x] **T-DM2-06 clear_user 与命名空间收口**（done 2026-12-18）
+  - 产出：`ClearTask` 分片状态机（`ClearPhase`：Tombstone → Compact → Verify → Audit → Done）落 engine.dyad；记忆层子层 `ep_clear_tombstone`/`ep_clear_compact`（活跃 Episode 墓碑 + 向量移除、冷归档墓碑、主段按内存终态重写、冷段按完整 user_id 物理剔除）、`sem_clear_user`/`sem_clear_compact`（Fact 按 prefix 墓碑 + facts 段重写）；storage 新增 `rewrite_segment`/`compact_segment_drop_user`/`ns_remove`/`append_audit`/`p3_scan_user`，`ns_ensure` 续号改「max(表内最大 prefix+1, ns 段尾 meta.max_seq)」单调分配；清除范围 = L1 会话 + 召回凭据 + L2 活跃/冷归档/向量 + L3 Fact + 倒排索引 + ns 表项；清除凭证写 `segments/audit-0001.jsonl`（`kind=clear_user`/user_id/deleted_records/deleted_vectors/deleted_credentials/p3_residual/completed_at），不经返回值暴露；不存在/已清除幂等 Ok
   - 依据：衍生需求 §3.6 FR-G-03；架构设计 §3.6/§4；契约 §3
-  - 验收：TC-06（清除后 recall 空、P3 复扫残留 == 0）；TC-26 改写版（prefix 唯一分配 + 完整 user_id 身份判定 + 清除不误删：300 用户互不影响、清除其一其余数据完整）；审计段含删除计数与 P3 结果
+  - 验收：`dyad test engram/engram.dyad` **99/99 双后端（vm+interp）全绿** ✅；`dyad check` 466 顶层声明零告警 ✅；TC-06（alice 活跃 9 + 冷归档 1 + Fact 1 → 清除后 recall 三层全空、段文件物理无 alice 残留、P3 复扫含审计段 == 0、审计 deleted_records=11/vectors=10/credentials=5/p3_residual=0；bob 2 条 Episode 与凭据/会话/前缀完整；已清除与不存在幂等 Ok；user_id 非法 InvalidQuery + reject_log_count；重启恢复无残留）✅；TC-26 改写版（300 用户各 1 轮 = 600 Episode、prefix 0..299 唯一连续；清除 user150 后 598 条、表 299、ns 段物理无 user150、其余用户数据完整、重启后 prefix 不变；新注册 prefix=300 不复用已清除序号）✅
+  - 形态偏差：① **ClearTask 落 engine 协调层**（持有 sessions/receipts/index/episodic/semantic 全量状态，记忆层只提供墓碑/compaction 子层）——架构设计 §2 governance 行同步修正；② **同步驱动**：clear_user 门面单次调用内逐阶段驱动至 Done（阶段内按 `shard_max` 批处理；未引入跨 tick pending 队列，与现有同步门面/单线程形态一致）；③ 审计计数口径：deleted_records = 活跃 Episode + 冷归档 Episode + Fact；deleted_vectors = 活跃向量 + 冷归档记录内嵌向量（每条 1）；deleted_credentials = 清除的召回凭据数（改写凭证链随 DM3）；④ **ns 表项随清除移除**并按完整 user_id 物理清除 ns 记录，续号靠 ns 段尾 `_meta.max_seq` 单调推进（清除最高 prefix 用户后也不复用序号）；⑤ 段重写保留 `next_seq` 续号 meta，`ep_open`/`sem_open` 恢复续号纳入 `meta.max_seq`（修正 compaction 后 seq 回退隐患）
+  - 实测语法事实（追加）：`case Some(_): 赋值` 内联冒号臂报 D0006「此处应为 Newline」——赋值臂一律换行块形式 `case P:`，单表达式用 `=>`；无新增语言缺口
   - 依赖：T-DM2-04、T-DM1-03
-- [ ] **T-DM2-07 内存分账与重建时限实测回填**
-  - 产出：受控规模实测"每条记忆常驻内存"（Dyad 装箱开销）、索引重建时限实测、512 MB 分账表精确化；结果回填衍生需求 §7.2
+- [x] **T-DM2-07 内存分账与重建时限实测回填**（done 2026-12-18）
+  - 产出：`perf.dyad` 新增 `perf_mem_run`/`perf_rebuild_run`（`MemBundle`/`RebuildBundle`）+ 独立入口 `engram_perf_mem.dyad`（独立进程，避免 DM1 基准分配干扰 RSS 增量口径）；`/proc/self/status` VmRSS 增量法测每条常驻内存（Dyad 装箱：`Value` 枚举 80 B、struct = `Rc<RefCell<HashMap>>`）；10 万条内存态 Episode → `index_rebuild` 计时；512 MB / 64 MB 档分账表精确化与定案；结果已回填衍生需求 §7.1/§7.2/§10 #3 与测试计划 §4/§7
   - 依据：衍生需求 §7.2/§10（开放问题 #3）；测试计划 §4
-  - 验收：分账表回填落表（留白销项）；512 MB 上限压测确认或定案
-  - 依赖：T-DM2-05
+  - 验收：分账表回填落表、留白销项 ✅；**512 MB 压测定案** ✅：
+    - 实测每条常驻（vm，interp 偏差 <3%）：Episode dim128 **13,490.6 B** / dim64 **8,529.5 B**（嵌入向量 ≈ dim×80 B）；倒排索引 **5,742.6 B/条**；Fact dim128 **14,241.8 B** / dim64 **9,121.8 B**；召回凭据 dim128 **17,715.2 B** / dim64 **12,595.2 B**；空载基线 RSS 18.6 MB
+    - 原容量上限投影（L2 5 万 + L3 10 万 + 凭据 1 万 + 索引随 L2）= **2,444.3 MB（≈2.39 GB，512 MB 的 4.8 倍）** → 原"512 MB 保留"在 Dyad v0 值模型下不可承载原容量
+    - **定案**：512 MB 档位保留为硬预算，容量上限重定 **L2 10,000 / L3 6,000 / 凭据 500**（dim≤128）→ DM2 分账 273.4 MB（L2 128.7 + 索引 54.8 + L3 81.5 + 凭据 8.4）+ 基线 18.6 MB = 292.0 MB，余 220.0 MB 预留 DM3 图谱/经验/改写凭证与运行；**64 MB 档定案 L2 1,000 / L3 1,000 / 凭据 200**（dim≤64）→ DM2 24.7 MB + 基线 18.6 MB = 43.3 MB，余 20.7 MB（原缩减口径投影 844.2 MB，DM3 图谱/经验该档关闭或另裁）；若需保留原容量，服务器档预算须上调 ≥4 GB 或先做值模型优化（后续候选，不在 DM2 范围）
+    - **索引重建时限实测**：**5.91 s @ 10 万条（vm）/ 7.28 s（interp）**，达标（≤ 60 s）；同测 RSS 273,372→1,242,788 kB（增量 ≈ 946.7 MB），佐证 10 万条全量常驻已超 512 MB
+  - 实测语法事实（追加）：String 无 `parse_int`/`starts_with` → VmRSS 行用 `codepoints()` 手解析数字、`contains` 定位行；`fs.read("/proc/self/status")` 可读；RSS 口径须独立进程（同进程先跑 DM1 基准会使释放内存被复用而低估）；无新增语言缺口
+  - 依赖：T-DM2-05（实际执行顺序在 T-DM2-06 之后）
 
 ### DM3 L4 图谱 + RTR 全管线 + 经验沉淀 + 维度迁移
 
@@ -242,3 +249,8 @@
 | 2026-12-10 | T-DM1-07~12 完成（engine 骨架 54/54、精确 Top-K 召回 56/56、commit_turn 校验链 58/58、归属校验 59/59、HTTP 形态 65/65、性能实测回填）；**DM1 出口达标**（TC-01/05/16/23/29/30/34/37 通过） | 详见任务栏与测试计划 §7 |
 | 2026-12-10 | T-DM2-01~05 完成（倒排索引 73/73、FactDraft 巩固 86/86、冲突消解 89/89、L2 轮转冷归档 93/93、衰减与容量治理 97/97 双后端绿）；TC-02/03/27/31/41 关闭，TC-05/32/35 按 DM2 范围部分验收 | 详见任务栏；下一步 T-DM2-06 |
 | 2026-12-10 | 文档同步修正：总览表状态列（DM1 done / DM2 doing）、待办清单下一步与 json.parse 已知限制表述、测试计划 TC 状态列 | 消除文档滞后 |
+| 2026-12-18 | T-DM2-06 完成（clear_user 分片状态机 + ns 收口，99/99 双后端绿）；TC-06/TC-26 关闭；DM2 余 T-DM2-07 | 详见任务栏 |
+| 2026-12-18 | T-DM2-07 完成（内存分账实测 + 索引重建 5.91 s@10 万 + 512 MB 档容量定案）；**DM2 出口达标**（T-DM2-01~07 全部完成） | 详见任务栏；下一步 DM3 |
+| 2026-12-18 | DM2 暴露 P0 缺口 4 项修复：Value 80B→32B 瘦身、postfix 链 `X[i].field[j]`、导入 struct 字段依赖类型可见性、Map/List 引用语义契约锁定；§7.2 内存实测复测回填（Episode 6.3 KB、索引 3.7 KB/条、重建 RSS 增量 663.6 MB） | 详见待办清单实测教训 |
+| 2026-12-18 | P1 缺口 4 项修复：String.parse_int/starts_with/ends_with/slice + Int.chr、print/println、`case P =>` 赋值/缩进块臂、ClearTask 跨 tick 事件循环队列（HTTP clear 走队列）；engram 测试 100/100 双后端绿 | 剩余 P1：struct/MemoryId 二次瘦身、Map 非字符串键、HashFNV/LSH |
+| 2026-12-18 | P2 缺口 3 项完成：差距分析 v2 回填 DM2 规避模式（v2.4）、`process.rss_kb()` 跨平台内建 + engram perf 接入、HTTP 门面测试期望同步；剩余 P2 仅 clear_user 改写凭证链清除随 DM3 | 详见待办清单实测教训 |

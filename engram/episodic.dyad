@@ -24,7 +24,7 @@ use api.{Context, Episode, EpisodeFilter, Role, MemoryId}
 
 use error.{MemoryError}
 
-use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, append_tombstone, read_segment, ns_load, ns_ensure}
+use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, append_meta, append_tombstone, read_segment, ns_load, ns_ensure, rewrite_segment, compact_segment_drop_user}
 
 use embedder.{Embedder, PhState, new_placeholder, id, dim, calibrate}   # C6 批：selective 导入名与本地模块 stem 同名不再被劫持，直调即可
 
@@ -170,6 +170,10 @@ pub fn ep_open(ns_path: String, seg_path: String, cold_path: String, e: Embedder
                                                 ))
                                         case None() => assert(false)
                                 case None() => assert(false)
+                # 续号只进不退（T-DM2-06）：强制 compaction 重写段后记录可能减少，
+                # 尾 _meta.max_seq 保留历史最大 seq，重启续号仍从 next_seq 继续
+                if meta.max_seq + 1 > next_seq:
+                    next_seq = meta.max_seq + 1
     else:
         match create_segment(seg_path, SegmentMeta(format: 1, embedder_id: id(e), embedder_dim: dim(e), calibration: calibrate(e), max_seq: 0)):
             case Ok(_) => assert(true)
@@ -533,6 +537,82 @@ pub fn ep_decay(ep: EpisodicLog, now: Int, half_life_ms: Int, shard: Int, decay_
                     case None() => assert(true)
             i = i + 1
     return Ok(n)
+
+## ── T-DM2-06 clear_user 子层（FR-G-03；墓碑 → 强制 compaction）──────
+
+pub struct EpClearReport:
+    active_records: Int
+    archived_records: Int
+    vectors: Int
+    removed_ids: List[MemoryId]
+
+## 清除阶段一：对目标用户（完整 user_id 字符串判定）的活跃/冷归档 Episode 打墓碑，
+## 同步从内存态移除；活跃向量按 embedding_ref 移除并计数；返回删除计数与移出索引的 ID
+pub fn ep_clear_tombstone(ep: EpisodicLog, user_id: String, shard: Int) -> Result[EpClearReport, MemoryError]:
+    let mut doomed_ids: List[MemoryId] = []
+    let mut doomed_refs: List[Int] = []
+    let mut kept_eps: List[Episode] = []
+    let mut active_count = 0
+    for e in ep.episodes:
+        if e.user_id == user_id:
+            match append_tombstone(ep.seg_path, e.id):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            doomed_ids.push(MemoryId(prefix: e.id.prefix, layer: e.id.layer, seq: e.id.seq))
+            doomed_refs.push(e.embedding_ref)
+            active_count = active_count + 1
+        else:
+            kept_eps.push(e)
+    let mut vec_count = 0
+    let mut kept_vecs: List[(Int, List[Float])] = []
+    for (r, v) in ep.vectors:
+        let mut hit = false
+        for dr in doomed_refs:
+            if dr == r:
+                hit = true
+        if hit:
+            vec_count = vec_count + 1
+        else:
+            kept_vecs.push((r, v))
+    ep.episodes = kept_eps
+    ep.vectors = kept_vecs
+    # 冷归档：墓碑追加到冷段（若存在），内存 archived 同步剔除
+    let mut archived_count = 0
+    let mut kept_arch: List[Episode] = []
+    for e in ep.archived:
+        if e.user_id == user_id:
+            if fs.exists(ep.cold_path):
+                match append_tombstone(ep.cold_path, e.id):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+            archived_count = archived_count + 1
+        else:
+            kept_arch.push(e)
+    ep.archived = kept_arch
+    return Ok(EpClearReport(active_records: active_count, archived_records: archived_count, vectors: vec_count, removed_ids: doomed_ids))
+
+## 清除阶段二：强制 compaction——主段按内存终态重建（仅存活记录，保留 next_seq 续号 meta），
+## 冷段按完整 user_id 物理剔除记录（保留他用户记录与 emb_csv 原样）
+pub fn ep_clear_compact(ep: EpisodicLog, user_id: String) -> Result[Unit, MemoryError]:
+    let mut recs: List[Map[String, V]] = []
+    for e in ep.episodes:
+        match ep_vector(ep, e.embedding_ref):
+            case Some(v):
+                match episode_record(e, v):
+                    case Err(er) => return Err(er)
+                    case Ok(rec):
+                        recs.push(rec)
+            case None() => assert(true)
+    let meta = SegmentMeta(format: ep.meta.format, embedder_id: ep.meta.embedder_id, embedder_dim: ep.meta.embedder_dim, calibration: ep.meta.calibration, max_seq: ep.next_seq - 1)
+    if fs.exists(ep.seg_path):
+        match rewrite_segment(ep.seg_path, meta, recs):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
+    if fs.exists(ep.cold_path):
+        match compact_segment_drop_user(ep.cold_path, user_id):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
+    return Ok(())
 
 ## ── T-DM2-05 衰减测试 ────────────────────────────────────────────────
 

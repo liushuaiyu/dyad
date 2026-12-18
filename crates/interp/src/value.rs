@@ -49,13 +49,10 @@ pub enum Value {
     Tuple(Vec<Value>) = 8,
     /// from, to, inclusive（开区间 to=None 运行时不支持，求值时报错）
     Range(i64, i64, bool) = 9,
-    Struct(String, Rc<RefCell<HashMap<String, Value>>>) = 10,
-    /// 枚举变体（含内建 Result/Option/JoinError）
-    EnumVariant {
-        enum_name: String,
-        variant: String,
-        payload: Vec<Value>,
-    } = 11,
+    /// 结构体：类型名 `Rc<str>`（16B）压到 24B 载荷，Value 总宽 32B（P0 内存瘦身）
+    Struct(Rc<str>, Rc<RefCell<HashMap<String, Value>>>) = 10,
+    /// 枚举变体（含内建 Result/Option/JoinError）：整块装箱，避免 80B Value 撑大
+    EnumVariant(Rc<EnumVariantVal>) = 11,
     Closure(Rc<ClosureVal>) = 12,
     /// 字节码 VM 闭包（dyad-vm 专用：code object 下标 + 捕获快照；解释器不构造）
     VmClosure(Rc<VmClosureVal>) = 13,
@@ -197,38 +194,44 @@ pub struct VmClosureVal {
     pub captures: Vec<Value>,
 }
 
+/// 枚举变体装箱载荷（P0 内存瘦身：Value 枚举最大载荷压到 24B → Value 32B）
+#[derive(Debug)]
+pub struct EnumVariantVal {
+    pub enum_name: String,
+    pub variant: String,
+    pub payload: Vec<Value>,
+}
+
 impl Value {
+    /// 枚举变体统一构造（装箱）
+    pub fn enum_variant(enum_name: impl Into<String>, variant: impl Into<String>, payload: Vec<Value>) -> Value {
+        Value::EnumVariant(Rc::new(EnumVariantVal {
+            enum_name: enum_name.into(),
+            variant: variant.into(),
+            payload,
+        }))
+    }
+
+    /// 结构体统一构造（类型名 Rc<str> 共享）
+    pub fn struct_val(name: impl Into<Rc<str>>, fields: Rc<RefCell<HashMap<String, Value>>>) -> Value {
+        Value::Struct(name.into(), fields)
+    }
+
     /// 内建枚举变体便捷构造
     pub fn result_ok(v: Value) -> Value {
-        Value::EnumVariant {
-            enum_name: "Result".into(),
-            variant: "Ok".into(),
-            payload: vec![v],
-        }
+        Value::enum_variant("Result", "Ok", vec![v])
     }
 
     pub fn result_err(v: Value) -> Value {
-        Value::EnumVariant {
-            enum_name: "Result".into(),
-            variant: "Err".into(),
-            payload: vec![v],
-        }
+        Value::enum_variant("Result", "Err", vec![v])
     }
 
     pub fn option_some(v: Value) -> Value {
-        Value::EnumVariant {
-            enum_name: "Option".into(),
-            variant: "Some".into(),
-            payload: vec![v],
-        }
+        Value::enum_variant("Option", "Some", vec![v])
     }
 
     pub fn option_none() -> Value {
-        Value::EnumVariant {
-            enum_name: "Option".into(),
-            variant: "None".into(),
-            payload: vec![],
-        }
+        Value::enum_variant("Option", "None", vec![])
     }
 
     pub fn join_ok(v: Value) -> Value {
@@ -236,27 +239,15 @@ impl Value {
     }
 
     pub fn join_failed(v: Value) -> Value {
-        Value::EnumVariant {
-            enum_name: "JoinError".into(),
-            variant: "Failed".into(),
-            payload: vec![v],
-        }
+        Value::enum_variant("JoinError", "Failed", vec![v])
     }
 
     pub fn join_elapsed() -> Value {
-        Value::EnumVariant {
-            enum_name: "JoinError".into(),
-            variant: "Elapsed".into(),
-            payload: vec![],
-        }
+        Value::enum_variant("JoinError", "Elapsed", vec![])
     }
 
     pub fn join_cancelled() -> Value {
-        Value::EnumVariant {
-            enum_name: "JoinError".into(),
-            variant: "Cancelled".into(),
-            payload: vec![],
-        }
+        Value::enum_variant("JoinError", "Cancelled", vec![])
     }
 
     /// Channel[T](cap) 构造（示例 4 / 决策 #12）
@@ -266,11 +257,7 @@ impl Value {
 
     /// ChannelClosed 单载荷错误值（recv 关闭侧；Err(ChannelClosed) 包装）
     pub fn channel_closed() -> Value {
-        Value::EnumVariant {
-            enum_name: "ChannelClosed".into(),
-            variant: "ChannelClosed".into(),
-            payload: vec![],
-        }
+        Value::enum_variant("ChannelClosed", "ChannelClosed", vec![])
     }
 
     /// Mutex(v) 构造（决策 #13）：空闲锁，holder=None
@@ -285,11 +272,9 @@ impl Value {
     /// 是否为 Result/Option 的"失败"侧（`?` 传播的判据）
     pub fn is_err_side(&self) -> bool {
         match self {
-            Value::EnumVariant {
-                enum_name, variant, ..
-            } => match enum_name.as_str() {
-                "Result" => variant == "Err",
-                "Option" => variant == "None",
+            Value::EnumVariant(ev) => match ev.enum_name.as_str() {
+                "Result" => ev.variant == "Err",
+                "Option" => ev.variant == "None",
                 "JoinError" => true,
                 _ => false,
             },
@@ -300,13 +285,9 @@ impl Value {
     /// Result/Option 的载荷（Ok(v)/Some(v)）
     pub fn ok_payload(&self) -> Option<&Value> {
         match self {
-            Value::EnumVariant {
-                enum_name,
-                variant,
-                payload,
-            } => match enum_name.as_str() {
-                "Result" if variant == "Ok" && payload.len() == 1 => payload.first(),
-                "Option" if variant == "Some" && payload.len() == 1 => payload.first(),
+            Value::EnumVariant(ev) => match ev.enum_name.as_str() {
+                "Result" if ev.variant == "Ok" && ev.payload.len() == 1 => ev.payload.first(),
+                "Option" if ev.variant == "Some" && ev.payload.len() == 1 => ev.payload.first(),
                 _ => None,
             },
             _ => None,
@@ -352,7 +333,7 @@ pub fn display(v: &Value) -> String {
         }
         Value::Struct(name, fields) => {
             // PyError（FFI 异常收敛值，决策 #19）→ "类型: 消息"
-            if name == "PyError" {
+            if &**name == "PyError" {
                 if let Some(s) = crate::py::py_error_display(v) {
                     return s;
                 }
@@ -370,31 +351,27 @@ pub fn display(v: &Value) -> String {
                 .collect();
             format!("{name}({})", inner.join(", "))
         }
-        Value::EnumVariant {
-            enum_name,
-            variant,
-            payload,
-        } => {
-            if payload.is_empty() {
-                variant.clone()
+        Value::EnumVariant(ev) => {
+            if ev.payload.is_empty() {
+                ev.variant.clone()
             } else {
                 let names = ENUM_FIELD_NAMES.with(|m| {
                     m.borrow()
-                        .get(&(enum_name.clone(), variant.clone()))
+                        .get(&(ev.enum_name.clone(), ev.variant.clone()))
                         .cloned()
                 });
                 match names {
-                    Some(ns) if !ns.is_empty() && ns.len() == payload.len() => {
+                    Some(ns) if !ns.is_empty() && ns.len() == ev.payload.len() => {
                         let inner: Vec<String> = ns
                             .iter()
-                            .zip(payload)
+                            .zip(ev.payload.iter())
                             .map(|(n, v)| format!("{n}: {}", display(v)))
                             .collect();
-                        format!("{variant}({})", inner.join(", "))
+                        format!("{}({})", ev.variant, inner.join(", "))
                     }
                     _ => {
-                        let inner: Vec<String> = payload.iter().map(display).collect();
-                        format!("{variant}({})", inner.join(", "))
+                        let inner: Vec<String> = ev.payload.iter().map(display).collect();
+                        format!("{}({})", ev.variant, inner.join(", "))
                     }
                 }
             }
@@ -411,5 +388,17 @@ pub fn display(v: &Value) -> String {
         Value::HttpResponse(_) => "<http response>".into(),
         // RFC-0010：稳定文本，不展开头值（避免 Authorization 等敏感头进日志）
         Value::Headers(_) => "<headers>".into(),
+    }
+}
+
+#[cfg(test)]
+mod value_layout_tests {
+    use super::Value;
+
+    /// P0 内存瘦身回归锁：Value 必须保持 32B（tag u64 + 24B 载荷），
+    /// 防止新增大载荷变体把列表/映射/嵌入向量每元素成本重新撑大。
+    #[test]
+    fn value_size_is_32() {
+        assert_eq!(std::mem::size_of::<Value>(), 32);
     }
 }

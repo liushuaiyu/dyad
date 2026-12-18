@@ -236,26 +236,74 @@ pub fn ns_load(path: String) -> Result[Map[String, Int], MemoryError]:
                         case Err(_) => assert(true)
             return Ok(table)
 
+## 读取段内最后一个 _meta 行的 max_seq（轻量：只解码含 _meta 的行，ns 注册热路径用）
+fn last_meta_of(path: String) -> SegmentMeta?:
+    match fs.read(path):
+        case Err(_) => return None
+        case Ok(text):
+            let mut found: SegmentMeta? = None
+            let mut line_no = 0
+            for line in text.split("\n"):
+                line_no = line_no + 1
+                if line != "" and line.contains("_meta"):
+                    match decode_body(line, line_no):
+                        case Ok(body):
+                            match json.parse(body):
+                                case Ok(rec):
+                                    match rec.get("_meta"):
+                                        case Some(_):
+                                            found = Some(meta_from_body(body))
+                                        case None() => assert(true)
+                                case Err(_) => assert(true)
+                        case Err(_) => assert(true)
+            return found
+
 ## 注册命名空间前缀：表内已有 → 返回既有序号（get 直取，替代 List 线性扫描）；
-## 未注册 → prefix = 当前表长（注册顺序递增 0,1,2,…），追加 ns 记录行并进表
+## 未注册 → prefix = max(表内最大 prefix + 1, ns 段尾 meta.max_seq)，追加 ns 记录行 +
+## 尾 _meta（max_seq = prefix + 1，记下一个可用序号）并进表。T-DM2-06 收口：清除用户
+## 会移除 ns 表项，续号靠尾 meta 单调推进，不因表项删除而重号或复用已清除用户的 prefix。
 pub fn ns_ensure(path: String, table: Map[String, Int], user_id: String) -> Result[Int, MemoryError]:
     match table.get(user_id):
         case Some(p) => return Ok(p)
         case None() => assert(true)
-    let prefix = table.size()
-    # C5 批 not 运算符（T-DM1-05 正分支占位绕行退役）
+    let mut next_from_meta = 0
     if not fs.exists(path):
         match create_segment(path, SegmentMeta(format: 1, embedder_id: "ns", embedder_dim: 0, calibration: 0.0, max_seq: 0)):
             case Ok(_) => assert(true)
             case Err(e) => return Err(e)
+    else:
+        match last_meta_of(path):
+            case Some(m):
+                next_from_meta = m.max_seq
+            case None() => assert(true)
+    let mut max_in_table = -1
+    for (k, p) in table.items():
+        if p > max_in_table:
+            max_in_table = p
+    let mut prefix = max_in_table + 1
+    if next_from_meta > prefix:
+        prefix = next_from_meta
     match ns_rec(user_id, prefix):
         case Err(e) => return Err(e)
         case Ok(rec):
             match append_record(path, rec):
                 case Err(e) => return Err(e)
                 case Ok(_):
-                    let _ = table.insert(user_id, prefix)
-                    return Ok(prefix)
+                    match append_meta(path, SegmentMeta(format: 1, embedder_id: "ns", embedder_dim: 0, calibration: 0.0, max_seq: prefix + 1)):
+                        case Err(e) => return Err(e)
+                        case Ok(_):
+                            let _ = table.insert(user_id, prefix)
+                            return Ok(prefix)
+
+## 移除命名空间表项（T-DM2-06 clear_user）：段内该 user_id 记录随 compaction 物理消失，
+## 内存表同步删除；段尾 meta.max_seq 保留（续号单调不回退）
+pub fn ns_remove(path: String, table: Map[String, Int], user_id: String) -> Result[Unit, MemoryError]:
+    if fs.exists(path):
+        match compact_segment_drop_user(path, user_id):
+            case Err(e) => return Err(e)
+            case Ok(_) => assert(true)
+    let _ = table.remove(user_id)
+    return Ok(())
 
 ## compaction：读全量 → 按 keep 过滤 → 重写临时段 → fs.rename 原子替换；返回保留条数
 pub fn compact_segment(path: String, keep: fn(Map[String, V]) -> Bool) -> Result[Int, MemoryError]:
@@ -276,6 +324,84 @@ pub fn compact_segment(path: String, keep: fn(Map[String, V]) -> Bool) -> Result
                     match fs.rename(tmp, path):
                         case Ok(_) => return Ok(kept)
                         case Err(e) => return Err(MemoryError.Storage("{tmp} -> {path}: rename failed: {e}"))
+
+## 按给定记录列表全量重写段（T-DM2-06 clear_user 强制 compaction 用）：调用方从内存终态
+## 构造最终记录集（已剔除目标用户与旧版本/墓碑），临时段 + fs.rename 原子替换
+pub fn rewrite_segment(path: String, meta: SegmentMeta, recs: List[Map[String, V]]) -> Result[Int, MemoryError]:
+    let tmp = path + ".tmp"
+    let _ = fs.remove_all(tmp)
+    match create_segment(tmp, meta):
+        case Err(e) => return Err(e)
+        case Ok(_):
+            let mut kept = 0
+            for rec in recs:
+                match append_record(tmp, rec):
+                    case Err(e) => return Err(e)
+                    case Ok(_):
+                        kept = kept + 1
+            match fs.rename(tmp, path):
+                case Ok(_) => return Ok(kept)
+                case Err(e) => return Err(MemoryError.Storage("{tmp} -> {path}: rename failed: {e}"))
+
+## 按完整 user_id 字符串物理剔除记录并重写段（冷段 / ns 段用：保留原记录行与 emb_csv，
+## 不重建内存态；墓碑行一并清除）；段不存在 → Ok(0)
+pub fn compact_segment_drop_user(path: String, user_id: String) -> Result[Int, MemoryError]:
+    if not fs.exists(path):
+        return Ok(0)
+    match read_segment(path):
+        case Err(e) => return Err(e)
+        case Ok((meta, recs, _)):
+            let mut kept: List[Map[String, V]] = []
+            for rec in recs:
+                match rec.get("_t"):
+                    case Some(_) => assert(true)
+                    case None():
+                        let body = json.stringify(rec)
+                        if json_str(body, "user_id", "") != user_id:
+                            kept.push(rec)
+            return rewrite_segment(path, meta, kept)
+
+## 清除凭证审计段追加（FR-G-03；T-DM2-06）：惰性建段；记录含 user_id / 删除记录、向量、
+## 凭证计数 / P3 复扫残留 / 完成时间（不通过接口返回值暴露）
+pub fn append_audit(path: String, user_id: String, deleted_records: Int, deleted_vectors: Int, deleted_credentials: Int, p3_residual: Int, completed_at: Int) -> Result[Unit, MemoryError]:
+    if not fs.exists(path):
+        match create_segment(path, SegmentMeta(format: 1, embedder_id: "audit", embedder_dim: 0, calibration: 0.0, max_seq: 0)):
+            case Err(e) => return Err(e)
+            case Ok(_) => assert(true)
+    let uj = json.stringify(user_id)
+    let dr = deleted_records
+    let dv = deleted_vectors
+    let dc = deleted_credentials
+    let p3 = p3_residual
+    let ct = completed_at
+    match json.parse("{{\"kind\": \"clear_user\", \"user_id\": {uj}, \"deleted_records\": {dr}, \"deleted_vectors\": {dv}, \"deleted_credentials\": {dc}, \"p3_residual\": {p3}, \"completed_at\": {ct}}}"):
+        case Err(reason) => return Err(MemoryError.Storage("audit record build failed: {reason}"))
+        case Ok(rec):
+            return append_record(path, rec)
+
+## P3 复扫（FR-G-03 / §8.4）：逐段逐行按完整 user_id 字符串扫描（事实无 user_id 字段，
+## 以 layer=3 且 prefix 匹配补判）；审计段自身 clear_user 凭证（kind=clear_user）跳过不计；
+## 返回残留记录数（清除完成验收要求 == 0）
+pub fn p3_scan_user(paths: List[String], user_id: String, prefix: Int) -> Result[Int, MemoryError]:
+    let mut residual = 0
+    for path in paths:
+        if fs.exists(path):
+            match read_segment(path):
+                case Err(e) => return Err(e)
+                case Ok((_, recs, _)):
+                    for rec in recs:
+                        match rec.get("_t"):
+                            case Some(_) => assert(true)
+                            case None():
+                                let body = json.stringify(rec)
+                                if json_str(body, "kind", "") != "clear_user":
+                                    let mut hit = json_str(body, "user_id", "") == user_id
+                                    if not hit:
+                                        if prefix >= 0 and json_int(body, "layer", -1) == 3 and json_int(body, "prefix", -1) == prefix:
+                                            hit = true
+                                    if hit:
+                                        residual = residual + 1
+    return Ok(residual)
 
 ## 测试夹具：拼装记录 Map（字面量恒成功；Err 分支不可达，以哨兵断言暴露）
 fn fixture_parse_rec(body: String) -> Map[String, V]:

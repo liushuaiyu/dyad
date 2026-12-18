@@ -56,6 +56,21 @@
 | 14 | `case P =>` 后接赋值须块形式 | 块形式 `case P:`（B2 后报错定位精准） | T-DM1-03/06 三犯 |
 | 15 | must 违规 = 不可捕获 Panic，与"边界错误应 InvalidQuery"的业务预期冲突 | 契约形态对齐（limit 超限按 must 锁定，非运行时错误） | T-DM1-06 |
 
+### DM2 新增规避/已修模式（2026-12-18 回填，源自 T-DM2-01~07）
+| # | 坑 | 规避法 / 现状 | 首次实测 |
+|---|---|---|---|
+| 16 | Map 值为 List 的 `get` 引用语义未背书 | 当时 remove+insert 落盘式更新；**P0 已用 parity 测试锁定共享引用语义**（RFC-0003） | T-DM2-01/02 |
+| 17 | 空 Map 字面量注解不参与推断（`let mut m: Map[Int, Bool] = {}` → D0122） | 非字符串键字符串化 `"{ref}"`；泛型键 Map 仍挂 P1 | T-DM2-04 |
+| 18 | postfix 链 `X[i].field[j]` 解析失败（D0006） | 拆局部量；**P0 已修 parser**（仅 `[...](` 视为泛型方法实参） | T-DM2-02 |
+| 19 | 导入 struct 的字段依赖类型未显式导入报 D0102（`Context` 带出 `MemoryId`） | 显式导入；**P0 已修 checker**（字段声明类型解析关闭模块作用域过滤） | T-DM2-04 |
+| 20 | 无 `str.chr`/子串切片 → 无法由码点构造 token 文本 | 倒排键 = 类型前缀+数值；**P1 已补 `String.slice` / `Int.chr`** | T-DM2-01 |
+| 21 | 无 `print`/`println` → 探针诊断只能用 `log.warn` | log.warn；**P1 已补 print/println 内建** | T-DM2-04 |
+| 22 | `case P =>` 后接赋值/多语句反复 D0006（DM2 再犯 4+ 次） | 块形式 `case P:`；**P1 已支持 `=>` 同行赋值与缩进块臂** | T-DM2-01/02/05/06 |
+| 23 | 内存口径依赖 Linux `/proc/self/status` 手解析 | 独立进程 + codepoints 手算数字；**P2 已升格跨平台 `process.rss_kb()` 内建**（Linux /proc → Unix ps → Windows PowerShell） | T-DM2-07 |
+| 24 | 跨 MemorySystem 实例比分未注入同钟出现 0.78 级微差 | 重建一致性断言注入同一时钟或只比分值/序 | T-DM2-01 |
+
+**DM2 实现模式（非语言缺口，供 DM3 沿用）**：墓碑 + 同 seq 重写恢复必须用两遍终态判定（先定每 id 最后行存活/墓碑，再正向解析）；强制 compaction 必须按内存终态重写而非只过滤目标用户；ns 续号用 `max(表内最大 prefix+1, 段尾 _meta.max_seq)` 单调化；ClearTask 已从同步驱动接入事件循环跨 tick 分片队列（P1）；`Value` 已从 80B 瘦身到 32B（P0，EnumVariant 装箱 + Struct 名 `Rc<str>`），512MB 原容量投影仍 1.19GB，二次瘦身（struct/MemoryId 紧凑编码）列 P1。
+
 ### 语言级能力缺口（Rust 平凡、Dyad 缺原语）
 - trait 对象（`Arc<dyn Embedder>`）→ enum 派发：能用，但**新增变体须改全部派发点**（DM3 HashFNV 时兑现）；Rust dyn 零改动
 - `Vec` remove/pop、`HashMap` insert/remove：DM1 全项目绕行
@@ -107,3 +122,4 @@
 - v2.1（2026-12-09 C2 批）：§3 #2（`?` 统一变量按使用点绑定 + 顶层放开）落地销项；§1 新增 C1/C2 批销项节，坑 11 实测结论修正（根因 = json.parse 签名硬编码 Map 形态，非函数级作用域）并记录自由 Var 方法分派连带 bug；§0 总评与判定表同步；§4 #4 DM2 前置条件全部就绪。
 - v2.2（2026-12-09 C3 批）：§3 #3 List remove/pop 落地销项（insert 无实测需求挂缓）；§0 集合原语判定 🔶→✅（主体落地）；engram working.dyad L1 淘汰回归 remove 原语口径；DM2 前置仅剩 #4 while/break。
 - v2.3（2026-12-09 C4 批）：§3 #4 while/break 落地销项（语法规格 v0.1.4 修订 #16、诊断码 D0118）；DM2 前置序（#1~#4）全部清零，DM2 可按原口径直接开工。
+- v2.4（2026-12-18）：DM2 实测（T-DM2-01~07）回填：新增 §1「DM2 新增规避/已修模式」#16~#24 与实现模式；P0 4 项（Value 80B→32B、postfix 链、导入 struct 字段类型、Map/List 引用语义锁）与 P1 4 项（String/Int 标准库、print/println、`=>` 赋值/块臂、ClearTask 事件循环队列）已落地；P2 内存读数升格跨平台 `process.rss_kb()`；剩余缺口：struct/MemoryId 二次瘦身、Map 非字符串键、HashFNV/LSH（依赖位运算/Bytes RFC）。

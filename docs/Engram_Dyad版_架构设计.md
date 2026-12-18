@@ -49,14 +49,14 @@ MCP 宿主 ── stdio(JSON-RPC, io.stdin_line) ──────┤    │
 | 模块 | 落点文件 | Dyad 形态差异（相对 Engram 02 对应节） |
 |---|---|---|
 | api | `api.dyad` | 原文 trait 定义 → 门面 struct `MemorySystem` + 自由函数集（契约 §3）与跨模块公共类型（struct/enum）；`MemoryError` 定义于 `error.dyad`，此处仅引用 |
-| engine | `engine.dyad` | `LocalEngine` → 门面 struct；`run_event_loop` 为主任务 `for`+`select`+mono_ms 差值轮询；`MemoryRequest` 为 Dyad enum；命名空间表注册序号（衍生需求 §2.2），随 ns 段持久化重启恢复（实现形态 `Map[String, Int]`，T-DM1-06 起 ns 持久化移入 storage，C1 批 Map.insert 后回归本口径） |
+| engine | `engine.dyad` | `LocalEngine` → 门面 struct；`run_event_loop` 为主任务 `for`+`select`+mono_ms 差值轮询；`MemoryRequest` 为 Dyad enum；命名空间表注册序号（衍生需求 §2.2），随 ns 段持久化重启恢复（实现形态 `Map[String, Int]`，T-DM1-06 起 ns 持久化移入 storage，C1 批 Map.insert 后回归本口径）；**ClearTask 分片状态机落 engine 协调层**（T-DM2-06 实测：持有 sessions/receipts/index/episodic/semantic 全量状态，阶段 Tombstone→Compact→Verify→Audit→Done） |
 | working | `working.dyad` | 环形缓冲 = List 淘汰（头出尾进）；命中判定键 = 规范化字符串（trim 后原文作 Map 键，衍生需求 §3.1）；近似 tokenizer 用 `String.codepoints()` 逐字符分类；pin、set_token_counter 全量重算语义原样 |
 | episodic | `episodic.dyad` | 写入走 `storage` JSONL 追加；单会话 10,000/全局 50,000 双层容量、冷归档、过滤查询语义原样；checkpoint 由 engine 计数 1,000 条或 mono_ms 差值 5 秒触发 |
 | semantic | `semantic.dyad` | Fact/冲突历史/巩固（≥3 事件跨 1h，提交时写入）语义原样；critical 原样落库 |
 | graph | `graph.dyad` | 邻接表 `Map[String, List[Relation]]`；BFS 队列用 List（头部消费 O(n) 可接受）；"已扩展"集合 `Map[String, Bool]`；Top-K 用 `List.sort_by` |
 | experience | `experience.dyad` | 轨迹历史表、V 计算、结构化保真校验（四项，无保真度 F）、superseded 链语义原样 |
 | rtr | `rtr.dyad` | 三通道纯函数管线（enum `RewriteChannel` + match 穷尽）；**快照一律显式深拷贝**（衍生需求 §2.3 条款）；`context_hash` = turn 序号 Int |
-| governance | `governance.dyad` | 衰减 math.exp、clear_user 分片状态机（墓碑→compaction→P3 复扫→**审计日志段追加**，衍生需求 §3.6）语义原样；治理周期两形态见 §3.5 |
+| governance | `governance.dyad` | 衰减 math.exp、治理编排（L2/L3 衰减 + L3 容量清理）；clear_user 分片状态机由 engine 协调、记忆层提供墓碑/compaction 子层（T-DM2-06 实测落点，语义原样：墓碑→compaction→P3 复扫→**审计日志段追加**，衍生需求 §3.6）；治理周期两形态见 §3.5 |
 | index | `index.dyad` | 倒排索引 `Map[String, List[MemoryId]]`（bi-gram 用 codepoints 实现）；**无 LSH**——DM1/DM2 精确 Top-K 全量扫描（衍生需求 §2.5/FR-R-05），LSH 挂账 P1 RFC #8/#9（DM3+ 可选加速层）；索引不落盘，重启从段文件重建 |
 | storage | `storage.dyad` | 见 §4；`fs.append` 追加、`json.stringify` 行编码、行级 checksum、`fs.rename` 原子 compaction、墓碑、冷存储、审计段 |
 | embedder | `embedder.dyad` | enum 派发（契约 §4）；DM1 仅 `Placeholder(PhState)` 变体（placeholder-v1），`HashFNV` 变体待 RFC |

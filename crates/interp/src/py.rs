@@ -20,8 +20,8 @@ pub fn py_error_value(type_name: &str, message: &str) -> Value {
     let mut fields = std::collections::HashMap::new();
     fields.insert("type".to_string(), Value::Str(type_name.to_string()));
     fields.insert("message".to_string(), Value::Str(message.to_string()));
-    Value::Struct(
-        "PyError".to_string(),
+    Value::struct_val(
+        "PyError",
         std::rc::Rc::new(std::cell::RefCell::new(fields)),
     )
 }
@@ -253,7 +253,7 @@ pub fn repr_display(v: &Value) -> String {
 /// PyError 结构体的插值显示：`{type}: {message}`
 pub fn py_error_display(v: &Value) -> Option<String> {
     if let Value::Struct(name, fields) = v {
-        if name == "PyError" {
+        if &**name == "PyError" {
             let t = fields
                 .borrow()
                 .get("type")

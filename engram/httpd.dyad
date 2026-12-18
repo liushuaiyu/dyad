@@ -9,7 +9,7 @@ use error.{MemoryError}
 
 use api.{MemoryId, MemoryLayer, Role, RetrievalQuery, RetrievalHit, Context, Episode, EpisodeFilter, ReindexReport, MemorySystemConfig}
 
-use engine.{MemorySystem, MemoryRequest, MemoryResponse, ms_new, ms_enqueue, ms_loop_once, conflict_history, trace, clear_user, rollback, rollback_experience, consolidate, decay, reindex_status, submit_fact_drafts, submit_relation_drafts, query_cold_archive}
+use engine.{MemorySystem, MemoryRequest, MemoryResponse, ms_new, ms_enqueue, ms_loop_once, conflict_history, trace, rollback, rollback_experience, consolidate, decay, reindex_status, submit_fact_drafts, submit_relation_drafts, query_cold_archive}
 
 use embedder.{Embedder, new_placeholder, embed}
 
@@ -300,9 +300,15 @@ fn http_clear_user(st: HttpState, body: UserBody, token: String = "") -> Result[
     let uid = auth_user(st, token)?
     if body.user_id != uid:
         return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
-    match clear_user(st.ms, body.user_id):
-        case Ok(_) => return Ok(true)
-        case Err(e) => return Err(http_err_of(e))
+    # P1：清除经事件循环 ClearTask 跨 tick 分片推进（4 阶段 = 4 tick），完成后回投
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.ClearUser(body.user_id, reply)):
+        return Err(http_error(Status.ServiceUnavailable, "busy: event queue full"))
+    let mut ticks = 0
+    while ticks < 4:
+        ms_loop_once(st.ms, st.queue)
+        ticks = ticks + 1
+    return unit_reply(reply)
 
 fn http_rollback(st: HttpState, id: String, body: RollbackBody, token: String = "") -> Result[Bool, HttpError]:
     let uid = auth_user(st, token)?

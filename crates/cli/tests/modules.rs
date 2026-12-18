@@ -428,3 +428,39 @@ fn builtin_prefix_shadow_warns_and_rel_import_forces_local() {
     assert!(s.contains("pong"), "{s}");
     assert!(!s.contains("D0119"), "显式 ./ 不应告警：{s}");
 }
+
+#[test]
+fn imported_struct_field_dep_type_and_postfix_chain() {
+    // P0：选择性导入 struct 后，其字段声明类型（未导入的自定义类型）不应在调用方
+    // 报 D0102；同时 `b.vals[1]` 字段后下标应解析为 Index 而非泛型类型实参
+    let tmp = tmpdir("field-dep-chain");
+    put(
+        &tmp,
+        "m.dyad",
+        "pub struct Meta:\n    tag: Int\n\npub struct Boxed:\n    vals: List[Int]\n    meta: Meta\n\npub fn make_meta() -> Meta:\n    return Meta(tag: 7)\n",
+    );
+    let main = put(
+        &tmp,
+        "main.dyad",
+        "use m.{Boxed, make_meta}\n\nfn main():\n    let b = Boxed(vals: [10, 20], meta: make_meta())\n    log.info(\"{b.meta.tag} {b.vals[1]}\")\n",
+    );
+    let out = dyad().arg("run").arg(&main).output().unwrap();
+    let s = out2s(&out);
+    assert!(out.status.success(), "{s}");
+    assert!(s.contains("7 20"), "{s}");
+}
+
+#[test]
+fn print_and_println_builtins() {
+    // P1：print 不换行、println 换行；参数非 String 编译期报错
+    let tmp = tmpdir("print-builtin");
+    let main = put(
+        &tmp,
+        "main.dyad",
+        "fn main():\n    print(\"a\")\n    print(\"b\")\n    println(\"c\")\n",
+    );
+    let out = dyad().arg("run").arg(&main).output().unwrap();
+    let s = out2s(&out);
+    assert!(out.status.success(), "{s}");
+    assert!(s.contains("abc\n"), "{s}");
+}

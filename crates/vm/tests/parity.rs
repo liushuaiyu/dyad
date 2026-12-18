@@ -584,6 +584,136 @@ fn map_iterators_parity() {
     );
 }
 
+// ── Map/List 引用语义契约（P0，DM2 T-DM2-01/02 暴露）：Map.get 取出的 List/struct 与容器共享 ──
+
+#[test]
+fn map_value_list_ref_semantics_parity() {
+    let src = r#"struct S:
+    xs: List[Int]
+
+fn main() -> Result[String, String]:
+    let m = json.parse("{{\"k\": [1, 2]}}")?
+    let got = m.get("k")
+    match got:
+        case Some(lst):
+            let _ = lst.push(3)
+        case None():
+            log.info("missing")
+    let v1 = m["k"]
+    log.info("{v1}")
+    let mut m2: Map[String, List[Int]] = {}
+    let _ = m2.insert("a", [10])
+    let got2 = m2.get("a")
+    match got2:
+        case Some(lst2):
+            let _ = lst2.push(20)
+        case None():
+            log.info("missing")
+    let v2 = m2["a"]
+    log.info("{v2}")
+    let s = S(xs: [1])
+    let ys = s.xs
+    let _ = ys.push(2)
+    log.info("{s.xs}")
+    return Ok("done")
+"#;
+    let (out, logs) = parity(src);
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(done)"),
+        "{out:?}"
+    );
+    assert_eq!(
+        logs,
+        vec![
+            "[info] [1, 2, 3]",
+            "[info] [10, 20]",
+            "[info] [1, 2]",
+        ]
+    );
+}
+
+// ── P2 process.rss_kb：跨平台进程常驻内存读数（Linux 应 > 0；不可用 -1）──
+
+#[test]
+fn process_rss_kb_parity() {
+    let src = r#"fn main() -> Result[String, String]:
+    let kb = process.rss_kb()
+    assert(kb > 0)
+    log.info("rss-ok")
+    return Ok("done")
+"#;
+    let (out, logs) = parity(src);
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(done)"),
+        "{out:?}"
+    );
+    assert_eq!(logs, vec!["[info] rss-ok"]);
+}
+
+// ── P1 `case P =>` 同行赋值臂 + 换行缩进块臂 ──
+
+#[test]
+fn match_arrow_assign_and_block_arm_parity() {
+    let src = r#"fn main() -> Result[String, String]:
+    let r = 0
+    match 1:
+        case 1 => r = 5
+        case _ => assert(false)
+    let x = match 2:
+        case 2 =>
+            let y = 3
+            y + 4
+        case _ => 0
+    log.info("{r} {x}")
+    return Ok("done")
+"#;
+    let (out, logs) = parity(src);
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(done)"),
+        "{out:?}"
+    );
+    assert_eq!(logs, vec!["[info] 5 7"]);
+}
+
+// ── P1 String/Int 标准库补齐：parse_int / starts_with / ends_with / slice / chr ──
+
+#[test]
+fn string_parse_int_slice_chr_parity() {
+    let src = r#"fn main() -> Result[String, String]:
+    let n = match " -42 ".parse_int():
+        case Ok(v):
+            log.info("{v}")
+        case Err(_):
+            log.info("bad")
+    match "abc".parse_int():
+        case Ok(_):
+            log.info("bad-ok")
+        case Err(_):
+            log.info("bad-err")
+    let s = "hello世界"
+    let sw = s.starts_with("he")
+    let ew = s.ends_with("界")
+    let sub = s.slice(1, 4)
+    let cpv = 20013
+    let cp = cpv.chr()
+    log.info("{sw} {ew} {sub} {cp}")
+    return Ok("done")
+"#;
+    let (out, logs) = parity(src);
+    assert!(
+        matches!(out, Out::Done(ref s) if s == "Ok(done)"),
+        "{out:?}"
+    );
+    assert_eq!(
+        logs,
+        vec![
+            "[info] -42",
+            "[info] bad-err",
+            "[info] true true ell 中",
+        ]
+    );
+}
+
 // ── Map.insert / Map.remove（C1 批）：就地更新，双后端同果 ──
 
 #[test]

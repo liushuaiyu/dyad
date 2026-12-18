@@ -1090,13 +1090,32 @@ impl Parser {
                     } else {
                         self.expect(Tk::Ident)?.text
                     };
-                    let type_args = if self.eat(Tk::LBracket) {
-                        let ts = self.parse_type_list()?;
-                        self.expect(Tk::RBracket)?;
-                        ts
-                    } else {
-                        Vec::new()
-                    };
+                    // 泛型方法类型实参只在 `[...]` 后紧跟 `(` 时成立；
+                    // 否则回退为下标表达式（`X[i].field[j]` → Index(Field(Index(X,i)),j)）。
+                    // 特例：`.as[T]` 无调用括号仍报 D0012（保留既有诊断契约）。
+                    let mut type_args = Vec::new();
+                    if self.at(Tk::LBracket) {
+                        let save = self.pos;
+                        self.bump();
+                        let mut parsed: Option<Vec<Type>> = None;
+                        if let Ok(ts) = self.parse_type_list() {
+                            if !ts.is_empty() && self.eat(Tk::RBracket) && self.at(Tk::LParen) {
+                                parsed = Some(ts);
+                            }
+                        }
+                        match parsed {
+                            Some(ts) => type_args = ts,
+                            None => {
+                                self.pos = save;
+                                if name == "as" {
+                                    return Err(self.err_code(
+                                        "D0012",
+                                        "泛型方法必须带调用括号，如 .as[Tensor]()；若为字段访问请去掉 [T]",
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     if self.eat(Tk::LParen) {
                         let args = self.parse_args()?;
                         self.expect(Tk::RParen)?;
@@ -1108,12 +1127,6 @@ impl Parser {
                             span: sp,
                         };
                     } else {
-                        if !type_args.is_empty() {
-                            return Err(self.err_code(
-                                "D0012",
-                                "泛型方法必须带调用括号，如 .as[Tensor]()；若为字段访问请去掉 [T]",
-                            ));
-                        }
                         e = Expr::Field {
                             recv: Box::new(e),
                             name,
@@ -1435,20 +1448,21 @@ impl Parser {
             let pat = self.parse_pattern(true)?;
             let arrow = self.peek().clone();
             let body = if self.eat(Tk::FatArrow) {
-                // `case P =>` 臂体须为与 => 同行的单表达式；后接换行块/赋值是常见
-                // 误写（T-DM1-03 教训：此前报错定位在块首行，排查易误导）——
-                // 定位到 => 处并给出块形式改法
-                if matches!(self.peek().kind, Tk::Newline | Tk::Dedent | Tk::Eof) {
+                // P1（2026-12-18）：`=>` 臂体支持三种形态：
+                // 1) 同行单表达式（含 return）；2) 同行单条赋值（T-DM2 反复踩坑）；
+                // 3) 后接换行缩进块（等价块形式，臂值取块尾表达式）
+                if self.at(Tk::Newline) {
+                    MatchBody::Block(self.arm_block()?)
+                } else if matches!(self.peek().kind, Tk::Dedent | Tk::Eof) {
                     return Err(ParseError {
                         code: "D0006",
                         line: arrow.line,
                         col: arrow.col,
-                        msg: "`case P =>` 臂体应为单表达式且与 => 同行；多语句或含赋值的臂请用块形式 `case P:`"
+                        msg: "`case P =>` 后缺少臂体：请写同行表达式，或用块形式 `case P:`"
                             .into(),
                     });
-                }
-                // 臂内表达式允许 return（规格修订 #4）
-                if self.at(Tk::Return) {
+                } else if self.at(Tk::Return) {
+                    // 臂内表达式允许 return（规格修订 #4）
                     let rsp = self.span_here();
                     self.bump();
                     let value = if matches!(self.peek().kind, Tk::Newline | Tk::Dedent) {
@@ -1458,7 +1472,33 @@ impl Parser {
                     };
                     MatchBody::Expr(Expr::Return { value, span: rsp })
                 } else {
-                    MatchBody::Expr(self.parse_binary(1)?)
+                    let bsp = self.span_here();
+                    let e = self.parse_binary(1)?;
+                    if matches!(
+                        self.peek().kind,
+                        Tk::Eq | Tk::PlusEq | Tk::MinusEq | Tk::StarEq | Tk::SlashEq
+                    ) {
+                        let op = match self.peek().kind {
+                            Tk::PlusEq => AssignOp::PlusEq,
+                            Tk::MinusEq => AssignOp::MinusEq,
+                            Tk::StarEq => AssignOp::StarEq,
+                            Tk::SlashEq => AssignOp::SlashEq,
+                            _ => AssignOp::Eq,
+                        };
+                        self.bump();
+                        let value = self.parse_expr()?;
+                        MatchBody::Block(Block {
+                            stmts: vec![Stmt::Assign {
+                                target: e,
+                                op,
+                                value,
+                                span: bsp,
+                            }],
+                            tail: None,
+                        })
+                    } else {
+                        MatchBody::Expr(e)
+                    }
                 }
             } else {
                 self.expect(Tk::Colon)?;
@@ -1824,6 +1864,29 @@ mod tests {
     }
 
     #[test]
+    fn field_index_chain() {
+        // `xs[0].field[1]`：字段后的 `[1]` 是下标而非泛型类型实参
+        let p = parse_ok("fn f():\n    let v = xs[0].field[1]\n");
+        let f = match &p.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        match &f.body.stmts[0] {
+            Stmt::Let {
+                value: Expr::Index { recv, .. },
+                ..
+            } => match recv.as_ref() {
+                Expr::Field { recv: inner, name, .. } => {
+                    assert_eq!(name, "field");
+                    assert!(matches!(inner.as_ref(), Expr::Index { .. }));
+                }
+                _ => panic!("应为字段访问"),
+            },
+            _ => panic!("应为下标表达式"),
+        }
+    }
+
+    #[test]
     fn interp_parts() {
         let p = parse_ok("fn f():\n    log.info(\"{summary.ok} ok, {summary.failed} failed\")\n");
         let f = match &p.items[0] {
@@ -1872,17 +1935,42 @@ fn status(self) -> Status:
     }
 
     #[test]
-    fn match_arrow_arm_block_form_suggestion() {
-        // `case P =>` 后接换行块/赋值（T-DM1-03 连犯 4 次）：报错定位到 => 处，
-        // 文案给块形式改法（此前定位在块首行，排查易误导）
-        for (src, arrow_line) in [
-            ("fn f(n: Int) -> Int:\n    return match n:\n        case 1 =>\n            let x = 2\n            x\n", 3),
-            ("fn f(n: Int) -> Int:\n    let r = 0\n    return match n:\n        case 1 =>\n            r = 2\n        case _ => r\n", 4),
-        ] {
-            let e = parse(src).expect_err("应报 D0006");
-            assert_eq!(e.code, "D0006", "{e}");
-            assert_eq!((e.line, e.col), (arrow_line, 16), "{e}");
-            assert!(e.msg.contains("case P:"), "{e}");
+    fn match_arrow_arm_block_and_assign() {
+        // P1（2026-12-18）：`case P =>` 支持同行赋值与换行缩进块
+        let src1 = "fn f(n: Int) -> Int:\n    return match n:\n        case 1 =>\n            let x = 2\n            x\n";
+        let p1 = parse_ok(src1);
+        let f1 = match &p1.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        match &f1.body.stmts[0] {
+            Stmt::Return(Some(e), _) => match e.as_ref() {
+                Expr::Match { arms, .. } => {
+                    assert!(matches!(arms[0].body, MatchBody::Block(_)));
+                }
+                _ => panic!("应为 match"),
+            },
+            _ => panic!("应为 return"),
+        }
+        let src2 = "fn f(n: Int) -> Int:\n    let r = 0\n    return match n:\n        case 1 => r = 2\n        case _ => r\n";
+        let p2 = parse_ok(src2);
+        let f2 = match &p2.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("应为 fn"),
+        };
+        match &f2.body.stmts[1] {
+            Stmt::Return(Some(e), _) => match e.as_ref() {
+                Expr::Match { arms, .. } => {
+                    match &arms[0].body {
+                        MatchBody::Block(b) => {
+                            assert!(matches!(b.stmts[0], Stmt::Assign { .. }));
+                        }
+                        _ => panic!("应为赋值块臂"),
+                    }
+                }
+                _ => panic!("应为 match"),
+            },
+            _ => panic!("应为 return"),
         }
     }
 

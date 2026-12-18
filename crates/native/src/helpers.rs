@@ -592,8 +592,8 @@ pub unsafe extern "C" fn h_match_bare(
     };
     let is_bare = matches!(
         &v,
-        Value::EnumVariant { variant, payload, .. }
-            if variant == &nme && payload.is_empty()
+        Value::EnumVariant(ev)
+            if ev.variant == nme && ev.payload.is_empty()
     );
     if !is_bare {
         write_slot(fb, dst * VSZ, v);
@@ -1057,13 +1057,9 @@ pub unsafe extern "C" fn h_orelse_jump(rt: *mut Rt, fb: *mut Value, sp: i64) -> 
     let rt = &mut *rt;
     let v = read_v(fb, sp - VSZ);
     match v {
-        Value::EnumVariant {
-            enum_name,
-            variant,
-            payload,
-        } if enum_name == "Option" => {
-            if variant == "Some" && payload.len() == 1 {
-                write_slot(fb, sp - VSZ, payload.into_iter().next().unwrap());
+        Value::EnumVariant(ev) if ev.enum_name == "Option" => {
+            if ev.variant == "Some" && ev.payload.len() == 1 {
+                write_slot(fb, sp - VSZ, ev.payload[0].clone());
                 br_pack(1, sp)
             } else {
                 br_pack(0, sp - VSZ)
@@ -1232,11 +1228,7 @@ pub unsafe extern "C" fn h_make_variant(
         return flow_panic(rt, m);
     }
     let base = sp - argc * VSZ;
-    let variant = Value::EnumVariant {
-        enum_name: ename,
-        variant: vname,
-        payload,
-    };
+    let variant = Value::enum_variant(ename, vname, payload);
     write_slot(fb, base, variant);
     base + VSZ
 }
@@ -1351,7 +1343,7 @@ pub unsafe extern "C" fn h_set_field(rt: *mut Rt, fb: *mut Value, sp: i64, name_
     let value = read_v(fb, sp - 2 * VSZ);
     let n = const_str_i(rt, name_c);
     let out = match recv {
-        Value::Struct(sname, fields) => match (*rt.vm).check_field_musts(&sname, &n, &value) {
+        Value::Struct(sname, fields) => match (*rt.vm).check_field_musts(&*sname, &n, &value) {
             Ok(()) => {
                 fields.borrow_mut().insert(n, value);
                 Ok(())
@@ -1588,13 +1580,10 @@ pub unsafe extern "C" fn h_match_variant(
     let name_c = (packed & 0xFFFF_FFFF) as i64;
     let v = read_v(fb, slot_idx * VSZ);
     let nme = const_str_i(rt, name_c);
-    if let Value::EnumVariant {
-        variant, payload, ..
-    } = v
-    {
-        if variant == nme && payload.len() == n {
-            for (i, p) in payload.into_iter().enumerate() {
-                write_slot(fb, sp + i as i64 * VSZ, p);
+    if let Value::EnumVariant(ev) = v {
+        if ev.variant == nme && ev.payload.len() == n {
+            for (i, p) in ev.payload.iter().enumerate() {
+                write_slot(fb, sp + i as i64 * VSZ, p.clone());
             }
             return br_pack(0, sp + n as i64 * VSZ);
         }

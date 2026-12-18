@@ -138,6 +138,9 @@ pub struct Checker {
     module_scope: Option<Rc<ModuleScope>>,
     /// 内建标识符清单（函数 + 内建类型名 + 变体构造名），模块过滤器放行用
     builtin_idents: std::collections::HashSet<String>,
+    /// 解析 struct 字段声明类型时临时关闭模块作用域过滤：字段类型归属定义方模块，
+    /// 不应要求调用方也显式导入（如 `use api.Context` 不必再导 `MemoryId`）
+    scope_check_off: bool,
 }
 
 /// 模块作用域表：顶层函数最终名（含 impl 方法）→ 该文件可见符号集合
@@ -195,6 +198,7 @@ impl Checker {
             quiet: false,
             module_scope: None,
             builtin_idents: std::collections::HashSet::new(),
+            scope_check_off: false,
         };
         c.add_builtins();
         // 内建标识符清单：函数名 + 内建类型名 + 变体构造名（模块过滤器放行用）
@@ -244,6 +248,9 @@ impl Checker {
     /// 无过滤器 / 函数未登记（REPL 片段等）→ 放行；
     /// 否则须命中本文件符号集，或为内建 / 外部 use / py 模块 / FFI 类名
     fn name_in_scope(&self, name: &str) -> bool {
+        if self.scope_check_off {
+            return true;
+        }
         match &self.module_scope {
             None => true,
             Some(m) => match m.get(&self.cur_fn) {
@@ -483,6 +490,10 @@ impl Checker {
         for m in ["log.info", "log.warn", "log.error"] {
             self.def_fn(m, 0, |_c, _v| fn_ty(vec![tstring()], tunit()));
         }
+        // P1（2026-12-18）：调试输出 print / println（stdout，不写日志缓冲）
+        for m in ["print", "println"] {
+            self.def_fn(m, 0, |_c, _v| fn_ty(vec![tstring()], tunit()));
+        }
         self.def_fn("env.required", 0, |_c, _v| {
             fn_ty(vec![tstring()], tstring())
         });
@@ -558,6 +569,8 @@ impl Checker {
         // 时钟值两后端各自读取（时间不可 parity 等值），类型/单调性由 parity 测
         self.def_fn("time.mono_ms", 0, |_c, _v| fn_ty(vec![], tint()));
         self.def_fn("time.unix_ms", 0, |_c, _v| fn_ty(vec![], tint()));
+        // P2（2026-12-18）：跨平台当前进程常驻内存（kB；不可用返回 -1）
+        self.def_fn("process.rss_kb", 0, |_c, _v| fn_ty(vec![], tint()));
         // T-DM1-12：微秒分辨率（<1 ms 性能门禁）；语义同毫秒版，仅单位不同
         self.def_fn("time.mono_us", 0, |_c, _v| fn_ty(vec![], tint()));
         self.def_fn("time.unix_us", 0, |_c, _v| fn_ty(vec![], tint()));
@@ -786,6 +799,22 @@ impl Checker {
         // 非法 → Err(String)（替代 T-DM1-06 逐段 json.parse 绕行）
         self.def_method("String", "parse_float", 0, true, |_c, _v| {
             fn_ty(vec![tstring()], named("Result", vec![tfloat(), tstring()]))
+        });
+        // P1（2026-12-18）：String.parse_int / starts_with / ends_with / slice + Int.chr
+        self.def_method("String", "parse_int", 0, true, |_c, _v| {
+            fn_ty(vec![tstring()], named("Result", vec![tint(), tstring()]))
+        });
+        self.def_method("String", "starts_with", 1, true, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], tbool())
+        });
+        self.def_method("String", "ends_with", 1, true, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], tbool())
+        });
+        self.def_method("String", "slice", 2, true, |_c, _v| {
+            fn_ty(vec![tstring(), tint(), tint()], tstring())
+        });
+        self.def_method("Int", "chr", 0, true, |_c, _v| {
+            fn_ty(vec![tint()], tstring())
         });
         self.def_method("List", "len", 1, true, |_c, v| {
             fn_ty(vec![named("List", vec![v[0].clone()])], tint())
@@ -2840,7 +2869,10 @@ impl Checker {
         let fty = info.fields.iter().find(|(n, _)| n == field)?.1.clone();
         let scope = self.struct_scope(&info.type_params, targs);
         self.gen_scopes.push(scope);
+        let saved_off = self.scope_check_off;
+        self.scope_check_off = true;
         let out = self.conv_type(&fty);
+        self.scope_check_off = saved_off;
         self.gen_scopes.pop();
         Some(out)
     }
@@ -3211,10 +3243,13 @@ impl Checker {
         let targs: Vec<TyRef> = type_params.iter().map(|_| self.fresh_var()).collect();
         let scope = self.struct_scope(&type_params, &targs);
         self.gen_scopes.push(scope);
+        let saved_off = self.scope_check_off;
+        self.scope_check_off = true;
         let fields: Vec<(String, TyRef)> = field_defs
             .iter()
             .map(|(n, t)| (n.clone(), self.conv_type(t)))
             .collect();
+        self.scope_check_off = saved_off;
         self.gen_scopes.pop();
         for (i, a) in args.iter().enumerate() {
             let t = self.infer_expr(&a.value);

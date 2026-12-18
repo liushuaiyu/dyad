@@ -22,17 +22,17 @@ use api.{MemoryId, MemoryLayer, RetrievalQuery, RetrievalHit, RecallReceipt, Con
 
 use working.{WorkingEntry, WorkingMemory, wm_new, wm_put, wm_hit, wm_set_counter, wm_entry_count}
 
-use episodic.{EpisodicLog, ep_open, ep_query, ep_vector, ep_commit_turn, ep_rotate, ep_cold_archive, ep_set_caps}
+use episodic.{EpisodicLog, EpClearReport, ep_open, ep_query, ep_vector, ep_commit_turn, ep_rotate, ep_cold_archive, ep_set_caps, ep_clear_tombstone, ep_clear_compact}
 
 use index.{InvertedIndex, index_new, index_rebuild, index_add, index_lookup, index_remove, index_id_key}
 
-use semantic.{SemanticStore, sem_open, sem_submit, sem_conflict_history, sem_conflict_champion, sem_set_capacity}
+use semantic.{SemanticStore, sem_open, sem_submit, sem_conflict_history, sem_conflict_champion, sem_set_capacity, sem_clear_user, sem_clear_compact}
 
 use embedder.{Embedder, PhState, id, dim, embed, cosine, new_placeholder}
 
-use governance.{gov_decay_all, gov_cleanup_l3, govern_interval_ms, l3_cleanup_min_weight}
+use governance.{gov_decay_all, gov_cleanup_l3, govern_interval_ms, l3_cleanup_min_weight, shard_max}
 
-use storage.{SegmentMeta, decode_body, recover_next_seq, create_segment, append_record, append_meta, ns_load, ns_ensure, read_segment, verify_fingerprint}
+use storage.{SegmentMeta, json_int, json_str, decode_body, recover_next_seq, create_segment, append_record, append_meta, ns_load, ns_ensure, ns_remove, read_segment, verify_fingerprint, append_audit, p3_scan_user}
 
 # 段头元数据行不进表
 # checksum 失败行跳过
@@ -85,6 +85,7 @@ pub struct MemorySystem:
     config: MemorySystemConfig
     ns_path: String
     seg_path: String
+    audit_path: String
     embedder: Embedder
     episodic: EpisodicLog
     index: InvertedIndex
@@ -101,6 +102,7 @@ pub struct MemorySystem:
     reject_log_count: Int
     queue_depth: Int
     clock_override: Int?
+    clear_queue: List[ClearTask]
 
 ## 会话键 = 长度前缀 + user_id + session_id（无分隔符碰撞）
 fn session_key(user_id: String, session_id: Int) -> String:
@@ -164,6 +166,7 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
     let ns_path = seg_dir + "/ns-0001.jsonl"
     let seg_path = seg_dir + "/episodes-0001.jsonl"
     let cold_path = seg_dir + "/episodes-cold-0001.jsonl"
+    let audit_path = seg_dir + "/audit-0001.jsonl"
     if fs.exists(seg_path):
         match read_segment(seg_path):
             case Err(er) => return Err(er)
@@ -202,6 +205,7 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
                         config: config,
                         ns_path: ns_path,
                         seg_path: seg_path,
+                        audit_path: audit_path,
                         embedder: e,
                         episodic: ep,
                         index: idx,
@@ -218,6 +222,7 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
                 reject_log_count: 0,
                 queue_depth: 0,
                 clock_override: None,
+                clear_queue: [],
             ))
 
 ## 可注入时钟（定时源单测；生产不设置 override 即 mono_ms）
@@ -565,6 +570,7 @@ pub enum MemoryRequest:
     EndSession(String, Int, Channel[MemoryResponse])
     Pin(String, MemoryId, Bool, Channel[MemoryResponse])
     QueryEpisodes(EpisodeFilter, Channel[MemoryResponse])
+    ClearUser(String, Channel[MemoryResponse])
 
 ## ── commit_turn 编排（DM1：凭据校验链 + 双 Episode + L1 + 消费计数）────
 ## RTR 触发点留空（T-DM3-05 接入）；DM1 无 L3~L5，非 L1 消费项只更新 L2 计数
@@ -695,6 +701,14 @@ fn ms_dispatch(ms: MemorySystem, req: MemoryRequest):
             rc.send(MemoryResponse.Unit(pin(ms, u, mid, p)))
         case QueryEpisodes(f, rc):
             rc.send(MemoryResponse.Episodes(query_episodes(ms, f)))
+        case ClearUser(u, rc):
+            # P1：清除入列 ClearTask 跨 tick 分片队列；非法 user_id 立即回 Err（拒绝日志口径同 sync）
+            if not valid_user_id(u):
+                rc.send(MemoryResponse.Unit(Err(reject_invalid(ms, "clear_user", u, "invalid_source", "user_id length must be 1..=256"))))
+            else:
+                let task = clear_task_new(ms, u)
+                task.reply = Some(rc)
+                ms.clear_queue.push(task)
 
 ## 非阻塞投递：Channel.try_send 真判满（满 → false，形态层回投 Busy）
 ## queue_depth 仅作可观测计数（状态/测试断言），不再参与准入判定
@@ -705,7 +719,8 @@ pub fn ms_enqueue(ms: MemorySystem, queue: Channel[MemoryRequest], req: MemoryRe
     ms.queue_depth = ms.queue_depth + 1
     return true
 
-## 事件循环单次滴答：select 收请求，无请求走默认臂做时间差检查
+## 事件循环单次滴答：select 收请求，无请求走默认臂做时间差检查；
+## 每 tick 推进在途 ClearTask 一步（跨 tick 分片，完成后经 reply Channel 回投）
 pub fn ms_loop_once(ms: MemorySystem, queue: Channel[MemoryRequest]):
     select:
         case r = queue.recv():
@@ -716,8 +731,34 @@ pub fn ms_loop_once(ms: MemorySystem, queue: Channel[MemoryRequest]):
                     ms_dispatch(ms, req)
                 case Err(_) => assert(true)
         case _ => assert(true)
+    ms_advance_clear_queue(ms)
     ms_maybe_checkpoint(ms)
     ms_maybe_governance(ms)
+
+## 推进在途清除任务：每 tick 每任务一步；Done/Err 即回投并移出队列
+fn ms_advance_clear_queue(ms: MemorySystem):
+    if ms.clear_queue.len() == 0:
+        return
+    let mut kept: List[ClearTask] = []
+    for task in ms.clear_queue:
+        match clear_step(ms, task):
+            case Err(er):
+                match task.reply:
+                    case Some(rc):
+                        rc.send(MemoryResponse.Unit(Err(er)))
+                    case None():
+                        assert(true)
+            case Ok(_):
+                match task.phase:
+                    case Done():
+                        match task.reply:
+                            case Some(rc):
+                                rc.send(MemoryResponse.Unit(Ok(())))
+                            case None():
+                                assert(true)
+                    case _:
+                        kept.push(task)
+    ms.clear_queue = kept
 
 ## 主任务事件循环（形态层进入点；测试直接驱动 ms_loop_once）
 pub fn ms_run(ms: MemorySystem, queue: Channel[MemoryRequest]):
@@ -758,8 +799,115 @@ pub fn decay(ms: MemorySystem, now: Int) -> Result[Int, MemoryError]:
         return Err(reject_invalid(ms, "decay", "", "invalid_source", "now must be >= 0"))
     return gov_decay_all(ms.episodic, ms.semantic, now)
 
+## ── T-DM2-06 clear_user 分片状态机（FR-G-03；架构设计 §3.6/§4）────────
+## 阶段：墓碑 → 强制 compaction → P3 复扫 → 清除凭证追加审计段 → Done
+## 不存在/已清除幂等 Ok；清除凭证只写审计段，不经返回值暴露（返回值恒 Unit）
+pub enum ClearPhase:
+    Tombstone
+    Compact
+    Verify
+    Audit
+    Done
+
+pub struct ClearTask:
+    user_id: String
+    prefix: Int
+    phase: ClearPhase
+    deleted_records: Int
+    deleted_vectors: Int
+    deleted_credentials: Int
+    p3_residual: Int
+    removed_ids: List[MemoryId]
+    completed_at: Int
+    reply: Channel[MemoryResponse]?
+
+pub fn clear_task_new(ms: MemorySystem, user_id: String) -> ClearTask:
+    let mut prefix = -1
+    match ms.episodic.table.get(user_id):
+        case Some(p):
+            prefix = p
+        case None() => assert(true)
+    return ClearTask(user_id: user_id, prefix: prefix, phase: ClearPhase.Tombstone(), deleted_records: 0, deleted_vectors: 0, deleted_credentials: 0, p3_residual: 0, removed_ids: [], completed_at: 0, reply: None)
+
+## 状态机单步推进（一阶段一步；阶段内按 shard_max 分片批处理）
+pub fn clear_step(ms: MemorySystem, task: ClearTask) -> Result[Unit, MemoryError]:
+    match task.phase:
+        case Tombstone():
+            match ep_clear_tombstone(ms.episodic, task.user_id, shard_max()):
+                case Err(er) => return Err(er)
+                case Ok(rep):
+                    task.deleted_records = task.deleted_records + rep.active_records + rep.archived_records
+                    task.deleted_vectors = task.deleted_vectors + rep.vectors + rep.archived_records
+                    for rid in rep.removed_ids:
+                        task.removed_ids.push(rid)
+            match sem_clear_user(ms.semantic, task.prefix, shard_max()):
+                case Err(er) => return Err(er)
+                case Ok(n):
+                    task.deleted_records = task.deleted_records + n
+            task.phase = ClearPhase.Compact()
+            return Ok(())
+        case Compact():
+            match ep_clear_compact(ms.episodic, task.user_id):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            match sem_clear_compact(ms.semantic):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            match ns_remove(ms.ns_path, ms.episodic.table, task.user_id):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            for rid in task.removed_ids:
+                let _ = index_remove(ms.index, rid)
+            let mut drop_keys: List[String] = []
+            for (k, wm) in ms.sessions.items():
+                if wm.user_id == task.user_id:
+                    drop_keys.push(k)
+            for k in drop_keys:
+                let _ = ms.sessions.remove(k)
+            let mut kept_rcpts: List[MsReceipt] = []
+            let mut dropped_rcpts = 0
+            for r in ms.receipts:
+                if r.user_id == task.user_id:
+                    dropped_rcpts = dropped_rcpts + 1
+                else:
+                    kept_rcpts.push(r)
+            ms.receipts = kept_rcpts
+            task.deleted_credentials = task.deleted_credentials + dropped_rcpts
+            task.phase = ClearPhase.Verify()
+            return Ok(())
+        case Verify():
+            let paths = [ms.seg_path, ms.episodic.cold_path, ms.semantic.seg_path, ms.ns_path, ms.audit_path]
+            match p3_scan_user(paths, task.user_id, task.prefix):
+                case Err(er) => return Err(er)
+                case Ok(r):
+                    task.p3_residual = r
+            task.phase = ClearPhase.Audit()
+            return Ok(())
+        case Audit():
+            let now = time.unix_ms()
+            task.completed_at = now
+            match append_audit(ms.audit_path, task.user_id, task.deleted_records, task.deleted_vectors, task.deleted_credentials, task.p3_residual, now):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            task.phase = ClearPhase.Done()
+            return Ok(())
+        case Done():
+            return Ok(())
+
+## clear_user 门面（契约 §3）：单线程同步驱动状态机至 Done；user_id 非法按拒绝日志口径计数
 pub fn clear_user(ms: MemorySystem, user_id: String) -> Result[Unit, MemoryError]:
-    return Err(not_implemented("clear_user"))
+    if not valid_user_id(user_id):
+        return Err(reject_invalid(ms, "clear_user", user_id, "invalid_source", "user_id length must be 1..=256"))
+    let task = clear_task_new(ms, user_id)
+    while true:
+        match clear_step(ms, task):
+            case Err(er) => return Err(er)
+            case Ok(_):
+                match task.phase:
+                    case Done():
+                        break
+                    case _ => assert(true)
+    return Ok(())
 
 ## conflict_history（T-DM2-03；契约 §3 只读接口）：同键冲突历史按时间序完整可查；
 ## 未注册用户返回空表；user_id 长度违规按拒绝日志口径计数
@@ -1003,7 +1151,7 @@ fn expect_ms(cfg: MemorySystemConfig, e: Embedder) -> MemorySystem:
     let dummy_meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: dim(e), calibration: 0.0, max_seq: 0)
     let dummy_ep = EpisodicLog(ns_path: "", seg_path: "", meta: dummy_meta, table: {}, episodes: [], vectors: [], next_ref: 0, next_seq: 0, last_now: 0)
     let dummy_sem = SemanticStore(seg_path: "", meta: dummy_meta, facts: [], next_seq: 0)
-    return MemorySystem(config: cfg, ns_path: "", seg_path: "", embedder: e, episodic: dummy_ep, index: index_new(), semantic: dummy_sem, sessions: empty_sessions(), receipts: [], next_token: 0, writes_since_checkpoint: 0, last_checkpoint_ms: 0, checkpoint_count: 0, last_governance_ms: 0, governance_count: 0, rejected_count: 0, reject_log_count: 0, queue_depth: 0, clock_override: None)
+    return MemorySystem(config: cfg, ns_path: "", seg_path: "", audit_path: "", embedder: e, episodic: dummy_ep, index: index_new(), semantic: dummy_sem, sessions: empty_sessions(), receipts: [], next_token: 0, writes_since_checkpoint: 0, last_checkpoint_ms: 0, checkpoint_count: 0, last_governance_ms: 0, governance_count: 0, rejected_count: 0, reject_log_count: 0, queue_depth: 0, clock_override: None, clear_queue: [])
 
 fn expect_hits(r: Result[List[RetrievalHit], MemoryError]) -> List[RetrievalHit]:
     match r:
@@ -1730,4 +1878,222 @@ fn test_gov_decay_and_consolidate_via_ms():
     sem_set_capacity(ms.semantic, 100)
     match consolidate(ms):
         case Ok(removed) => assert_eq(removed, 0)
+        case Err(_) => assert(false)
+
+## ── T-DM2-06 clear_user 与命名空间收口 ───────────────────────────────
+
+fn test_tc06_clear_user():
+    # TC-06：清除后 recall 空、段文件物理无残留、P3 复扫 == 0、审计段含计数与 P3 结果；
+    # 他用户数据完整；不存在/已清除幂等 Ok
+    let dir = "/tmp/engram_dm2_t206_tc06"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    ep_set_caps(ms.episodic, 10, 100)
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let d = fdraft("alice", "Redis", "用于", "缓存", 0.9, false, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [d])), 1)
+    # alice 再 2 轮 → 10 条触发轮转（最旧 seq0 归档），覆盖活跃 + 冷归档 + 事实三层清除
+    for i in 3..5:
+        let t = "清除前问题{i}"
+        let qt = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+        let _ = expect_hits(recall(ms, qt))
+        let r = "清除前回答{i}"
+        let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, i * 3600000, t, r, [last_token(ms)], [])))
+    assert_eq(ms.episodic.episodes.len(), 9)
+    assert_eq(ms.episodic.archived.len(), 1)
+    # bob 1 轮（隔离验证）
+    let bt = "bob 私有内容"
+    let bq = RetrievalQuery(text: bt, embedding: embed(e, bt), user_id: "bob", session_id: Some(2), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let _ = expect_hits(recall(ms, bq))
+    let _ = expect_mid(commit_turn(ms, make_ctx(ms, "bob", 2, 14400000, bt, "bob 私有回复", [last_token(ms)], [])))
+    assert_eq(ms.episodic.episodes.len(), 11)
+    assert_eq(ms.semantic.facts.len(), 1)
+    assert_eq(ms.receipts.len(), 6)
+    assert_eq(ms.sessions.size(), 2)
+    match clear_user(ms, "alice"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    assert_eq(ms.episodic.episodes.len(), 2)
+    assert_eq(ms.episodic.archived.len(), 0)
+    assert_eq(ms.semantic.facts.len(), 0)
+    assert_eq(ms.sessions.size(), 1)
+    assert_eq(ms.receipts.len(), 1)
+    assert_eq(ms.index.docs.size(), 2)
+    match ms.episodic.table.get("alice"):
+        case Some(_) => assert(false)
+        case None() => assert(true)
+    assert_eq(table_prefix(ms.episodic.table, "bob"), 1)
+    # 清除后 recall 空（三层全查）
+    let aq = RetrievalQuery(text: "清除前问题", embedding: embed(e, "清除前问题"), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Working(), MemoryLayer.Episodic(), MemoryLayer.Semantic()])
+    assert_eq(expect_hits(recall(ms, aq)).len(), 0)
+    # bob 召回仍可用
+    let bh = expect_hits(recall(ms, bq))
+    assert(bh.len() >= 2)
+    # 段文件物理无 alice 残留（审计段除外）
+    for path in [ms.seg_path, ms.episodic.cold_path, ms.semantic.seg_path, ms.ns_path]:
+        match fs.read(path):
+            case Ok(text):
+                assert(text.contains("alice") == false)
+            case Err(_) => assert(false)
+    # P3 复扫（含审计段）：残留 == 0
+    let paths = [ms.seg_path, ms.episodic.cold_path, ms.semantic.seg_path, ms.ns_path, ms.audit_path]
+    match p3_scan_user(paths, "alice", 0):
+        case Ok(r) => assert_eq(r, 0)
+        case Err(_) => assert(false)
+    # 审计段：清除凭证含删除计数 / P3 结果 / 完成时间
+    match read_segment(ms.audit_path):
+        case Ok((_, recs, _)):
+            assert_eq(recs.len(), 1)
+            let body = json.stringify(recs[0])
+            assert_eq(json_str(body, "kind", ""), "clear_user")
+            assert_eq(json_str(body, "user_id", ""), "alice")
+            assert_eq(json_int(body, "deleted_records", -1), 11)
+            assert_eq(json_int(body, "deleted_vectors", -1), 10)
+            assert_eq(json_int(body, "deleted_credentials", -1), 5)
+            assert_eq(json_int(body, "p3_residual", -1), 0)
+            assert(json_int(body, "completed_at", 0) > 0)
+        case Err(_) => assert(false)
+    # 已清除/不存在幂等 Ok
+    match clear_user(ms, "alice"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    match clear_user(ms, "nobody"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    assert_eq(ms.episodic.episodes.len(), 2)
+    # user_id 非法 → InvalidQuery + 拒绝日志计数
+    let before = ms.reject_log_count
+    match clear_user(ms, ""):
+        case Err(_) => assert(true)
+        case Ok(_) => assert(false)
+    assert_eq(ms.reject_log_count, before + 1)
+    # 重启：bob 完整恢复，alice 无残留
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.episodic.episodes.len(), 2)
+    assert_eq(ms2.episodic.archived.len(), 0)
+    assert_eq(ms2.semantic.facts.len(), 0)
+    assert_eq(table_prefix(ms2.episodic.table, "bob"), 1)
+    match ms2.episodic.table.get("alice"):
+        case Some(_) => assert(false)
+        case None() => assert(true)
+    assert(expect_hits(recall(ms2, bq)).len() >= 2)
+
+fn test_tc26_prefix_allocation_and_clear_isolation():
+    # TC-26 改写版：300 用户注册 prefix 唯一连续 0..299；各自写入/清除互不影响；
+    # 清除其一后其余数据完整；清除后新注册不复用已清除 prefix（续号单调）
+    let dir = "/tmp/engram_dm2_t206_tc26"
+    assert(fresh_dir(dir))
+    let e = expect_emb(4)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    let mut now = 0
+    for i in 0..300:
+        let u = "user{i}"
+        let ctx = Context(user_id: u, session_id: 1, now: now, query_text: "记忆{i}", query_embedding: [0.1, 0.2, 0.3, 0.4], recall_tokens: [], consumed: [], reply_text: "回复{i}", reply_embedding: [0.4, 0.3, 0.2, 0.1])
+        let _ = expect_mid(ep_commit_turn(ms.episodic, ctx))
+        now = now + 1
+    assert_eq(ms.episodic.table.size(), 300)
+    for i in 0..300:
+        assert_eq(table_prefix(ms.episodic.table, "user{i}"), i)
+    assert_eq(ms.episodic.episodes.len(), 600)
+    let p299 = table_prefix(ms.episodic.table, "user299")
+    match clear_user(ms, "user150"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    assert_eq(ms.episodic.episodes.len(), 598)
+    assert_eq(ms.episodic.table.size(), 299)
+    match ms.episodic.table.get("user150"):
+        case Some(_) => assert(false)
+        case None() => assert(true)
+    assert_eq(table_prefix(ms.episodic.table, "user0"), 0)
+    assert_eq(table_prefix(ms.episodic.table, "user299"), p299)
+    let mut u0 = 0
+    let mut u299 = 0
+    for ep in ms.episodic.episodes:
+        assert(ep.user_id != "user150")
+        if ep.user_id == "user0":
+            u0 = u0 + 1
+        if ep.user_id == "user299":
+            u299 = u299 + 1
+    assert_eq(u0, 2)
+    assert_eq(u299, 2)
+    # ns 段物理无 user150 残留、他用户记录仍在
+    match fs.read(ms.ns_path):
+        case Ok(text):
+            assert(text.contains("user150") == false)
+            assert(text.contains("user299"))
+        case Err(_) => assert(false)
+    # 审计记录
+    match read_segment(ms.audit_path):
+        case Ok((_, recs, _)):
+            assert_eq(recs.len(), 1)
+            let body = json.stringify(recs[0])
+            assert_eq(json_str(body, "user_id", ""), "user150")
+            assert_eq(json_int(body, "deleted_records", -1), 2)
+            assert_eq(json_int(body, "deleted_vectors", -1), 2)
+            assert_eq(json_int(body, "p3_residual", -1), 0)
+        case Err(_) => assert(false)
+    # 重启：其余 299 用户完整，prefix 不变
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.episodic.episodes.len(), 598)
+    assert_eq(ms2.episodic.table.size(), 299)
+    assert_eq(table_prefix(ms2.episodic.table, "user299"), p299)
+    # 新注册用户不复用已清除 prefix（user150 的 150 不复用）
+    let ctxn = Context(user_id: "newbie", session_id: 1, now: now, query_text: "新用户", query_embedding: [0.1, 0.2, 0.3, 0.4], recall_tokens: [], consumed: [], reply_text: "新回复", reply_embedding: [0.4, 0.3, 0.2, 0.1])
+    let nid = expect_mid(ep_commit_turn(ms2.episodic, ctxn))
+    assert_eq(nid.prefix, 300)
+    assert_eq(ms2.episodic.table.size(), 300)
+
+## P1（2026-12-18）：ClearTask 接入事件循环跨 tick 分片队列
+fn test_clear_user_event_loop_queue():
+    let dir = "/tmp/engram_p1_clear_queue"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    ep_set_caps(ms.episodic, 10, 100)
+    assert(seed_three_turns(ms, e))
+    let q = Channel[MemoryRequest](8)
+    let reply = Channel[MemoryResponse](1)
+    assert(ms_enqueue(ms, q, MemoryRequest.ClearUser("alice", reply)))
+    # tick1：派发入列 + Tombstone→Compact
+    ms_loop_once(ms, q)
+    assert_eq(ms.clear_queue.len(), 1)
+    assert_eq(ms.clear_queue[0].phase, ClearPhase.Compact())
+    # tick2：Compact→Verify
+    ms_loop_once(ms, q)
+    assert_eq(ms.clear_queue[0].phase, ClearPhase.Verify())
+    # tick3：Verify→Audit
+    ms_loop_once(ms, q)
+    assert_eq(ms.clear_queue[0].phase, ClearPhase.Audit())
+    # tick4：Audit→Done，回投 Ok 并移出队列
+    ms_loop_once(ms, q)
+    assert_eq(ms.clear_queue.len(), 0)
+    match reply.recv():
+        case Ok(MemoryResponse.Unit(r)):
+            match r:
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
+        case Ok(_) => assert(false)
+        case Err(_) => assert(false)
+    assert_eq(ms.episodic.episodes.len(), 0)
+    assert_eq(ms.semantic.facts.len(), 0)
+    assert_eq(ms.sessions.size(), 0)
+    assert_eq(ms.receipts.len(), 0)
+    # 非法 user_id：派发即回 Err，不入队
+    let reply2 = Channel[MemoryResponse](1)
+    assert(ms_enqueue(ms, q, MemoryRequest.ClearUser("", reply2)))
+    ms_loop_once(ms, q)
+    assert_eq(ms.clear_queue.len(), 0)
+    match reply2.recv():
+        case Ok(MemoryResponse.Unit(r)):
+            match r:
+                case Ok(_) => assert(false)
+                case Err(_) => assert(true)
+        case Ok(_) => assert(false)
         case Err(_) => assert(false)

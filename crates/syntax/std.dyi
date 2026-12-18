@@ -40,6 +40,9 @@ std module core:
     fn assert_eq(a: T, b: T) -> Unit
     ## spawn 为表达式形态（spawn fn(...) -> ...），类型由推断确定，
     ## 不入 dyi v0 类型语言（docs/标准库_v1.md §1.3）
+    ## P1（2026-12-18）：调试输出（stdout；print 不换行）
+    fn print(msg: String) -> Unit
+    fn println(msg: String) -> Unit
 
 std module log:
     ## stdout；warn / error → stderr
@@ -61,6 +64,11 @@ std module time:
     fn mono_us() -> Int
     ## Unix epoch 微秒
     fn unix_us() -> Int
+
+std module process:
+    ## P2（2026-12-18）：当前进程常驻内存 kB（Linux /proc → Unix ps → Windows PowerShell；
+    ## 均不可用返回 -1）；供内存分账/压测跨平台采集
+    fn rss_kb() -> Int
 
 std module math:
     ## 除 pow/min/max 双参外全部 Float→Float；
@@ -197,6 +205,16 @@ std class String:
     ## C5 批：解析字符串为 Float（先 trim 再按 f64 严格解析，"1.5 " 合法）；
     ## 非法 → Err（Rust ParseFloatError 文案），替代逐段 json.parse 绕行
     fn parse_float(self) -> Result[Float, String]
+    ## P1（2026-12-18）：parse_int 同口径（i64，Rust ParseIntError 文案）
+    fn parse_int(self) -> Result[Int, String]
+    fn starts_with(self, prefix: String) -> Bool
+    fn ends_with(self, suffix: String) -> Bool
+    ## 字符下标半开区间 [start, end)；越界/负数/逆序 → Panic
+    fn slice(self, start: Int, end: Int) -> String
+
+std class Int:
+    ## P1（2026-12-18）：Unicode 码点 → 单字符 String；越界/代理区 → Panic
+    fn chr(self) -> String
 
 std class Float:
     ## 2026-12-10（无争议小项）：截断向零（对齐 Rust `as i64`；NaN → 0，溢出饱和）

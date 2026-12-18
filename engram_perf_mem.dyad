@@ -1,0 +1,23 @@
+# T-DM2-07 内存分账与索引重建时限外部入口（独立进程：RSS 增量口径不受 DM1 基准分配干扰）
+# 用法：dyad run engram_perf_mem.dyad [--backend vm|interp]
+
+use engram.perf.{perf_mem_run, perf_rebuild_run}
+
+fn main():
+    match perf_mem_run():
+        case Some(m):
+            log.info("[mem] base_kb={m.base_kb} rss_after_kb={m.rss_after_kb} objects={m.objects}")
+            log.info("[mem] ep(dim128) n={m.ep_n} kb={m.ep128_kb} bytes={m.bytes_ep128}")
+            log.info("[mem] ep(dim64) n={m.ep_n} kb={m.ep64_kb} bytes={m.bytes_ep64}")
+            log.info("[mem] index kb={m.idx_kb} bytes_per_ep={m.bytes_idx}")
+            log.info("[mem] fact(dim128) n={m.fact128_n} kb={m.fact128_kb} bytes={m.bytes_fact128}")
+            log.info("[mem] fact(dim64) n={m.fact64_n} kb={m.fact64_kb} bytes={m.bytes_fact64}")
+            log.info("[mem] receipt(dim128) n={m.rcpt_n} kb={m.rcpt128_kb} bytes={m.bytes_rcpt128}")
+            log.info("[mem] receipt(dim64) n={m.rcpt_n} kb={m.rcpt64_kb} bytes={m.bytes_rcpt64}")
+            log.info("[mem] srv512 l2={m.srv_l2_mb} l3={m.srv_l3_mb} idx={m.srv_idx_mb} rcpt={m.srv_rcpt_mb} total={m.srv_total_mb} MB")
+            log.info("[mem] emb64 l2_50k={m.emb_l2_50k_mb} l2_10k={m.emb_l2_10k_mb} l3={m.emb_l3_mb} idx_50k={m.emb_idx_50k_mb} idx_10k={m.emb_idx_10k_mb} rcpt={m.emb_rcpt_mb} total_50k={m.emb_total_50k_mb} total_10k={m.emb_total_10k_mb} MB")
+        case None():
+            log.error("[mem] run failed: /proc/self/status unavailable")
+
+    let rb = perf_rebuild_run(100000)
+    log.info("[rebuild] n={rb.n} total_ms={rb.total_ms} ms_per_1k={rb.ms_per_1k} docs={rb.docs} postings={rb.postings} rss_before_kb={rb.rss_before_kb} rss_after_kb={rb.rss_after_kb}")
