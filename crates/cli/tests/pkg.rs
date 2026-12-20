@@ -142,6 +142,62 @@ fn path_dep_e2e() {
     assert!(out2s(&out).contains("hello from util"), "{}", out2s(&out));
 }
 
+/// T-DM4-02：多文件依赖包——入口 use 包内本地模块；宿主 `use pkg.{门面}` 解析到
+/// 定义模块（跨模块符号），包内私有符号不可被宿主导入（D0115）
+#[test]
+fn multi_file_dep_e2e() {
+    let tmp = tmpdir("multi-file");
+    let util = tmp.join("util");
+    std::fs::create_dir_all(&util).unwrap();
+    std::fs::write(
+        util.join("dyad.toml"),
+        "[package]\nname = \"util\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        util.join("main.dyad"),
+        "use engine.{facade}\nuse api.{Greeting}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        util.join("api.dyad"),
+        "pub struct Greeting:\n    msg: String\n",
+    )
+    .unwrap();
+    std::fs::write(
+        util.join("engine.dyad"),
+        "use api.{Greeting}\n\nfn hidden() -> String:\n    return \"hidden\"\n\npub fn facade() -> String:\n    let g = Greeting(msg: \"hello multi-file\")\n    return g.msg\n",
+    )
+    .unwrap();
+    let app = tmp.join("app");
+    put_project(
+        &app,
+        "util = { path = \"../util\" }\n",
+        "use util.{facade}\n\nfn main():\n    log.info(facade())\n",
+    );
+    for backend in ["interp", "vm"] {
+        let out = dyad()
+            .args(["run", "--backend", backend])
+            .arg(app.join("main.dyad").to_string_lossy().as_ref())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{backend} 失败：{}", out2s(&out));
+        assert!(out2s(&out).contains("hello multi-file"), "{}", out2s(&out));
+    }
+    // 包内私有符号不可被宿主导入
+    put_project(
+        &app,
+        "util = { path = \"../util\" }\n",
+        "use util.{hidden}\n\nfn main():\n    log.info(hidden())\n",
+    );
+    let out = dyad()
+        .arg("check")
+        .arg(app.join("main.dyad").to_string_lossy().as_ref())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "私有符号应被拒绝：{}", out2s(&out));
+}
+
 #[test]
 fn git_dep_e2e_local_repo() {
     let tmp = tmpdir("git-e2e");
@@ -384,6 +440,68 @@ fn publish_flow_and_hash_sidecar() {
         .unwrap();
     assert!(!out.status.success());
     assert!(out2s(&out).contains("E_HASH"), "{}", out2s(&out));
+}
+
+#[test]
+fn publish_strip_tests_flow() {
+    let tmp = tmpdir("publish-strip");
+    let reg = tmp.join("registry");
+    let lib = tmp.join("mylib");
+    let src = "\
+## 生产函数
+fn hello() -> String:
+    return \"hello from util\"
+
+## 测试（发布时应剥离，含文档注释）
+fn test_hello():
+    assert_eq(hello(), \"hello from util\")
+
+## 尾部生产函数
+fn twice(n: Int) -> Int:
+    return n * 2
+";
+    put_project(&lib, "", src);
+
+    let out = dyad()
+        .env("DYAD_REGISTRY", &reg)
+        .args(["publish", lib.to_string_lossy().as_ref(), "--strip-tests"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "publish --strip-tests 失败：{}",
+        out2s(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("已剥离测试"), "{stdout}");
+
+    let published =
+        std::fs::read_to_string(reg.join("mylib").join("0.1.0").join("main.dyad")).unwrap();
+    assert!(
+        !published.contains("test_hello"),
+        "测试函数未剥离：{published}"
+    );
+    assert!(
+        !published.contains("测试（发布时应剥离"),
+        "测试文档注释未剥离：{published}"
+    );
+    assert!(published.contains("fn hello()"), "{published}");
+    assert!(published.contains("fn twice(n: Int)"), "{published}");
+
+    // 剥离后的副本哈希与 sidecar 一致，可作为依赖消费
+    let app = tmp.join("app");
+    put_project(
+        &app,
+        "mylib = { registry = \"0.1\" }\n",
+        "use mylib.{hello}\n\nfn main():\n    log.info(hello())\n",
+    );
+    let out = dyad()
+        .env("DYAD_REGISTRY", &reg)
+        .args(["run", app.join("main.dyad").to_string_lossy().as_ref()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "run 失败：{}", out2s(&out));
+    assert!(out2s(&out).contains("hello from util"), "{}", out2s(&out));
 }
 
 #[test]

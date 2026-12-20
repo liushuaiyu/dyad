@@ -1,0 +1,53 @@
+# 故障注入 F-1/F-6 重启校验端（T-DM4-04）：重启实例恢复段文件 →
+# 断言 Episode 条数 == ENGRAM_KILL_EXPECT（kill 前写入全部完好，丢失窗口 0）
+# 并续写 1 轮验证续号无冲突。
+# 环境变量：ENGRAM_KILL_DIR（数据目录）、ENGRAM_KILL_EXPECT（期望 Episode 条数）
+
+use engram.engine.{ms_new, query_episodes, recall, commit_turn}
+use engram.embedder.{new_placeholder, embed}
+use engram.api.{MemorySystemConfig, EpisodeFilter, RetrievalQuery, Context}
+
+fn main():
+    let mut dir = "/tmp/engram_fault_kill"
+    match env.get("ENGRAM_KILL_DIR"):
+        case Some(v):
+            if v.len() > 0:
+                dir = v
+        case None() => assert(true)
+    let mut expect_n = 6
+    match env.get("ENGRAM_KILL_EXPECT"):
+        case Some(v):
+            match v.parse_int():
+                case Ok(n):
+                    if n >= 0:
+                        expect_n = n
+                case Err(_) => assert(true)
+        case None() => assert(true)
+    match new_placeholder(64):
+        case Err(_) => exit(1)
+        case Ok(e):
+            let cfg = MemorySystemConfig(data_dir: dir, max_memory_mb: 512, enable_rtr: true, enable_distillation: true, event_queue_capacity: 16)
+            match ms_new(cfg, e):
+                case Err(_) => exit(1)
+                case Ok(ms):
+                    match query_episodes(ms, EpisodeFilter(user_id: "alice", session_id: None, from_ms: None, to_ms: None, role: None, limit: 1000)):
+                        case Err(_) => exit(1)
+                        case Ok(eps):
+                            if eps.len() != expect_n:
+                                log.error("VERIFY FAIL episodes={eps.len()} expect={expect_n}")
+                                exit(1)
+                            # 续写 1 轮：续号不冲突
+                            let t = "after restart turn"
+                            let r = "after restart reply"
+                            let q = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [])
+                            match recall(ms, q):
+                                case Err(_) => exit(1)
+                                case Ok(_) => assert(true)
+                            let n = ms.receipts.len()
+                            let tok = ms.receipts[n - 1].receipt.token
+                            let ctx = Context(user_id: "alice", session_id: 1, now: 99999, query_text: t, query_embedding: embed(e, t), recall_tokens: [tok], consumed: [], reply_text: r, reply_embedding: embed(e, r))
+                            match commit_turn(ms, ctx):
+                                case Err(_) => exit(1)
+                                case Ok(mid):
+                                    let seq = mid.seq
+                                    log.info("VERIFY OK episodes={expect_n} next_seq={seq}")

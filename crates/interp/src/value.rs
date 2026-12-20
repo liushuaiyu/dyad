@@ -6,8 +6,102 @@
 //! - Result / Option / JoinError 统一表示为 `EnumVariant`（与用户声明的 enum 同构）
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+
+/// Map 键（RFC-0015）：支持 String/Int/Bool/Float 标量键，BTreeMap 确定性升序
+#[derive(Debug, Clone)]
+pub enum MapKey {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Float(f64),
+}
+
+impl MapKey {
+    pub fn from_value(v: &Value) -> Result<MapKey, String> {
+        match v {
+            Value::Str(s) => Ok(MapKey::Str(s.clone())),
+            Value::Int(n) => Ok(MapKey::Int(*n)),
+            Value::Bool(b) => Ok(MapKey::Bool(*b)),
+            Value::Float(f) => Ok(MapKey::Float(if *f == 0.0 { 0.0 } else { *f })),
+            other => Err(format!(
+                "Map 键仅支持 String/Int/Bool/Float，得到 {}",
+                display(other)
+            )),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        match self {
+            MapKey::Str(s) => Value::Str(s.clone()),
+            MapKey::Int(n) => Value::Int(*n),
+            MapKey::Bool(b) => Value::Bool(*b),
+            MapKey::Float(f) => Value::Float(*f),
+        }
+    }
+
+    pub fn display_key(&self) -> String {
+        match self {
+            MapKey::Str(s) => s.clone(),
+            MapKey::Int(n) => n.to_string(),
+            MapKey::Bool(b) => b.to_string(),
+            MapKey::Float(f) => f.to_string(),
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            MapKey::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            MapKey::Str(_) => 0,
+            MapKey::Int(_) => 1,
+            MapKey::Bool(_) => 2,
+            MapKey::Float(_) => 3,
+        }
+    }
+}
+
+impl PartialEq for MapKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (MapKey::Str(a), MapKey::Str(b)) => a == b,
+            (MapKey::Int(a), MapKey::Int(b)) => a == b,
+            (MapKey::Bool(a), MapKey::Bool(b)) => a == b,
+            (MapKey::Float(a), MapKey::Float(b)) => a.total_cmp(b) == Ordering::Equal,
+            _ => false,
+        }
+    }
+}
+impl Eq for MapKey {}
+
+impl PartialOrd for MapKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MapKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let r = self.rank().cmp(&other.rank());
+        if r != Ordering::Equal {
+            return r;
+        }
+        match (self, other) {
+            (MapKey::Str(a), MapKey::Str(b)) => a.cmp(b),
+            (MapKey::Int(a), MapKey::Int(b)) => a.cmp(b),
+            (MapKey::Bool(a), MapKey::Bool(b)) => a.cmp(b),
+            (MapKey::Float(a), MapKey::Float(b)) => a.total_cmp(b),
+            _ => Ordering::Equal,
+        }
+    }
+}
 
 use dyad_syntax::ast::Block;
 
@@ -15,6 +109,92 @@ thread_local! {
     /// RFC-0007：enum 变体命名字段表（enum 名, 变体名）→ 字段名（空 = 位置载荷）
     static ENUM_FIELD_NAMES: RefCell<HashMap<(String, String), Vec<String>>> =
         RefCell::new(HashMap::new());
+    /// RFC-0016：struct 形状驻留表（类型名, 升序字段名）→ 共享形状
+    static STRUCT_SHAPES: RefCell<HashMap<(String, Vec<String>), Rc<StructShape>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// RFC-0016：struct 类型形状（字段名表 + 名→下标），跨实例共享驻留
+#[derive(Debug)]
+pub struct StructShape {
+    pub name: String,
+    /// 按字段名字典序排列，与实例 `values` 下标一一对应
+    pub fields: Vec<String>,
+    index: HashMap<String, usize>,
+}
+
+impl StructShape {
+    pub fn field_index(&self, name: &str) -> Option<usize> {
+        self.index.get(name).copied()
+    }
+}
+
+/// RFC-0016：struct 实例紧凑存储（共享形状 + 按形状顺序的字段值数组）
+#[derive(Debug)]
+pub struct StructInst {
+    pub shape: Rc<StructShape>,
+    pub values: Box<[Value]>,
+}
+
+impl StructInst {
+    pub fn name(&self) -> &str {
+        &self.shape.name
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.shape
+            .field_index(name)
+            .and_then(|i| self.values.get(i))
+    }
+
+    pub fn get_cloned(&self, name: &str) -> Option<Value> {
+        self.get(name).cloned()
+    }
+
+    pub fn set(&mut self, name: &str, value: Value) -> bool {
+        if let Some(i) = self.shape.field_index(name) {
+            if let Some(slot) = self.values.get_mut(i) {
+                *slot = value;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.shape
+            .fields
+            .iter()
+            .map(|s| s.as_str())
+            .zip(self.values.iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+}
+
+fn intern_struct_shape(name: &str, mut fields: Vec<String>) -> Rc<StructShape> {
+    fields.sort();
+    fields.dedup();
+    let key = (name.to_string(), fields);
+    STRUCT_SHAPES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(s) = cache.get(&key) {
+            return s.clone();
+        }
+        let mut index = HashMap::with_capacity(key.1.len());
+        for (i, n) in key.1.iter().enumerate() {
+            index.insert(n.clone(), i);
+        }
+        let shape = Rc::new(StructShape {
+            name: key.0.clone(),
+            fields: key.1.clone(),
+            index,
+        });
+        cache.insert(key, shape.clone());
+        shape
+    })
 }
 
 /// 登记 enum 变体字段名，供 [`display`] 输出 `V(field: value)`（RFC-0007）
@@ -44,13 +224,13 @@ pub enum Value {
     /// 微秒
     Duration(i64) = 5,
     List(Rc<RefCell<Vec<Value>>>) = 6,
-    /// v0 仅支持字符串键（Map[String, T]）
-    Map(Rc<RefCell<std::collections::BTreeMap<String, Value>>>) = 7,
+    /// RFC-0015：标量键 Map（String/Int/Bool/Float），BTreeMap 确定性升序
+    Map(Rc<RefCell<BTreeMap<MapKey, Value>>>) = 7,
     Tuple(Vec<Value>) = 8,
     /// from, to, inclusive（开区间 to=None 运行时不支持，求值时报错）
     Range(i64, i64, bool) = 9,
-    /// 结构体：类型名 `Rc<str>`（16B）压到 24B 载荷，Value 总宽 32B（P0 内存瘦身）
-    Struct(Rc<str>, Rc<RefCell<HashMap<String, Value>>>) = 10,
+    /// 结构体（RFC-0016）：共享形状驻留 + 紧凑字段数组，单指针 8B 载荷
+    Struct(Rc<RefCell<StructInst>>) = 10,
     /// 枚举变体（含内建 Result/Option/JoinError）：整块装箱，避免 80B Value 撑大
     EnumVariant(Rc<EnumVariantVal>) = 11,
     Closure(Rc<ClosureVal>) = 12,
@@ -78,6 +258,10 @@ pub enum Value {
     /// http 请求头（RFC-0010）：保序、保留重复，名字保留原始大小写；
     /// 仅由 interp 的 http server 装配产生
     Headers(Rc<Vec<(String, String)>>) = 24,
+    /// RFC-0014：f32 紧凑向量（typed array；数值热路径存储减半）
+    Float32Array(Rc<RefCell<Vec<f32>>>) = 25,
+    /// RFC-0017：字节序列（CRC32/varint/位域载体；0..=255 u8）
+    Bytes(Rc<RefCell<Vec<u8>>>) = 26,
 }
 
 /// http server 运行时状态：监听地址 + 注入 state + 已注册路由
@@ -204,7 +388,11 @@ pub struct EnumVariantVal {
 
 impl Value {
     /// 枚举变体统一构造（装箱）
-    pub fn enum_variant(enum_name: impl Into<String>, variant: impl Into<String>, payload: Vec<Value>) -> Value {
+    pub fn enum_variant(
+        enum_name: impl Into<String>,
+        variant: impl Into<String>,
+        payload: Vec<Value>,
+    ) -> Value {
         Value::EnumVariant(Rc::new(EnumVariantVal {
             enum_name: enum_name.into(),
             variant: variant.into(),
@@ -212,9 +400,41 @@ impl Value {
         }))
     }
 
-    /// 结构体统一构造（类型名 Rc<str> 共享）
-    pub fn struct_val(name: impl Into<Rc<str>>, fields: Rc<RefCell<HashMap<String, Value>>>) -> Value {
-        Value::Struct(name.into(), fields)
+    /// 结构体统一构造（RFC-0016：按字段名排序对齐驻留形状）
+    pub fn struct_val(name: impl Into<String>, fields: HashMap<String, Value>) -> Value {
+        let name = name.into();
+        let mut names: Vec<String> = fields.keys().cloned().collect();
+        names.sort();
+        let shape = intern_struct_shape(&name, names.clone());
+        let mut fields = fields;
+        let mut values = Vec::with_capacity(names.len());
+        for n in &names {
+            values.push(fields.remove(n).expect("字段名来自 HashMap keys"));
+        }
+        Value::struct_with(shape, values)
+    }
+
+    /// 以既有共享形状构造实例（深拷贝等复用形状）
+    pub fn struct_with(shape: Rc<StructShape>, values: Vec<Value>) -> Value {
+        debug_assert_eq!(shape.fields.len(), values.len());
+        Value::Struct(Rc::new(RefCell::new(StructInst {
+            shape,
+            values: values.into_boxed_slice(),
+        })))
+    }
+
+    pub fn struct_name(&self) -> Option<String> {
+        match self {
+            Value::Struct(s) => Some(s.borrow().name().to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn struct_get(&self, name: &str) -> Option<Value> {
+        match self {
+            Value::Struct(s) => s.borrow().get_cloned(name),
+            _ => None,
+        }
     }
 
     /// 内建枚举变体便捷构造
@@ -320,7 +540,7 @@ pub fn display(v: &Value) -> String {
             let inner: Vec<String> = m
                 .borrow()
                 .iter()
-                .map(|(k, v)| format!("{k}: {}", display(v)))
+                .map(|(k, v)| format!("{}: {}", k.display_key(), display(v)))
                 .collect();
             format!("{{{}}}", inner.join(", "))
         }
@@ -331,25 +551,20 @@ pub fn display(v: &Value) -> String {
         Value::Range(from, to, inc) => {
             format!("{}{}{}{}", from, if *inc { "..=" } else { ".." }, to, "")
         }
-        Value::Struct(name, fields) => {
+        Value::Struct(inst) => {
             // PyError（FFI 异常收敛值，决策 #19）→ "类型: 消息"
-            if &**name == "PyError" {
+            if inst.borrow().name() == "PyError" {
                 if let Some(s) = crate::py::py_error_display(v) {
                     return s;
                 }
             }
-            // RFC-0012：HashMap 迭代序不确定 → 按字段名字典序输出，保证 Display 稳定
-            let mut items: Vec<(String, String)> = fields
-                .borrow()
+            // RFC-0016：形状字段名已按字典序驻留，输出天然稳定
+            let s = inst.borrow();
+            let inner: Vec<String> = s
                 .iter()
-                .map(|(k, v)| (k.clone(), display(v)))
+                .map(|(k, v)| format!("{k}: {}", display(v)))
                 .collect();
-            items.sort_by(|a, b| a.0.cmp(&b.0));
-            let inner: Vec<String> = items
-                .into_iter()
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect();
-            format!("{name}({})", inner.join(", "))
+            format!("{}({})", s.name(), inner.join(", "))
         }
         Value::EnumVariant(ev) => {
             if ev.payload.is_empty() {
@@ -388,6 +603,14 @@ pub fn display(v: &Value) -> String {
         Value::HttpResponse(_) => "<http response>".into(),
         // RFC-0010：稳定文本，不展开头值（避免 Authorization 等敏感头进日志）
         Value::Headers(_) => "<headers>".into(),
+        Value::Float32Array(a) => {
+            let inner: Vec<String> = a.borrow().iter().map(|x| x.to_string()).collect();
+            format!("Float32Array([{}])", inner.join(", "))
+        }
+        Value::Bytes(b) => {
+            let inner: Vec<String> = b.borrow().iter().map(|x| x.to_string()).collect();
+            format!("Bytes([{}])", inner.join(", "))
+        }
     }
 }
 
@@ -400,5 +623,35 @@ mod value_layout_tests {
     #[test]
     fn value_size_is_32() {
         assert_eq!(std::mem::size_of::<Value>(), 32);
+    }
+
+    /// RFC-0016：struct 实例保持紧凑（共享形状 Rc + 字段数组 Box<[Value]> = 24B）
+    #[test]
+    fn struct_inst_compact_and_shape_interned() {
+        use super::{StructInst, Value};
+        use std::collections::HashMap;
+        assert_eq!(std::mem::size_of::<StructInst>(), 24);
+        let a = Value::struct_val(
+            "S",
+            HashMap::from([
+                ("b".to_string(), Value::Int(1)),
+                ("a".to_string(), Value::Int(2)),
+            ]),
+        );
+        let b = Value::struct_val(
+            "S",
+            HashMap::from([
+                ("a".to_string(), Value::Int(3)),
+                ("b".to_string(), Value::Int(4)),
+            ]),
+        );
+        let (Value::Struct(x), Value::Struct(y)) = (&a, &b) else {
+            panic!("应为 struct");
+        };
+        let xb = x.borrow();
+        let yb = y.borrow();
+        assert!(std::rc::Rc::ptr_eq(&xb.shape, &yb.shape));
+        assert_eq!(xb.shape.fields, vec!["a", "b"]);
+        assert_eq!(xb.values.len(), 2);
     }
 }

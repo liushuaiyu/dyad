@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use dyad_syntax::ast::Constraint;
+use dyad_syntax::ast::{Constraint, Type};
 
 /// 常量池条目（去重插入）
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +26,10 @@ pub enum Const {
 pub struct ParamInfo {
     pub name: String,
     pub musts: Vec<Constraint>,
+    /// 形参类型（http handler 装配用；闭包/defer 无类型信息为 None）
+    pub ty: Option<Type>,
+    /// 默认值表达式编译出的无参 code object 下标（http handler query 缺省用）
+    pub default_code: Option<u32>,
 }
 
 /// 代码对象：每个函数 / 闭包 / defer 块一个

@@ -2,7 +2,7 @@
 # 用法：dyad run engram_perf.dyad [--backend vm]
 # 输出即测试计划 §7 附录回填素材：L1 P50/P99、写入 turns/s、JSONL 单条口径、Busy 降级确认
 
-use engram.perf.{perf_run, PerfBundle, PerfStats}
+use engram.perf.{perf_run, PerfBundle, PerfStats, perf_dm4_run, Dm4PerfBundle}
 
 fn main():
     match perf_run("/tmp/engram_dm1_perf"):
@@ -19,3 +19,15 @@ fn main():
                 log.warn("[perf] VERDICT: FAIL/降档复核")
         case None():
             log.error("[perf] run failed: 环境准备失败")
+    # T-DM4-04 §7.1 降档指标：L2 < 200ms@1万 / L3 < 500ms@10万 / 图谱 < 1s@2万节点
+    match perf_dm4_run("/tmp/engram_dm4_perf"):
+        case Some(d):
+            log.info("[perf-dm4] l2 n={d.l2_n} samples={d.l2.samples} p50_ms={d.l2.p50_ms} p99_ms={d.l2.p99_ms} max_ms={d.l2.max_ms}")
+            log.info("[perf-dm4] l3 n={d.l3_n} samples={d.l3.samples} p50_ms={d.l3.p50_ms} p99_ms={d.l3.p99_ms} max_ms={d.l3.max_ms}")
+            log.info("[perf-dm4] graph nodes={d.graph_nodes} edges={d.graph_edges} samples={d.graph.samples} p50_ms={d.graph.p50_ms} p99_ms={d.graph.p99_ms} max_ms={d.graph.max_ms}")
+            if d.l2.p99_ms < 200.0 and d.l3.p99_ms < 500.0 and d.graph.p99_ms < 1000.0:
+                log.info("[perf-dm4] VERDICT: PASS (L2<200ms / L3<500ms / 图谱<1s)")
+            else:
+                log.warn("[perf-dm4] VERDICT: FAIL/降档复核")
+        case None():
+            log.error("[perf-dm4] run failed: 环境准备失败")

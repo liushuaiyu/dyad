@@ -553,6 +553,7 @@ impl Parser {
             if self.eat(Tk::SelfKw) {
                 params.push(Param {
                     self_: true,
+                    mutable: false,
                     name: "self".into(),
                     ty: Type::Path {
                         path: vec![],
@@ -562,6 +563,8 @@ impl Parser {
                     musts: Vec::new(),
                 });
             } else {
+                // 2026-12-19（D0121）：`mut` 参数标注（fn f(mut xs: List[Int])）
+                let mutable = self.eat(Tk::Mut);
                 let pname = self.expect(Tk::Ident)?.text;
                 self.expect(Tk::Colon)?;
                 let ty = self.parse_type()?;
@@ -586,6 +589,7 @@ impl Parser {
                 };
                 params.push(Param {
                     self_: false,
+                    mutable,
                     name: pname,
                     ty,
                     default,
@@ -679,8 +683,20 @@ impl Parser {
                 }
                 let args = if self.eat(Tk::LBracket) {
                     let ts = self.parse_type_list()?;
-                    self.expect(Tk::RBracket)?;
+                    if !self.eat(Tk::RBracket) {
+                        if self.at(Tk::Gt) {
+                            return Err(self.err_here(
+                                "类型实参须用方括号闭合：此处应为 ']'，实际是 '>'（Dyad 泛型不支持尖括号 <>）",
+                            ));
+                        }
+                        self.expect(Tk::RBracket)?;
+                    }
                     ts
+                } else if self.at(Tk::Lt) {
+                    // 2026-12-19（解析定位精度）：尖括号误写直接定位到 '<' 并给出期望 token
+                    return Err(self.err_here(
+                        "类型实参须用方括号：此处应为 '['，实际是 '<'（Dyad 泛型不支持尖括号 <>，如 List[T]）",
+                    ));
                 } else {
                     Vec::new()
                 };
@@ -995,11 +1011,16 @@ impl Parser {
                 Tk::Le => (BinOp::Le, 3),
                 Tk::Gt => (BinOp::Gt, 3),
                 Tk::Ge => (BinOp::Ge, 3),
-                Tk::Plus => (BinOp::Add, 5),
-                Tk::Minus => (BinOp::Sub, 5),
-                Tk::Star => (BinOp::Mul, 6),
-                Tk::Slash => (BinOp::Div, 6),
-                Tk::Percent => (BinOp::Rem, 6),
+                Tk::Pipe => (BinOp::BitOr, 5),
+                Tk::Caret => (BinOp::BitXor, 6),
+                Tk::Amp => (BinOp::BitAnd, 7),
+                Tk::Shl => (BinOp::Shl, 8),
+                Tk::Shr => (BinOp::Shr, 8),
+                Tk::Plus => (BinOp::Add, 9),
+                Tk::Minus => (BinOp::Sub, 9),
+                Tk::Star => (BinOp::Mul, 10),
+                Tk::Slash => (BinOp::Div, 10),
+                Tk::Percent => (BinOp::Rem, 10),
                 _ => break,
             };
             if prec < min_prec {
@@ -1384,8 +1405,8 @@ impl Parser {
         Ok(args)
     }
 
-    /// Map 字面量（RFC-0009）：`{}` 或 `{"key": value, ...}`。
-    /// v1 键仅字符串字面量（不允许插值/计算键）；重复键保留源序，运行期后写覆盖。
+    /// Map 字面量（RFC-0015）：`{}` 或 `{key: value, ...}`，键/值均为表达式。
+    /// 键支持非字符串标量（Int/Bool/Float）与计算表达式；重复键保留源序，运行期后写覆盖。
     /// 括号内换行已被词法抑制（depth > 0），故支持多行布局。
     fn parse_map_literal(&mut self) -> Result<Expr, ParseError> {
         let sp = self.span_here();
@@ -1396,28 +1417,7 @@ impl Parser {
             if self.eat(Tk::RBrace) {
                 break;
             }
-            let key_tok = self.peek().clone();
-            if key_tok.kind != Tk::Str {
-                return Err(
-                    self.err_code("D0006", "Map 字面量的键必须是字符串字面量，如 {\"a\": 1}")
-                );
-            }
-            self.bump();
-            let mut key = String::new();
-            for p in self.split_interp(&key_tok.text)? {
-                match p {
-                    StrPart::Lit(s) => key.push_str(&s),
-                    StrPart::Interp(_) => {
-                        return Err(ParseError {
-                            code: "D0006",
-                            line: key_tok.line,
-                            col: key_tok.col,
-                            msg: "Map 字面量的键不支持插值：先计算字符串再使用 m[key] = value"
-                                .into(),
-                        });
-                    }
-                }
-            }
+            let key = self.parse_expr()?;
             self.expect(Tk::Colon)?;
             let value = self.parse_expr()?;
             entries.push((key, value));
@@ -1458,8 +1458,7 @@ impl Parser {
                         code: "D0006",
                         line: arrow.line,
                         col: arrow.col,
-                        msg: "`case P =>` 后缺少臂体：请写同行表达式，或用块形式 `case P:`"
-                            .into(),
+                        msg: "`case P =>` 后缺少臂体：请写同行表达式，或用块形式 `case P:`".into(),
                     });
                 } else if self.at(Tk::Return) {
                     // 臂内表达式允许 return（规格修订 #4）
@@ -1876,7 +1875,9 @@ mod tests {
                 value: Expr::Index { recv, .. },
                 ..
             } => match recv.as_ref() {
-                Expr::Field { recv: inner, name, .. } => {
+                Expr::Field {
+                    recv: inner, name, ..
+                } => {
                     assert_eq!(name, "field");
                     assert!(matches!(inner.as_ref(), Expr::Index { .. }));
                 }
@@ -1960,14 +1961,12 @@ fn status(self) -> Status:
         };
         match &f2.body.stmts[1] {
             Stmt::Return(Some(e), _) => match e.as_ref() {
-                Expr::Match { arms, .. } => {
-                    match &arms[0].body {
-                        MatchBody::Block(b) => {
-                            assert!(matches!(b.stmts[0], Stmt::Assign { .. }));
-                        }
-                        _ => panic!("应为赋值块臂"),
+                Expr::Match { arms, .. } => match &arms[0].body {
+                    MatchBody::Block(b) => {
+                        assert!(matches!(b.stmts[0], Stmt::Assign { .. }));
                     }
-                }
+                    _ => panic!("应为赋值块臂"),
+                },
                 _ => panic!("应为 match"),
             },
             _ => panic!("应为 return"),

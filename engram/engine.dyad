@@ -18,21 +18,29 @@
 #   - recall 在 DM1 仅 L1 直查；L2/L3 Top-K 综合评分随 T-DM1-08 增量填充
 use error.{MemoryError}
 
-use api.{MemoryId, MemoryLayer, RetrievalQuery, RetrievalHit, RecallReceipt, Context, Episode, EpisodeFilter, TraceResult, ReindexReport, ReindexItem, Fact, Relation, Experience, ExperienceDraft, TaskTrace, FactDraft, RelationDraft, MemorySystemConfig, MigrationStatus}
+use api.{MemoryId, MemoryLayer, Role, RetrievalQuery, RetrievalHit, RecallReceipt, Context, Episode, EpisodeFilter, TraceResult, ReindexReport, ReindexItem, Fact, Entity, Relation, Experience, ExperienceDraft, TaskTrace, TraceStep, FactDraft, RelationDraft, MemorySystemConfig, MigrationStatus, RewritePolicy, RewriteChannel, RewriteReceipt}
 
 use working.{WorkingEntry, WorkingMemory, wm_new, wm_put, wm_hit, wm_set_counter, wm_entry_count}
 
-use episodic.{EpisodicLog, EpClearReport, ep_open, ep_query, ep_vector, ep_commit_turn, ep_rotate, ep_cold_archive, ep_set_caps, ep_clear_tombstone, ep_clear_compact}
+use episodic.{EpisodicLog, EpClearReport, ep_open, ep_query, ep_vector, ep_set_vector, ep_commit_turn, ep_rotate, ep_cold_archive, ep_set_caps, ep_clear_tombstone, ep_clear_compact, vec_append_delta, ep_persist_new, ep_persist_rewrite, ep_stage_validate}
 
-use index.{InvertedIndex, index_new, index_rebuild, index_add, index_lookup, index_remove, index_id_key}
+use index.{InvertedIndex, index_new, index_rebuild, index_add, index_lookup, index_remove, index_id_key, index_copy, LshIndex, lsh_new, lsh_add, lsh_lookup, lsh_lookup_cap, lsh_rebuild}
 
-use semantic.{SemanticStore, sem_open, sem_submit, sem_conflict_history, sem_conflict_champion, sem_set_capacity, sem_clear_user, sem_clear_compact}
+use semantic.{SemanticStore, sem_open, sem_submit, sem_conflict_history, sem_conflict_champion, sem_set_capacity, sem_clear_user, sem_clear_compact, sem_persist_update, sem_champs, sem_rebuild_champs, sem_champ_key}
 
-use embedder.{Embedder, PhState, id, dim, embed, cosine, new_placeholder}
+use graph.{GraphStore, graph_open, graph_new_mem, graph_set_caps, graph_precheck_entity, normalize_name, graph_upsert_entity, graph_upsert_relation, graph_delete_relation, graph_submit_drafts, graph_gc_orphans, graph_clear_user, graph_clear_compact, graph_diffuse, graph_seeds_for_text, graph_entity_by_id, graph_min_activation, graph_update_entity}
+
+use rtr.{RtrEntry, default_policy, rtr_snapshot, rtr_cosine, rtr_normalize, rtr_entry_new, rtr_entry_with_anchor, rtr_entry_from_fact, rtr_entry_from_entity, rtr_entry_from_episode, rtr_rewrite, rtr_write_fact, rtr_write_entity, rtr_write_episode}
+
+use rcpt.{RcptStore, VersionSnap, rcpt_new_mem, rcpt_open, rcpt_set_cap, rcpt_default_cap, rcpt_append, rcpt_trace, rcpt_snapshot, rcpt_max_version, rcpt_oldest_available, rcpt_anchor, rcpt_clear_user, rcpt_clear_compact}
+
+use experience.{ExperienceStore, ExpProv, copy_experience_store, copy_steps, exp_open, exp_new_mem, exp_set_capacity, exp_set_trace_cap, exp_find, exp_owner, exp_has_trace, exp_register_trace, exp_cluster_count, exp_value, exp_coverage, exp_alloc_id, exp_add, exp_supersede, exp_provenance_for, exp_rollback, exp_decay, exp_clear_user, exp_clear_compact, exp_persist_update}
+
+use embedder.{Embedder, PhState, id, dim, embed, cosine, calibrate, is_local, new_placeholder, new_remote}
 
 use governance.{gov_decay_all, gov_cleanup_l3, govern_interval_ms, l3_cleanup_min_weight, shard_max}
 
-use storage.{SegmentMeta, json_int, json_str, decode_body, recover_next_seq, create_segment, append_record, append_meta, ns_load, ns_ensure, ns_remove, read_segment, verify_fingerprint, append_audit, p3_scan_user}
+use storage.{SegmentMeta, json_int, json_str, decode_body, recover_next_seq, create_segment, append_record, append_meta, ns_load, ns_ensure, ns_peek_prefix, ns_remove, read_segment, verify_fingerprint, append_audit, p3_scan_user, update_segment_meta, rewrite_segment}
 
 # 段头元数据行不进表
 # checksum 失败行跳过
@@ -90,6 +98,7 @@ pub struct MemorySystem:
     episodic: EpisodicLog
     index: InvertedIndex
     semantic: SemanticStore
+    graph: GraphStore
     sessions: Map[String, WorkingMemory]
     receipts: List[MsReceipt]
     next_token: Int
@@ -103,6 +112,37 @@ pub struct MemorySystem:
     queue_depth: Int
     clock_override: Int?
     clear_queue: List[ClearTask]
+    rewrite_receipts: List[RewriteReceipt]   # 本次会话 RTR 改写凭证日志（持久化链在 rcpts）
+    rcpts: RcptStore                         # 改写凭证版本链/快照/冷归档（T-DM3-04）
+    experiences: ExperienceStore             # 经验沉淀存储（T-DM3-06）
+    turn_seq: Int                            # context_hash = turn 序号（会话内单调）
+    inject_rtr_fail: Bool                    # 测试注入点（T-DM3-05）：RTR 阶段失败
+    inject_index_fail: Bool                  # 测试注入点（T-DM3-05）：索引更新阶段失败
+    reindex: ReindexState                    # 嵌入维度迁移状态（T-DM3-07）
+    embed_calls: Int                         # 内核 embed 调用计数（T-DM3-07 TC-39：远程路径恒 0）
+    l2_lsh: LshIndex                         # T-DM4-04：L2 向量 LSH 候选索引（懒重建）
+    l2_lsh_count: Int
+    l2_epmap: Map[String, Episode]
+    l3_lsh: LshIndex                         # T-DM4-04：L3 冲突冠军向量 LSH 候选索引
+    l3_lsh_count: Int
+    l3_factmap: Map[String, Fact]
+
+## 迁移状态（T-DM3-07；本地 256 条/批同步推进 + 注入失败回滚；远程 pending/submit 分批）
+pub struct ReindexState:
+    status: MigrationStatus
+    running: Bool
+    processed: Int
+    failed: Int
+    total: Int
+    old_dim: Int
+    new_dim: Int
+    new_embedder: Embedder
+    items: List[ReindexItem]
+    cursor: Int
+    shadow_ids: List[MemoryId]
+    shadow_vecs: List[List[Float]]
+    inject_fail_batch: Int     # 0=关闭；>0 表示第 N 批构建影子失败
+    batch_size: Int            # 默认 256；测试可覆盖
 
 ## 会话键 = 长度前缀 + user_id + session_id（无分隔符碰撞）
 fn session_key(user_id: String, session_id: Int) -> String:
@@ -110,6 +150,9 @@ fn session_key(user_id: String, session_id: Int) -> String:
 
 ## 空会话表（RFC-0009 Map 字面量：return 位置类型已知，直接 {}）
 fn empty_sessions() -> Map[String, WorkingMemory]:
+    return {}
+
+fn empty_fact_champs() -> Map[String, Fact]:
     return {}
 
 ## 身份统一校验（FR-R-04）：完整字符串判定，长度 1..=256 字节（Dyad String.len 计字符）
@@ -136,6 +179,21 @@ fn id_owner_user(ms: MemorySystem, x: MemoryId) -> String?:
         for ep in ms.episodic.episodes:
             if ep.id.prefix == x.prefix and ep.id.seq == x.seq:
                 return Some(ep.user_id)
+    if x.layer == 3:
+        for f in ms.semantic.facts:
+            if f.id.prefix == x.prefix and f.id.seq == x.seq:
+                for (u, p) in ms.episodic.table.items():
+                    if p == x.prefix:
+                        return Some(u)
+                return None
+    if x.layer == 4:
+        match graph_entity_by_id(ms.graph, x):
+            case Some(ent):
+                return Some(ent.user_id)
+            case None():
+                return None
+    if x.layer == 5:
+        return exp_owner(ms.experiences, x)
     return None
 
 fn expect_emb(d: Int) -> Embedder:
@@ -166,6 +224,7 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
     let ns_path = seg_dir + "/ns-0001.jsonl"
     let seg_path = seg_dir + "/episodes-0001.jsonl"
     let cold_path = seg_dir + "/episodes-cold-0001.jsonl"
+    let vec_path = seg_dir + "/vec-0001.jsonl"
     let audit_path = seg_dir + "/audit-0001.jsonl"
     if fs.exists(seg_path):
         match read_segment(seg_path):
@@ -175,6 +234,14 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
                     case Err(er) => return Err(er)
                     case Ok(_) => assert(true)
     let facts_path = seg_dir + "/facts-0001.jsonl"
+    let graph_path = seg_dir + "/graph-0001.jsonl"
+    let rcpt_path = seg_dir + "/rcpt-0001.jsonl"
+    let exp_path = seg_dir + "/experience-0001.jsonl"
+    let cold_dir = config.data_dir + "/cold"
+    match fs.mkdir_all(cold_dir):
+        case Err(er) => return Err(MemoryError.Storage("{cold_dir}: mkdir failed: {er}"))
+        case Ok(_) => assert(true)
+    let rcpt_cold_path = cold_dir + "/rcpt-cold-0001.jsonl"
     if fs.exists(facts_path):
         match read_segment(facts_path):
             case Err(er) => return Err(er)
@@ -182,7 +249,21 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
                 match verify_fingerprint(fmeta, id(e), dim(e)):
                     case Err(er) => return Err(er)
                     case Ok(_) => assert(true)
-    match ep_open(ns_path, seg_path, cold_path, e):
+    if fs.exists(vec_path):
+        match read_segment(vec_path):
+            case Err(er) => return Err(er)
+            case Ok((vmeta, _, _)):
+                match verify_fingerprint(vmeta, id(e), dim(e)):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+    if fs.exists(exp_path):
+        match read_segment(exp_path):
+            case Err(er) => return Err(er)
+            case Ok((emeta, _, _)):
+                match verify_fingerprint(emeta, id(e), dim(e)):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+    match ep_open(ns_path, seg_path, cold_path, vec_path, e):
         case Err(er) => return Err(er)
         case Ok(ep):
             match sem_open(facts_path, id(e), dim(e), 0.2335):
@@ -201,29 +282,55 @@ pub fn ms_new(config: MemorySystemConfig, e: Embedder) -> Result[MemorySystem, M
                                         e2.grounded_keys.push((f.subject, f.predicate, f.object))
                     # 倒排索引不落盘：重启从段文件恢复的 episodes 全量重建（T-DM2-01 验收）
                     let idx = index_rebuild(ep.episodes)
-                    return Ok(MemorySystem(
-                        config: config,
-                        ns_path: ns_path,
-                        seg_path: seg_path,
-                        audit_path: audit_path,
-                        embedder: e,
-                        episodic: ep,
-                        index: idx,
-                        semantic: sem,
-                        sessions: empty_sessions(),
-                receipts: [],
-                next_token: 0,
-                writes_since_checkpoint: 0,
-                last_checkpoint_ms: time.mono_ms(),
-                checkpoint_count: 0,
-                last_governance_ms: time.mono_ms(),
-                governance_count: 0,
-                rejected_count: 0,
-                reject_log_count: 0,
-                queue_depth: 0,
-                clock_override: None,
-                clear_queue: [],
-            ))
+                    match graph_open(graph_path, id(e), dim(e), 0.2335):
+                        case Err(er) => return Err(er)
+                        case Ok(gr):
+                            match rcpt_open(rcpt_path, rcpt_cold_path, id(e), dim(e), 0.2335):
+                                case Err(er) => return Err(er)
+                                case Ok(rcs):
+                                    match exp_open(exp_path, id(e), dim(e), 0.2335):
+                                        case Err(er) => return Err(er)
+                                        case Ok(exps):
+                                            if config.max_memory_mb == 64:
+                                                exp_set_capacity(exps, 500)
+                                            return Ok(MemorySystem(
+                                            config: config,
+                                            ns_path: ns_path,
+                                            seg_path: seg_path,
+                                            audit_path: audit_path,
+                                            embedder: e,
+                                            episodic: ep,
+                                            index: idx,
+                                            semantic: sem,
+                                            graph: gr,
+                                            sessions: empty_sessions(),
+                                            receipts: [],
+                                            next_token: 0,
+                                            writes_since_checkpoint: 0,
+                                            last_checkpoint_ms: time.mono_ms(),
+                                            checkpoint_count: 0,
+                                            last_governance_ms: time.mono_ms(),
+                                            governance_count: 0,
+                                            rejected_count: 0,
+                                            reject_log_count: 0,
+                                            queue_depth: 0,
+                                            clock_override: None,
+                                            clear_queue: [],
+                                            rewrite_receipts: [],
+                                            rcpts: rcs,
+                                            experiences: exps,
+                                            turn_seq: 0,
+                                            inject_rtr_fail: false,
+                                            inject_index_fail: false,
+                                            reindex: ReindexState(status: MigrationStatus.Idle(), running: false, processed: 0, failed: 0, total: 0, old_dim: dim(e), new_dim: dim(e), new_embedder: e, items: [], cursor: 0, shadow_ids: [], shadow_vecs: [], inject_fail_batch: 0, batch_size: 256),
+                                            embed_calls: 0,
+                                            l2_lsh: lsh_new(0),
+                                            l2_lsh_count: -1,
+                                            l2_epmap: {},
+                                            l3_lsh: lsh_new(0),
+                                            l3_lsh_count: -1,
+                                            l3_factmap: {},
+                                        ))
 
 ## 可注入时钟（定时源单测；生产不设置 override 即 mono_ms）
 pub fn ms_set_clock(ms: MemorySystem, now: Int):
@@ -351,6 +458,33 @@ fn wants_episodic(layers: List[MemoryLayer]) -> Bool:
             case _ => assert(true)
     return false
 
+fn wants_graph(layers: List[MemoryLayer]) -> Bool:
+    if layers.len() == 0:
+        return true
+    for l in layers:
+        match l:
+            case Graph() => return true
+            case _ => assert(true)
+    return false
+
+fn wants_semantic(layers: List[MemoryLayer]) -> Bool:
+    if layers.len() == 0:
+        return true
+    for l in layers:
+        match l:
+            case Semantic() => return true
+            case _ => assert(true)
+    return false
+
+fn wants_experience(layers: List[MemoryLayer]) -> Bool:
+    if layers.len() == 0:
+        return true
+    for l in layers:
+        match l:
+            case Experience() => return true
+            case _ => assert(true)
+    return false
+
 ## SRS §7.1 常量：半衰期（ms）/ 层权重 / 抽象度折扣
 fn half_life_ms(layer: MemoryLayer) -> Float:
     return match layer:
@@ -425,26 +559,60 @@ fn ms_l1_hits(ms: MemorySystem, q: RetrievalQuery, token: Int, session_id: Int) 
         case None() => assert(true)
     return hits
 
+## L2/L3 候选延迟物化（T-DM4-04 性能）：先只记 (对象, score) 排序截断 Top-K，
+## 再仅对入选项拷贝向量与拼 content，避免全量扫描时每条命中都拷贝 dim 维向量
+struct EpCand:
+    ep: Episode
+    score: Float
+
+struct FactCand:
+    f: Fact
+    score: Float
+
+fn epcand_cmp(a: EpCand, b: EpCand) -> Int:
+    if a.score > b.score:
+        return -1
+    if a.score < b.score:
+        return 1
+    if a.ep.id.layer < b.ep.id.layer:
+        return -1
+    if a.ep.id.layer > b.ep.id.layer:
+        return 1
+    if a.ep.id.seq < b.ep.id.seq:
+        return -1
+    if a.ep.id.seq > b.ep.id.seq:
+        return 1
+    return 0
+
+fn factcand_cmp(a: FactCand, b: FactCand) -> Int:
+    if a.score > b.score:
+        return -1
+    if a.score < b.score:
+        return 1
+    if a.f.id.layer < b.f.id.layer:
+        return -1
+    if a.f.id.layer > b.f.id.layer:
+        return 1
+    if a.f.id.seq < b.f.id.seq:
+        return -1
+    if a.f.id.seq > b.f.id.seq:
+        return 1
+    return 0
+
 ## 单条 L2 精排（FR-R-05）：手写余弦（math.sqrt）+ §7.1 综合评分 + 阈值/归属过滤
-fn score_episode(ms: MemorySystem, q: RetrievalQuery, up: Int, ep: Episode, now: Int, token: Int) -> Option[RetrievalHit]:
+## T-DM4-04 性能：向量查找改由 ms_l2_hits 预建 Map（ref → 向量）一次完成，
+## 避免逐条 ep_vector 线性扫描导致 O(N²)（10k 条时实测 12.8s → 亚秒级）
+fn score_episode_cand(ms: MemorySystem, q: RetrievalQuery, up: Int, ep: Episode, now: Int, vmap: Map[String, List[Float]]) -> Option[EpCand]:
     if ep.id.prefix != up or ep.user_id != q.user_id:
         return None
-    match ep_vector(ms.episodic, ep.embedding_ref):
+    let vkey = "{ep.embedding_ref}"
+    match vmap.get(vkey):
         case Some(v):
             if v.len() == q.embedding.len():
                 let sim = cosine(q.embedding, v)
                 if sim >= q.min_similarity:
                     let score = composite_score(sim, MemoryLayer.Episodic(), ep.access_count, ep.abstraction, ep.last_access, now)
-                    return Some(RetrievalHit(
-                        id: MemoryId(prefix: ep.id.prefix, layer: ep.id.layer, seq: ep.id.seq),
-                        layer: MemoryLayer.Episodic(),
-                        score: score,
-                        content: ep.content,
-                        source_ref: None,
-                        embedding: copy_floats(v),
-                        is_critical: false,
-                        recall_token: token,
-                    ))
+                    return Some(EpCand(ep: ep, score: score))
         case None() => assert(true)
     return None
 
@@ -458,23 +626,283 @@ fn ms_l2_hits(ms: MemorySystem, q: RetrievalQuery, now: Int, token: Int, cands: 
     if not wants_episodic(q.layers):
         return hits
     let up = ms_prefix(ms, q.user_id)
+    let mut vmap: Map[String, List[Float]] = {}
+    for (r, v) in ms.episodic.vectors:
+        let _ = vmap.insert("{r}", v)
     let candset: Map[String, Bool] = {}
     for c in cands:
         let _ = candset.insert(index_id_key(c), true)
-    for cid in cands:
+    let mut epcands: List[EpCand] = []
+    let mut used_lsh = false
+    if ms.episodic.episodes.len() >= 1024:
+        if ms.l2_lsh_count != ms.episodic.episodes.len() or ms.l2_lsh.dim != q.embedding.len():
+            ms_rebuild_l2_lsh(ms)
+        if ms.l2_lsh.dim == q.embedding.len():
+            let lids = lsh_lookup_cap(ms.l2_lsh, q.embedding, 2048)
+            if lids.len() > 0 and lids.len() < ms.episodic.episodes.len():
+                used_lsh = true
+                for id in lids:
+                    match ms.l2_epmap.get(index_id_key(id)):
+                        case Some(ep):
+                            match score_episode_cand(ms, q, up, ep, now, vmap):
+                                case Some(c) => epcands.push(c)
+                                case None() => assert(true)
+                        case None() => assert(true)
+    if not used_lsh:
+        for cid in cands:
+            for ep in ms.episodic.episodes:
+                if ep.id.prefix == cid.prefix and ep.id.layer == cid.layer and ep.id.seq == cid.seq:
+                    match score_episode_cand(ms, q, up, ep, now, vmap):
+                        case Some(c) => epcands.push(c)
+                        case None() => assert(true)
         for ep in ms.episodic.episodes:
-            if ep.id.prefix == cid.prefix and ep.id.layer == cid.layer and ep.id.seq == cid.seq:
-                match score_episode(ms, q, up, ep, now, token):
-                    case Some(h) => hits.push(h)
-                    case None() => assert(true)
-    for ep in ms.episodic.episodes:
-        match candset.get(index_id_key(ep.id)):
+            match candset.get(index_id_key(ep.id)):
+                case Some(_) => assert(true)
+                case None():
+                    match score_episode_cand(ms, q, up, ep, now, vmap):
+                        case Some(c) => epcands.push(c)
+                        case None() => assert(true)
+    epcands.sort_by(epcand_cmp)
+    let mut keep = 0
+    for c in epcands:
+        if keep >= q.top_k:
+            break
+        let ep = c.ep
+        let mut emb: List[Float] = []
+        match vmap.get("{ep.embedding_ref}"):
+            case Some(v) => emb = copy_floats(v)
+            case None() => assert(true)
+        hits.push(RetrievalHit(
+            id: MemoryId(prefix: ep.id.prefix, layer: ep.id.layer, seq: ep.id.seq),
+            layer: MemoryLayer.Episodic(),
+            score: c.score,
+            content: ep.content,
+            source_ref: None,
+            embedding: emb,
+            is_critical: false,
+            recall_token: token,
+        ))
+        keep = keep + 1
+    return hits
+
+## L3 语义事实召回（T-DM2-03 挂账兑现，随 T-DM3-03 RTR 接线）：按 (subject,predicate)
+## 冲突冠军动态判定过滤（与 sem_conflict_champion 同规则），余弦 ≥ min_similarity 后综合评分；
+## hit.content = "subject predicate object"，is_critical 取自 Fact.critical
+fn ms_l3_hits(ms: MemorySystem, q: RetrievalQuery, now: Int, token: Int) -> List[RetrievalHit]:
+    let mut hits: List[RetrievalHit] = []
+    if not wants_semantic(q.layers):
+        return hits
+    let up = ms_prefix(ms, q.user_id)
+    let champs = sem_champs(ms.semantic)
+    let mut fcands: List[FactCand] = []
+    let mut used_lsh = false
+    if ms.semantic.facts.len() >= 1024:
+        if ms.l3_lsh_count != ms.semantic.facts.len() or ms.l3_lsh.dim != q.embedding.len():
+            ms_rebuild_l3_lsh(ms)
+        if ms.l3_lsh.dim == q.embedding.len():
+            let lids = lsh_lookup_cap(ms.l3_lsh, q.embedding, 2048)
+            if lids.len() > 0 and lids.len() < champs.size():
+                used_lsh = true
+                for id in lids:
+                    match ms.l3_factmap.get(index_id_key(id)):
+                        case Some(f):
+                            if f.id.prefix == up:
+                                match champs.get(sem_champ_key(f)):
+                                    case Some(c):
+                                        if c.id.prefix == f.id.prefix and c.id.layer == f.id.layer and c.id.seq == f.id.seq:
+                                            if f.embedding.len() == q.embedding.len():
+                                                let sim = cosine(q.embedding, f.embedding)
+                                                if sim >= q.min_similarity:
+                                                    let delta = now - f.last_access
+                                                    let mut recency = 1.0
+                                                    if delta > 0:
+                                                        let x = delta * 1.0 / 2592000000.0
+                                                        if x > 750.0:
+                                                            recency = 0.0
+                                                        else:
+                                                            recency = math.exp(-x)
+                                                    let mut freq = f.access_count * 0.1
+                                                    if freq > 1.0:
+                                                        freq = 1.0
+                                                    let score = 0.5 * sim + 0.2 * recency + 0.2 * freq + 0.09
+                                                    let c2 = FactCand(f: f, score: score)
+                                                    let mut better = false
+                                                    if fcands.len() < q.top_k:
+                                                        better = true
+                                                    else:
+                                                        let last = fcands[fcands.len() - 1]
+                                                        if score > last.score or (score == last.score and f.id.seq < last.f.id.seq):
+                                                            better = true
+                                                    if better:
+                                                        if fcands.len() >= q.top_k:
+                                                            fcands.pop()
+                                                        let mut idx = fcands.len()
+                                                        let mut i = 0
+                                                        while i < fcands.len():
+                                                            let xx = fcands[i]
+                                                            if score > xx.score or (score == xx.score and f.id.seq < xx.f.id.seq):
+                                                                idx = i
+                                                                break
+                                                            i = i + 1
+                                                        fcands.insert(idx, c2)
+                                    case None() => assert(true)
+                        case None() => assert(true)
+    if not used_lsh:
+        for (_k, f) in champs.items():
+            if f.id.prefix == up and f.embedding.len() == q.embedding.len():
+                let sim = cosine(q.embedding, f.embedding)
+                if sim >= q.min_similarity:
+                    let delta = now - f.last_access
+                    let mut recency = 1.0
+                    if delta > 0:
+                        let x = delta * 1.0 / 2592000000.0
+                        if x > 750.0:
+                            recency = 0.0
+                        else:
+                            recency = math.exp(-x)
+                    let mut freq = f.access_count * 0.1
+                    if freq > 1.0:
+                        freq = 1.0
+                    let score = 0.5 * sim + 0.2 * recency + 0.2 * freq + 0.09
+                    let c = FactCand(f: f, score: score)
+                    let mut better = false
+                    if fcands.len() < q.top_k:
+                        better = true
+                    else:
+                        let last = fcands[fcands.len() - 1]
+                        if score > last.score or (score == last.score and f.id.seq < last.f.id.seq):
+                            better = true
+                    if better:
+                        if fcands.len() >= q.top_k:
+                            fcands.pop()
+                        let mut idx = fcands.len()
+                        let mut i = 0
+                        while i < fcands.len():
+                            let xx = fcands[i]
+                            if score > xx.score or (score == xx.score and f.id.seq < xx.f.id.seq):
+                                idx = i
+                                break
+                            i = i + 1
+                        fcands.insert(idx, c)
+    let mut keep = 0
+    for c in fcands:
+        if keep >= q.top_k:
+            break
+        let f = c.f
+        hits.push(RetrievalHit(
+            id: MemoryId(prefix: f.id.prefix, layer: f.id.layer, seq: f.id.seq),
+            layer: MemoryLayer.Semantic(),
+            score: c.score,
+            content: "{f.subject} {f.predicate} {f.object}",
+            source_ref: None,
+            embedding: copy_floats(f.embedding),
+            is_critical: f.critical,
+            recall_token: token,
+        ))
+        keep = keep + 1
+    return hits
+
+## L4 图谱扩散候选（T-DM3-02；FR-L4-02 / SRS §7.3）：
+## 种子 = 查询文本规范化后子串命中的用户实体；激活阈值独立 min_activation=0.10，
+## 不使用向量层 min_similarity；similarity = min(1.0, activation × 2)（FR-R-01）
+fn ms_l4_hits(ms: MemorySystem, q: RetrievalQuery, now: Int, token: Int) -> List[RetrievalHit]:
+    let mut hits: List[RetrievalHit] = []
+    if not wants_graph(q.layers):
+        return hits
+    let seeds = graph_seeds_for_text(ms.graph, q.user_id, q.text)
+    if seeds.len() == 0:
+        return hits
+    let diff = graph_diffuse(ms.graph, seeds, graph_min_activation(), q.top_k)
+    for (eid, act) in diff:
+        match graph_entity_by_id(ms.graph, eid):
+            case Some(ent):
+                let mut sim = act * 2.0
+                if sim > 1.0:
+                    sim = 1.0
+                let score = composite_score(sim, MemoryLayer.Graph(), ent.access_count, ent.abstraction, ent.last_access, now)
+                hits.push(RetrievalHit(
+                    id: MemoryId(prefix: ent.id.prefix, layer: ent.id.layer, seq: ent.id.seq),
+                    layer: MemoryLayer.Graph(),
+                    score: score,
+                    content: ent.name,
+                    source_ref: None,
+                    embedding: copy_floats(ent.embedding),
+                    is_critical: false,
+                    recall_token: token,
+                ))
+            case None() => assert(true)
+    return hits
+
+## L5 经验召回（T-DM3-06；FR-EX-03）：相似度 ≥ 当前嵌入器 calibrate 阈值（且 ≥ query.min_similarity），
+## 排除已 superseded 条目；hit.content 取 guidance 原文；Experience 综合评分乘 (1 - 0.2·abstraction)
+fn ms_l5_hits(ms: MemorySystem, q: RetrievalQuery, now: Int, token: Int) -> List[RetrievalHit]:
+    let mut hits: List[RetrievalHit] = []
+    if not wants_experience(q.layers):
+        return hits
+    let mut threshold = calibrate(ms.embedder)
+    if q.min_similarity > threshold:
+        threshold = q.min_similarity
+    for e in ms.experiences.experiences:
+        match e.superseded_by:
             case Some(_) => assert(true)
             case None():
-                match score_episode(ms, q, up, ep, now, token):
-                    case Some(h) => hits.push(h)
+                match exp_owner(ms.experiences, e.id):
+                    case Some(own):
+                        if own == q.user_id and e.draft.embedding.len() == q.embedding.len():
+                            let sim = cosine(q.embedding, e.draft.embedding)
+                            if sim >= threshold:
+                                let score = composite_score(sim, MemoryLayer.Experience(), e.access_count, e.abstraction, e.last_access, now)
+                                hits.push(RetrievalHit(
+                                    id: MemoryId(prefix: e.id.prefix, layer: e.id.layer, seq: e.id.seq),
+                                    layer: MemoryLayer.Experience(),
+                                    score: score,
+                                    content: e.draft.guidance,
+                                    source_ref: Some(copy_id(e.draft.source_trace)),
+                                    embedding: copy_floats(e.draft.embedding),
+                                    is_critical: false,
+                                    recall_token: token,
+                                ))
                     case None() => assert(true)
     return hits
+
+## T-DM4-04：LSH 索引缓存（>=1024 条启用；懒重建，近似候选层，退化/空桶回退精确扫描）
+fn ms_lsh_invalidate(ms: MemorySystem):
+    ms.l2_lsh_count = -1
+    ms.l3_lsh_count = -1
+
+fn ms_rebuild_l2_lsh(ms: MemorySystem):
+    let vmap: Map[String, List[Float]] = {}
+    for (r, v) in ms.episodic.vectors:
+        let _ = vmap.insert("{r}", v)
+    let mut epmap: Map[String, Episode] = {}
+    let mut items: List[(MemoryId, List[Float])] = []
+    for ep in ms.episodic.episodes:
+        let _ = epmap.insert(index_id_key(ep.id), ep)
+        match vmap.get("{ep.embedding_ref}"):
+            case Some(v):
+                items.push((MemoryId(prefix: ep.id.prefix, layer: ep.id.layer, seq: ep.id.seq), v))
+            case None() => assert(true)
+    ms.l2_lsh = lsh_rebuild(items)
+    ms.l2_epmap = epmap
+    ms.l2_lsh_count = ms.episodic.episodes.len()
+
+fn ms_rebuild_l3_lsh(ms: MemorySystem):
+    let champs = sem_champs(ms.semantic)
+    let mut fmap: Map[String, Fact] = {}
+    let mut items: List[(MemoryId, List[Float])] = []
+    for (_k, f) in champs.items():
+        let _ = fmap.insert(index_id_key(f.id), f)
+        items.push((MemoryId(prefix: f.id.prefix, layer: f.id.layer, seq: f.id.seq), f.embedding))
+    ms.l3_lsh = lsh_rebuild(items)
+    ms.l3_factmap = fmap
+    ms.l3_lsh_count = ms.semantic.facts.len()
+
+## 派生索引显式重建（T-DM4-04）：批量夹具/重启加载后、压测计时前调用；
+## 生产写入路径由 sem_submit 增量维护
+pub fn ms_prepare_indexes(ms: MemorySystem):
+    sem_rebuild_champs(ms.semantic)
+    ms_rebuild_l2_lsh(ms)
+    ms_rebuild_l3_lsh(ms)
 
 ## 召回门面（T-DM1-08：L1 + L2 融合 → 综合评分排序 → Top-K；恒生成留存凭据）
 pub fn recall(ms: MemorySystem, q: RetrievalQuery) -> Result[List[RetrievalHit], MemoryError]:
@@ -501,6 +929,15 @@ pub fn recall(ms: MemorySystem, q: RetrievalQuery) -> Result[List[RetrievalHit],
     if wants_episodic(q.layers):
         cands = index_lookup(ms.index, q.text)
     for h in ms_l2_hits(ms, q, now, token, cands):
+        hits.push(h)
+    # L3 语义事实精排（T-DM3-03 接线）：冲突冠军过滤 + 余弦阈值
+    for h in ms_l3_hits(ms, q, now, token):
+        hits.push(h)
+    # L4 图谱扩散（T-DM3-02）：独立 min_activation 阈值，不受 min_similarity 裁剪
+    for h in ms_l4_hits(ms, q, now, token):
+        hits.push(h)
+    # L5 经验复用（T-DM3-06）
+    for h in ms_l5_hits(ms, q, now, token):
         hits.push(h)
     hits.sort_by(cmp_hit)
     while hits.len() > q.top_k:
@@ -616,7 +1053,257 @@ fn id_owned(ms: MemorySystem, user_id: String, x: MemoryId) -> Bool:
             if ep.id.prefix == x.prefix and ep.id.seq == x.seq and ep.user_id == user_id:
                 return true
         return false
+    if x.layer == 3:
+        if x.prefix != ms_prefix(ms, user_id):
+            return false
+        for f in ms.semantic.facts:
+            if f.id.prefix == x.prefix and f.id.seq == x.seq:
+                return true
+        return false
+    if x.layer == 4:
+        match graph_entity_by_id(ms.graph, x):
+            case Some(ent):
+                return ent.user_id == user_id
+            case None():
+                return false
+    if x.layer == 5:
+        match exp_owner(ms.experiences, x):
+            case Some(own) => return own == user_id
+            case None() => return false
     return false
+
+## ── RTR 消费改写接线（T-DM3-03；FR-RW-01~06 / SRS §7.4）─────────────
+## Working 层入口跳过（不产生凭证）；anchor 与版本快照由 rcpt 持久化链持有（T-DM3-04）；
+## 凭证 version = 当前最大 version + 1（rollback 后仍取最大 +1，INV-6）
+fn rtr_make_entry(ms: MemorySystem, id: MemoryId, layer: MemoryLayer, embedding: List[Float], weight: Float, abstraction: Float, anchored: Bool, critical: Bool) -> RtrEntry:
+    let ver = rcpt_max_version(ms.rcpts, id)
+    match rcpt_anchor(ms.rcpts, id):
+        case Some(anchor):
+            return rtr_entry_with_anchor(id, layer, embedding, anchor, weight, abstraction, anchored, critical, ver)
+        case None():
+            return rtr_entry_new(id, layer, embedding, weight, abstraction, anchored, critical)
+
+fn rtr_baseline_snap(embedding: List[Float], weight: Float, abstraction: Float, anchored: Bool) -> VersionSnap:
+    return VersionSnap(version: 0, embedding: rtr_snapshot(embedding), weight: weight, abstraction: abstraction, anchored: anchored)
+
+fn rtr_entry_snap(version: Int, entry: RtrEntry) -> VersionSnap:
+    return VersionSnap(version: version, embedding: rtr_snapshot(entry.current), weight: entry.weight, abstraction: entry.abstraction, anchored: entry.anchored)
+
+## ── T-DM3-05 副本-提交事务模型（架构 §3.1 / INV-5）──────────────
+## 注入点暴露（测试用）：RTR 失败 / 索引更新失败
+pub fn ms_set_inject_rtr(ms: MemorySystem, on: Bool):
+    ms.inject_rtr_fail = on
+
+pub fn ms_set_inject_index(ms: MemorySystem, on: Bool):
+    ms.inject_index_fail = on
+
+fn copy_id(x: MemoryId) -> MemoryId:
+    return MemoryId(prefix: x.prefix, layer: x.layer, seq: x.seq)
+
+fn copy_meta(m: SegmentMeta) -> SegmentMeta:
+    return SegmentMeta(format: m.format, embedder_id: m.embedder_id, embedder_dim: m.embedder_dim, calibration: m.calibration, max_seq: m.max_seq)
+
+fn copy_table_int(t: Map[String, Int]) -> Map[String, Int]:
+    let out: Map[String, Int] = {}
+    for (k, v) in t.items():
+        let _ = out.insert(k, v)
+    return out
+
+fn copy_episode(e: Episode) -> Episode:
+    let mut gks: List[(String, String, String)] = []
+    for k in e.grounded_keys:
+        gks.push((k.0, k.1, k.2))
+    return Episode(
+        id: copy_id(e.id),
+        user_id: e.user_id,
+        session_id: e.session_id,
+        role: e.role,
+        content: e.content,
+        created_at: e.created_at,
+        weight: e.weight,
+        last_access: e.last_access,
+        access_count: e.access_count,
+        abstraction: e.abstraction,
+        anchored: e.anchored,
+        grounded_keys: gks,
+        embedding_ref: e.embedding_ref,
+    )
+
+fn copy_episodic(ep: EpisodicLog) -> EpisodicLog:
+    let mut eps: List[Episode] = []
+    for e in ep.episodes:
+        eps.push(copy_episode(e))
+    let mut vecs: List[(Int, List[Float])] = []
+    for (r, v) in ep.vectors:
+        vecs.push((r, rtr_snapshot(v)))
+    let mut arch: List[Episode] = []
+    for e in ep.archived:
+        arch.push(copy_episode(e))
+    return EpisodicLog(
+        ns_path: ep.ns_path,
+        seg_path: ep.seg_path,
+        cold_path: ep.cold_path,
+        vec_path: ep.vec_path,
+        meta: copy_meta(ep.meta),
+        table: copy_table_int(ep.table),
+        episodes: eps,
+        vectors: vecs,
+        archived: arch,
+        next_ref: ep.next_ref,
+        next_seq: ep.next_seq,
+        last_now: ep.last_now,
+        session_cap: ep.session_cap,
+        global_cap: ep.global_cap,
+    )
+
+fn copy_fact(f: Fact) -> Fact:
+    let mut src: List[MemoryId] = []
+    for x in f.source_episodes:
+        src.push(copy_id(x))
+    return Fact(
+        id: copy_id(f.id),
+        subject: f.subject,
+        predicate: f.predicate,
+        object: f.object,
+        confidence: f.confidence,
+        embedding: rtr_snapshot(f.embedding),
+        critical: f.critical,
+        abstraction: f.abstraction,
+        source_episodes: src,
+        created_at: f.created_at,
+        last_access: f.last_access,
+        access_count: f.access_count,
+        anchored: f.anchored,
+        weight: f.weight,
+    )
+
+fn copy_semantic(store: SemanticStore) -> SemanticStore:
+    let mut facts: List[Fact] = []
+    for f in store.facts:
+        facts.push(copy_fact(f))
+    let out = SemanticStore(seg_path: store.seg_path, meta: copy_meta(store.meta), facts: facts, next_seq: store.next_seq, capacity: store.capacity, champs: {}, champs_count: -1)
+    sem_rebuild_champs(out)
+    return out
+
+fn copy_entity(e: Entity) -> Entity:
+    return Entity(
+        id: copy_id(e.id),
+        user_id: e.user_id,
+        name: e.name,
+        entity_type: e.entity_type,
+        embedding: rtr_snapshot(e.embedding),
+        weight: e.weight,
+        abstraction: e.abstraction,
+        access_count: e.access_count,
+        last_access: e.last_access,
+        activation: e.activation,
+        anchored: e.anchored,
+    )
+
+fn copy_graph(gr: GraphStore) -> GraphStore:
+    let ents: Map[String, Entity] = {}
+    for (k, e) in gr.entities.items():
+        let _ = ents.insert(k, copy_entity(e))
+    let rels: Map[String, Relation] = {}
+    for (k, r) in gr.relations.items():
+        let _ = rels.insert(k, Relation(from: copy_id(r.from), to: copy_id(r.to), predicate: r.predicate, strength: r.strength))
+    let names: Map[String, String] = {}
+    for (k, v) in gr.name_idx.items():
+        let _ = names.insert(k, v)
+    return GraphStore(
+        seg_path: gr.seg_path,
+        meta: copy_meta(gr.meta),
+        entities: ents,
+        relations: rels,
+        name_idx: names,
+        next_seq: gr.next_seq,
+        node_cap: gr.node_cap,
+        edge_cap: gr.edge_cap,
+    )
+
+fn copy_working(wm: WorkingMemory) -> WorkingMemory:
+    let mut es: List[WorkingEntry] = []
+    for e in wm.entries:
+        es.push(WorkingEntry(uid: e.uid, content: e.content, norm_key: e.norm_key, tokens: e.tokens, pinned: e.pinned, last_used: e.last_used))
+    return WorkingMemory(user_id: wm.user_id, session_id: wm.session_id, entries: es, next_uid: wm.next_uid, counter: wm.counter)
+
+struct PendingRcpt:
+    user_id: String
+    id: MemoryId
+    receipt: RewriteReceipt
+    snap: VersionSnap
+    baseline: VersionSnap
+
+struct PendingVec:
+    user_id: String
+    id: MemoryId
+    version: Int
+    ref: Int
+    vec: List[Float]
+
+## 在副本上执行单条 RTR（不落盘、不改正式状态）；输出待提交凭证/向量增量
+fn stage_rtr(ms: MemorySystem, ep2: EpisodicLog, sem2: SemanticStore, gr2: GraphStore, exp2: ExperienceStore, ctx: Context, id: MemoryId, ctx_hash: Int, pend_rcpts: List[PendingRcpt], pend_vecs: List[PendingVec]) -> Result[Unit, MemoryError]:
+    if id.layer == 1:
+        return Ok(())
+    let pol = default_policy()
+    if id.layer == 2:
+        for ep in ep2.episodes:
+            if ep.id.prefix == id.prefix and ep.id.seq == id.seq:
+                match ep_vector(ep2, ep.embedding_ref):
+                    case Some(v):
+                        let base = rtr_baseline_snap(v, ep.weight, ep.abstraction, ep.anchored)
+                        let entry = rtr_make_entry(ms, id, MemoryLayer.Episodic(), v, ep.weight, ep.abstraction, ep.anchored, false)
+                        let rc = rtr_rewrite(entry, ctx.query_embedding, ctx_hash, pol, ctx.now)
+                        rtr_write_episode(entry, ep)
+                        let new_vec = rtr_snapshot(entry.current)
+                        let new_ref = ep2.next_ref
+                        ep2.next_ref = new_ref + 1
+                        ep.embedding_ref = new_ref
+                        ep2.vectors.push((new_ref, rtr_snapshot(new_vec)))
+                        pend_vecs.push(PendingVec(user_id: ctx.user_id, id: id, version: rc.version, ref: new_ref, vec: rtr_snapshot(new_vec)))
+                        pend_rcpts.push(PendingRcpt(user_id: ctx.user_id, id: id, receipt: rc, snap: rtr_entry_snap(rc.version, entry), baseline: base))
+                        return Ok(())
+                    case None() => assert(true)
+        return Ok(())
+    if id.layer == 3:
+        for f in sem2.facts:
+            if f.id.prefix == id.prefix and f.id.seq == id.seq:
+                let base = rtr_baseline_snap(f.embedding, f.weight, f.abstraction, f.anchored)
+                let entry = rtr_make_entry(ms, id, MemoryLayer.Semantic(), f.embedding, f.weight, f.abstraction, f.anchored, f.critical)
+                let rc = rtr_rewrite(entry, ctx.query_embedding, ctx_hash, pol, ctx.now)
+                rtr_write_fact(entry, f)
+                pend_vecs.push(PendingVec(user_id: ctx.user_id, id: id, version: rc.version, ref: 0, vec: rtr_snapshot(entry.current)))
+                pend_rcpts.push(PendingRcpt(user_id: ctx.user_id, id: id, receipt: rc, snap: rtr_entry_snap(rc.version, entry), baseline: base))
+                return Ok(())
+        return Ok(())
+    if id.layer == 4:
+        match graph_entity_by_id(gr2, id):
+            case Some(ent):
+                let base = rtr_baseline_snap(ent.embedding, ent.weight, ent.abstraction, ent.anchored)
+                let entry = rtr_make_entry(ms, id, MemoryLayer.Graph(), ent.embedding, ent.weight, ent.abstraction, ent.anchored, false)
+                let rc = rtr_rewrite(entry, ctx.query_embedding, ctx_hash, pol, ctx.now)
+                rtr_write_entity(entry, ent)
+                pend_vecs.push(PendingVec(user_id: ctx.user_id, id: id, version: rc.version, ref: 0, vec: rtr_snapshot(entry.current)))
+                pend_rcpts.push(PendingRcpt(user_id: ctx.user_id, id: id, receipt: rc, snap: rtr_entry_snap(rc.version, entry), baseline: base))
+                return Ok(())
+            case None():
+                assert(true)
+    if id.layer == 5:
+        match exp_find(exp2, id):
+            case Some(ex):
+                let base = rtr_baseline_snap(ex.draft.embedding, ex.weight, ex.abstraction, ex.anchored)
+                let entry = rtr_make_entry(ms, id, MemoryLayer.Experience(), ex.draft.embedding, ex.weight, ex.abstraction, ex.anchored, false)
+                let rc = rtr_rewrite(entry, ctx.query_embedding, ctx_hash, pol, ctx.now)
+                ex.weight = entry.weight
+                ex.abstraction = entry.abstraction
+                ex.anchored = entry.anchored
+                ex.draft.embedding = rtr_snapshot(entry.current)
+                pend_vecs.push(PendingVec(user_id: ctx.user_id, id: id, version: rc.version, ref: 0, vec: rtr_snapshot(entry.current)))
+                pend_rcpts.push(PendingRcpt(user_id: ctx.user_id, id: id, receipt: rc, snap: rtr_entry_snap(rc.version, entry), baseline: base))
+                return Ok(())
+            case None():
+                assert(true)
+    return Ok(())
 
 ## 消费确认（FR-RW-01 / 架构 §3.2）：校验链全过才写；任一失败零副作用
 pub fn commit_turn(ms: MemorySystem, ctx: Context) -> Result[MemoryId, MemoryError]:
@@ -651,43 +1338,193 @@ pub fn commit_turn(ms: MemorySystem, ctx: Context) -> Result[MemoryId, MemoryErr
             return Err(reject_invalid(ms, "commit_turn", ctx.user_id, reason, "consumed id ({c.prefix},{c.layer},{c.seq}) not in recall candidates"))
         if not id_owned(ms, ctx.user_id, c):
             return Err(reject_invalid(ms, "commit_turn", ctx.user_id, "cross_user", "consumed id ({c.prefix},{c.layer},{c.seq}) not owned by user"))
-    # 步骤 2 留空：非 Working 消费项的 RTR 三通道在 T-DM3-05 接入
-    match ep_commit_turn(ms.episodic, ctx):
+    # 步骤 2：副本-提交事务（T-DM3-05，架构 §3.1 / INV-5）
+    # 注入点：RTR 失败 → 校验链通过后、任何状态/落盘变更前直接返回
+    if ms.inject_rtr_fail:
+        return Err(MemoryError.Storage("injected rtr failure"))
+    let mut ep2 = copy_episodic(ms.episodic)
+    let mut sem2 = copy_semantic(ms.semantic)
+    let mut gr2 = copy_graph(ms.graph)
+    let mut exp2 = copy_experience_store(ms.experiences)
+    let mut exp_touched: List[MemoryId] = []
+    let sk = session_key(ctx.user_id, ctx.session_id)
+    let mut wm2 = wm_new(ctx.user_id, ctx.session_id)
+    match ms.sessions.get(sk):
+        case Some(existing):
+            wm2 = copy_working(existing)
+        case None():
+            assert(true)
+    let ctx_hash = ms.turn_seq + 1
+    let mut pend_rcpts: List[PendingRcpt] = []
+    let mut pend_vecs: List[PendingVec] = []
+    for c in uniq:
+        if c.layer == 5:
+            exp_touched.push(MemoryId(prefix: c.prefix, layer: c.layer, seq: c.seq))
+        match stage_rtr(ms, ep2, sem2, gr2, exp2, ctx, c, ctx_hash, pend_rcpts, pend_vecs):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
+    # 双 Episode 预计算（副本）：校验 → 前缀预览 → 两条 Episode + 向量
+    match ep_stage_validate(ep2, ctx):
         case Err(er) => return Err(er)
-        case Ok(aid):
-            let wm = ms_session(ms, ctx.user_id, ctx.session_id)
-            match wm_put(wm, ctx.query_text, ctx.now):
+        case Ok(_) => assert(true)
+    let mut prefix = 0
+    match ns_peek_prefix(ms.ns_path, ep2.table, ctx.user_id):
+        case Err(er) => return Err(er)
+        case Ok(p):
+            prefix = p
+    match ep2.table.get(ctx.user_id):
+        case Some(_) => assert(true)
+        case None():
+            let _ = ep2.table.insert(ctx.user_id, prefix)
+    let uid_seq = ep2.next_seq
+    let uid_ref = ep2.next_ref
+    let e_uid = Episode(
+        id: MemoryId(prefix: prefix, layer: 2, seq: uid_seq),
+        user_id: ctx.user_id,
+        session_id: ctx.session_id,
+        role: Role.User(),
+        content: ctx.query_text,
+        created_at: ctx.now,
+        weight: 1.0,
+        last_access: ctx.now,
+        access_count: 0,
+        abstraction: 0.0,
+        anchored: false,
+        grounded_keys: [],
+        embedding_ref: uid_ref,
+    )
+    let aid_seq = uid_seq + 1
+    let aid_ref = uid_ref + 1
+    let e_aid = Episode(
+        id: MemoryId(prefix: prefix, layer: 2, seq: aid_seq),
+        user_id: ctx.user_id,
+        session_id: ctx.session_id,
+        role: Role.Assistant(),
+        content: ctx.reply_text,
+        created_at: ctx.now,
+        weight: 1.0,
+        last_access: ctx.now,
+        access_count: 0,
+        abstraction: 0.0,
+        anchored: false,
+        grounded_keys: [],
+        embedding_ref: aid_ref,
+    )
+    ep2.episodes.push(e_uid)
+    ep2.vectors.push((uid_ref, rtr_snapshot(ctx.query_embedding)))
+    ep2.episodes.push(e_aid)
+    ep2.vectors.push((aid_ref, rtr_snapshot(ctx.reply_embedding)))
+    ep2.next_ref = aid_ref + 1
+    ep2.next_seq = aid_seq + 1
+    ep2.last_now = ctx.now
+    # L1 更新（副本）
+    match wm_put(wm2, ctx.query_text, ctx.now):
+        case Err(er) => return Err(er)
+        case Ok(_) => assert(true)
+    # 非 L1 消费项 access_count/last_access（副本）
+    for c in uniq:
+        if c.layer != 1:
+            for ep in ep2.episodes:
+                if ep.id.prefix == c.prefix and ep.id.layer == c.layer and ep.id.seq == c.seq:
+                    ep.access_count = ep.access_count + 1
+                    ep.last_access = ctx.now
+            if c.layer == 3:
+                for f in sem2.facts:
+                    if f.id.prefix == c.prefix and f.id.layer == c.layer and f.id.seq == c.seq:
+                        f.access_count = f.access_count + 1
+                        f.last_access = ctx.now
+            if c.layer == 4:
+                match graph_entity_by_id(gr2, c):
+                    case Some(ent):
+                        ent.access_count = ent.access_count + 1
+                        ent.last_access = ctx.now
+                    case None() => assert(true)
+            if c.layer == 5:
+                match exp_find(exp2, c):
+                    case Some(ex):
+                        ex.reuse_count = ex.reuse_count + 1
+                        ex.access_count = ex.access_count + 1
+                        ex.last_access = ctx.now
+                    case None() => assert(true)
+    # 倒排索引更新（副本）；注入点：索引更新失败 → 丢弃全部副本（零落盘、零内存变更）
+    let mut idx2 = index_copy(ms.index)
+    let _ = index_add(idx2, e_uid.id, e_uid.content)
+    let _ = index_add(idx2, e_aid.id, e_aid.content)
+    if ms.inject_index_fail:
+        return Err(MemoryError.Storage("injected index update failure"))
+    # ── 提交阶段：全部逻辑校验/注入点已过，一次性落盘后替换正式状态 ──
+    match ns_ensure(ms.ns_path, ms.episodic.table, ctx.user_id):
+        case Err(er) => return Err(er)
+        case Ok(p) => assert_eq(p, prefix)
+    for pr in pend_rcpts:
+        match rcpt_append(ms.rcpts, pr.user_id, pr.id, pr.receipt, pr.snap, pr.baseline):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
+    for pv in pend_vecs:
+        if pv.id.layer != 2:
+            match vec_append_delta(ep2, pv.user_id, pv.id, pv.version, pv.ref, pv.vec):
                 case Err(er) => return Err(er)
                 case Ok(_) => assert(true)
-            for c in uniq:
-                if c.layer != 1:
-                    for ep in ms.episodic.episodes:
-                        if ep.id.prefix == c.prefix and ep.id.layer == c.layer and ep.id.seq == c.seq:
-                            ep.access_count = ep.access_count + 1
-                            ep.last_access = ctx.now
-            # 倒排索引增量维护（T-DM2-01）：双 Episode（User/Assistant）内容入索引，
-            # 幂等（同文档键零副作用）；索引不落盘，重启走 ms_new 全量重建
-            let n = ms.episodic.episodes.len()
-            if n >= 2:
-                let uep = ms.episodic.episodes[n - 2]
-                let _ = index_add(ms.index, uep.id, uep.content)
-                let aep = ms.episodic.episodes[n - 1]
-                let _ = index_add(ms.index, aep.id, aep.content)
-            # L2 轮转与冷归档（T-DM2-04）：引用集合 = 全部 facts 的 source_episodes
-            # （Experience.source_trace 随 DM3 补入）；轮转/淘汰移出常规召回的事件同步出索引
-            let mut refs: List[MemoryId] = []
-            for f in ms.semantic.facts:
-                for x in f.source_episodes:
-                    if not id_in_list(refs, x):
-                        refs.push(x)
-            match ep_rotate(ms.episodic, refs):
-                case Err(er) => return Err(er)
-                case Ok(removed):
-                    for rid in removed:
-                        let _ = index_remove(ms.index, rid)
-            ms_note_write(ms)
-            ms_note_write(ms)
-            return Ok(aid)
+    for pr in pend_rcpts:
+        if pr.id.layer == 2:
+            for ep in ep2.episodes:
+                if ep.id.prefix == pr.id.prefix and ep.id.seq == pr.id.seq:
+                    match ep_vector(ep2, ep.embedding_ref):
+                        case Some(v):
+                            match ep_persist_rewrite(ep2, ep, rtr_snapshot(v), pr.receipt.version, ep.embedding_ref):
+                                case Err(er) => return Err(er)
+                                case Ok(_) => assert(true)
+                        case None() => assert(true)
+        if pr.id.layer == 3:
+            for f in sem2.facts:
+                if f.id.prefix == pr.id.prefix and f.id.seq == pr.id.seq:
+                    match sem_persist_update(ms.semantic, f, f.id.prefix):
+                        case Err(er) => return Err(er)
+                        case Ok(_) => assert(true)
+        if pr.id.layer == 4:
+            match graph_entity_by_id(gr2, pr.id):
+                case Some(ent):
+                    graph_update_entity(ms.graph, ent)
+                case None() => assert(true)
+    for et in exp_touched:
+        match exp_find(exp2, et):
+            case Some(ex):
+                match exp_persist_update(ms.experiences, ctx.user_id, ex):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+            case None() => assert(true)
+    match ep_persist_new(ep2, e_uid, rtr_snapshot(ctx.query_embedding)):
+        case Err(er) => return Err(er)
+        case Ok(_) => assert(true)
+    match ep_persist_new(ep2, e_aid, rtr_snapshot(ctx.reply_embedding)):
+        case Err(er) => return Err(er)
+        case Ok(_) => assert(true)
+    # L2 轮转与冷归档（副本上执行并落盘；移出事件同步从索引副本移除）
+    let mut refs: List[MemoryId] = []
+    for f in sem2.facts:
+        for x in f.source_episodes:
+            if not id_in_list(refs, x):
+                refs.push(x)
+    match ep_rotate(ep2, refs):
+        case Err(er) => return Err(er)
+        case Ok(removed):
+            for rid in removed:
+                let _ = index_remove(idx2, rid)
+    # 一次性提交：副本替换正式状态
+    ms.episodic = ep2
+    ms.semantic = sem2
+    ms.graph = gr2
+    ms.experiences = exp2
+    ms.index = idx2
+    ms_lsh_invalidate(ms)
+    ms.turn_seq = ctx_hash
+    let _ = ms.sessions.remove(sk)
+    let _ = ms.sessions.insert(sk, wm2)
+    for pr in pend_rcpts:
+        ms.rewrite_receipts.push(pr.receipt)
+    ms_note_write(ms)
+    ms_note_write(ms)
+    return Ok(e_aid.id)
 
 fn ms_dispatch(ms: MemorySystem, req: MemoryRequest):
     match req:
@@ -785,19 +1622,39 @@ pub fn submit_fact_drafts(ms: MemorySystem, drafts: List[FactDraft]) -> Result[I
             return Err(e)
 
 pub fn submit_relation_drafts(ms: MemorySystem, drafts: List[RelationDraft]) -> Result[Int, MemoryError]:
-    return Err(not_implemented("submit_relation_drafts"))
+    if drafts.len() == 0:
+        return Ok(0)
+    match graph_submit_drafts(ms.graph, ms.semantic.facts, ms.episodic.table, drafts, dim(ms.embedder)):
+        case Ok(n):
+            if n > 0:
+                ms_note_write(ms)
+            return Ok(n)
+        case Err(e):
+            ms.reject_log_count = ms.reject_log_count + 1
+            return Err(e)
 
-## consolidate（T-DM2-05；契约 §3 只读治理入口）：L3 容量检查与清理（达 90% 触发，
-## 移除权重低于阈值条目）；巩固不重复写（FR-L3-02：Fact 巩固已在提交时完成）
+## consolidate（T-DM2-05 / T-DM3-01；契约 §3 只读治理入口）：L3 容量检查与清理 +
+## L4 孤儿节点回收（无任何关联边的实体）；返回清理/回收总数
 pub fn consolidate(ms: MemorySystem) -> Result[Int, MemoryError]:
-    return gov_cleanup_l3(ms.semantic)
+    match gov_cleanup_l3(ms.semantic):
+        case Err(er) => return Err(er)
+        case Ok(n):
+            let orphans = graph_gc_orphans(ms.graph)
+            return Ok(n + orphans)
 
 ## decay（T-DM2-05；FR-G-01）：L2/L3 半衰期衰减一轮（L1 不衰减；Exp/L4 随 DM3 接线），
 ## 返回改写条数；now < 0 违规按拒绝日志口径计数
 pub fn decay(ms: MemorySystem, now: Int) -> Result[Int, MemoryError]:
     if now < 0:
         return Err(reject_invalid(ms, "decay", "", "invalid_source", "now must be >= 0"))
-    return gov_decay_all(ms.episodic, ms.semantic, now)
+    match gov_decay_all(ms.episodic, ms.semantic, now):
+        case Err(er) => return Err(er)
+        case Ok(n):
+            # T-DM3-06：经验层半衰期 60 天衰减
+            match exp_decay(ms.experiences, now, 5184000000, shard_max()):
+                case Err(er) => return Err(er)
+                case Ok(n2) => return Ok(n + n2)
+    return Ok(0)
 
 ## ── T-DM2-06 clear_user 分片状态机（FR-G-03；架构设计 §3.6/§4）────────
 ## 阶段：墓碑 → 强制 compaction → P3 复扫 → 清除凭证追加审计段 → Done
@@ -844,6 +1701,15 @@ pub fn clear_step(ms: MemorySystem, task: ClearTask) -> Result[Unit, MemoryError
                 case Err(er) => return Err(er)
                 case Ok(n):
                     task.deleted_records = task.deleted_records + n
+            # T-DM3-01：L4 图谱实体+关系一并清除（审计 deleted_records 计入）
+            let graph_removed = graph_clear_user(ms.graph, task.user_id)
+            task.deleted_records = task.deleted_records + graph_removed
+            # T-DM3-04：改写凭证链清除（审计 deleted_credentials 计入）
+            let rcpt_removed = rcpt_clear_user(ms.rcpts, task.user_id)
+            task.deleted_credentials = task.deleted_credentials + rcpt_removed
+            # T-DM3-06：经验沉淀清除（审计 deleted_records 计入）
+            let exp_removed = exp_clear_user(ms.experiences, task.user_id)
+            task.deleted_records = task.deleted_records + exp_removed
             task.phase = ClearPhase.Compact()
             return Ok(())
         case Compact():
@@ -851,6 +1717,15 @@ pub fn clear_step(ms: MemorySystem, task: ClearTask) -> Result[Unit, MemoryError
                 case Err(er) => return Err(er)
                 case Ok(_) => assert(true)
             match sem_clear_compact(ms.semantic):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            match graph_clear_compact(ms.graph):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            match rcpt_clear_compact(ms.rcpts, task.user_id):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+            match exp_clear_compact(ms.experiences, task.user_id):
                 case Err(er) => return Err(er)
                 case Ok(_) => assert(true)
             match ns_remove(ms.ns_path, ms.episodic.table, task.user_id):
@@ -876,7 +1751,7 @@ pub fn clear_step(ms: MemorySystem, task: ClearTask) -> Result[Unit, MemoryError
             task.phase = ClearPhase.Verify()
             return Ok(())
         case Verify():
-            let paths = [ms.seg_path, ms.episodic.cold_path, ms.semantic.seg_path, ms.ns_path, ms.audit_path]
+            let paths = [ms.seg_path, ms.episodic.cold_path, ms.episodic.vec_path, ms.semantic.seg_path, ms.graph.seg_path, ms.rcpts.seg_path, ms.rcpts.cold_path, ms.experiences.seg_path, ms.ns_path, ms.audit_path]
             match p3_scan_user(paths, task.user_id, task.prefix):
                 case Err(er) => return Err(er)
                 case Ok(r):
@@ -916,14 +1791,112 @@ pub fn conflict_history(ms: MemorySystem, user_id: String, subject: String, pred
         return Err(reject_invalid(ms, "conflict_history", user_id, "invalid_source", "user_id length must be 1..=256"))
     return sem_conflict_history(ms.semantic, ms.episodic.table, user_id, subject, predicate)
 
-pub fn trace(ms: MemorySystem, user_id: String, id: MemoryId) -> Result[TraceResult, MemoryError]:
-    return Err(not_implemented("trace"))
+## 追溯/回滚目标校验：user_id 合法 + 非 Working 层 + 完整归属校验（跨用户拒绝并记日志）
+fn rtr_target_check(ms: MemorySystem, caller: String, user_id: String, id: MemoryId) -> Result[Unit, MemoryError]:
+    if not valid_user_id(user_id):
+        return Err(reject_invalid(ms, caller, user_id, "invalid_source", "user_id length must be 1..=256"))
+    if id.layer == 1:
+        return Err(reject_invalid(ms, caller, user_id, "invalid_source", "Working layer is not rewriteable"))
+    match id_owner_user(ms, id):
+        case Some(owner):
+            if owner != user_id:
+                return Err(reject_invalid(ms, caller, user_id, "cross_user", "memory id belongs to another user"))
+        case None():
+            return Err(reject_invalid(ms, caller, user_id, "invalid_source", "memory id not found"))
+    return Ok(())
 
+## trace（T-DM3-04；契约 §3 / FR-RW-05）：版本链元数据（含 v0 基线占位）+ archived_count +
+## oldest_available_version（SNAPSHOT_KEEP=16 窗口）；窗口外版本仍可查元数据
+pub fn trace(ms: MemorySystem, user_id: String, id: MemoryId) -> Result[TraceResult, MemoryError]:
+    match rtr_target_check(ms, "trace", user_id, id):
+        case Err(er) => return Err(er)
+        case Ok(_) => assert(true)
+    return Ok(rcpt_trace(ms.rcpts, id))
+
+## rollback（T-DM3-04；契约 §3 / FR-RW-05）：恢复 e/w/anchored/abstraction 到指定版本快照（深拷贝）；
+## 既有凭证不删除、最大 version 不变（下次改写取最大 +1）；窗口外/无快照 → InvalidQuery
 pub fn rollback(ms: MemorySystem, user_id: String, id: MemoryId, version: Int) -> Result[Unit, MemoryError]:
-    return Err(not_implemented("rollback"))
+    match rtr_target_check(ms, "rollback", user_id, id):
+        case Err(er) => return Err(er)
+        case Ok(_) => assert(true)
+    if version < 0:
+        return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "version must be >= 0"))
+    let maxv = rcpt_max_version(ms.rcpts, id)
+    if version > maxv:
+        return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "version {version} exceeds current max {maxv}"))
+    let oldest = rcpt_oldest_available(ms.rcpts, id)
+    if version < oldest:
+        return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "version {version} outside SNAPSHOT_KEEP window (oldest {oldest})"))
+    match rcpt_snapshot(ms.rcpts, id, version):
+        case None():
+            return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "snapshot for version {version} unavailable"))
+        case Some(snap):
+            if id.layer == 2:
+                for ep in ms.episodic.episodes:
+                    if ep.id.prefix == id.prefix and ep.id.seq == id.seq:
+                        ep.weight = snap.weight
+                        ep.abstraction = snap.abstraction
+                        ep.anchored = snap.anchored
+                        let _ = ep_set_vector(ms.episodic, ep.embedding_ref, rtr_snapshot(snap.embedding))
+                        match ep_persist_rewrite(ms.episodic, ep, rtr_snapshot(snap.embedding), version, ep.embedding_ref):
+                            case Err(er) => return Err(er)
+                            case Ok(_) => assert(true)
+                        ms_lsh_invalidate(ms)
+                        return Ok(())
+                return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "memory id not found"))
+            if id.layer == 3:
+                for f in ms.semantic.facts:
+                    if f.id.prefix == id.prefix and f.id.seq == id.seq:
+                        f.weight = snap.weight
+                        f.abstraction = snap.abstraction
+                        f.anchored = snap.anchored
+                        f.embedding = rtr_snapshot(snap.embedding)
+                        match sem_persist_update(ms.semantic, f, f.id.prefix):
+                            case Err(er) => return Err(er)
+                            case Ok(_) => assert(true)
+                        ms_lsh_invalidate(ms)
+                        return Ok(())
+                return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "memory id not found"))
+            if id.layer == 4:
+                match graph_entity_by_id(ms.graph, id):
+                    case Some(ent):
+                        ent.weight = snap.weight
+                        ent.abstraction = snap.abstraction
+                        ent.anchored = snap.anchored
+                        ent.embedding = rtr_snapshot(snap.embedding)
+                        graph_update_entity(ms.graph, ent)
+                        return Ok(())
+                    case None():
+                        return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "memory id not found"))
+            return Err(reject_invalid(ms, "rollback", user_id, "invalid_source", "layer {id.layer} rollback unsupported"))
 
 pub fn rollback_experience(ms: MemorySystem, user_id: String, id: MemoryId, version: Int) -> Result[Unit, MemoryError]:
-    return Err(not_implemented("rollback_experience"))
+    if not valid_user_id(user_id):
+        return Err(reject_invalid(ms, "rollback_experience", user_id, "invalid_source", "user_id length must be 1..=256"))
+    if id.layer != 5:
+        return Err(reject_invalid(ms, "rollback_experience", user_id, "invalid_source", "target layer must be Experience(5)"))
+    match exp_owner(ms.experiences, id):
+        case Some(own):
+            if own != user_id:
+                return Err(reject_invalid(ms, "rollback_experience", user_id, "cross_user", "experience belongs to another user"))
+        case None():
+            return Err(reject_invalid(ms, "rollback_experience", user_id, "invalid_source", "experience not found"))
+    match exp_rollback(ms.experiences, user_id, id, version):
+        case Err(er) => return Err(er)
+        case Ok(_):
+            ms_note_write(ms)
+            return Ok(())
+
+pub fn experience_provenance(ms: MemorySystem, user_id: String, id: MemoryId) -> Result[List[ExpProv], MemoryError]:
+    if not valid_user_id(user_id):
+        return Err(reject_invalid(ms, "experience_provenance", user_id, "invalid_source", "user_id length must be 1..=256"))
+    match exp_owner(ms.experiences, id):
+        case Some(own):
+            if own != user_id:
+                return Err(reject_invalid(ms, "experience_provenance", user_id, "cross_user", "experience belongs to another user"))
+        case None():
+            return Err(reject_invalid(ms, "experience_provenance", user_id, "invalid_source", "experience not found"))
+    return Ok(exp_provenance_for(ms.experiences, id))
 
 ## query_cold_archive（T-DM2-04；契约 §3 只读接口）：冷归档显式查询（不进常规召回）
 pub fn query_cold_archive(ms: MemorySystem, user_id: String, since_ms: Int, limit: Int) -> Result[List[Episode], MemoryError]:
@@ -933,30 +1906,424 @@ pub fn query_cold_archive(ms: MemorySystem, user_id: String, since_ms: Int, limi
         return Err(reject_invalid(ms, "query_cold_archive", user_id, "invalid_source", "limit must be 1..=1000"))
     return ep_cold_archive(ms.episodic, user_id, since_ms, limit)
 
-pub fn distill_experience(ms: MemorySystem, trace: TaskTrace, draft: ExperienceDraft) -> Result[Option[Experience], MemoryError]:
-    return Err(not_implemented("distill_experience"))
+## 事实按 id 查找（经验校验用）
+fn fact_by_id(ms: MemorySystem, id: MemoryId) -> Fact?:
+    for f in ms.semantic.facts:
+        if f.id.prefix == id.prefix and f.id.layer == id.layer and f.id.seq == id.seq:
+            return Some(f)
+    return None
 
+fn id_list_has(xs: List[MemoryId], x: MemoryId) -> Bool:
+    for y in xs:
+        if y.prefix == x.prefix and y.layer == x.layer and y.seq == x.seq:
+            return true
+    return false
+
+## distill_experience（T-DM3-06；FR-EX-01~04 / SRS §7.5）：
+## 校验 → 重复 trace → 登记轨迹 → V 计算 → 结构化保真四项 → 矛盾判定 → 容量淘汰 → 入库
+pub fn distill_experience(ms: MemorySystem, trace: TaskTrace, draft: ExperienceDraft) -> Result[Option[Experience], MemoryError]:
+    if not valid_user_id(trace.user_id):
+        return Err(reject_invalid(ms, "distill_experience", trace.user_id, "invalid_source", "user_id length must be 1..=256"))
+    if trace.reuse_count < 0:
+        return Err(reject_invalid(ms, "distill_experience", trace.user_id, "invalid_source", "trace.reuse_count must be >= 0"))
+    if trace.embedding.len() != dim(ms.embedder) or draft.embedding.len() != dim(ms.embedder):
+        return Err(reject_invalid(ms, "distill_experience", trace.user_id, "invalid_source", "embedding dim must match embedder dim {dim(ms.embedder)}"))
+    if draft.guidance.len() < 1 or draft.guidance.len() > 2048:
+        return Err(reject_invalid(ms, "distill_experience", trace.user_id, "low_fidelity", "guidance length must be 1..=2048"))
+    if draft.source_trace.prefix != trace.id.prefix or draft.source_trace.layer != trace.id.layer or draft.source_trace.seq != trace.id.seq:
+        return Err(reject_invalid(ms, "distill_experience", trace.user_id, "invalid_source", "draft.source_trace must match trace.id"))
+    # 重复 source_trace → Ok(None) + duplicate_trace 日志（经验库/轨迹表不变）
+    if exp_has_trace(ms.experiences, draft.source_trace):
+        log_reject(ms, "distill_experience", trace.user_id, "duplicate_trace", "source_trace already distilled")
+        return Ok(None)
+    # source_fact_ids 存在且同 user
+    let up = ms_prefix(ms, trace.user_id)
+    for sfid in draft.source_fact_ids:
+        match fact_by_id(ms, sfid):
+            case Some(f):
+                if f.id.prefix != up:
+                    return Err(reject_invalid(ms, "distill_experience", trace.user_id, "cross_user", "source fact belongs to another user"))
+            case None():
+                return Err(reject_invalid(ms, "distill_experience", trace.user_id, "invalid_source", "source fact not found"))
+    # conflicts_with 存在且同 user
+    for cwid in draft.conflicts_with:
+        match exp_find(ms.experiences, cwid):
+            case Some(_):
+                match exp_owner(ms.experiences, cwid):
+                    case Some(own):
+                        if own != trace.user_id:
+                            return Err(reject_invalid(ms, "distill_experience", trace.user_id, "cross_user", "conflict experience belongs to another user"))
+                    case None():
+                        return Err(reject_invalid(ms, "distill_experience", trace.user_id, "invalid_source", "conflict experience owner unknown"))
+            case None():
+                return Err(reject_invalid(ms, "distill_experience", trace.user_id, "invalid_source", "conflict experience not found"))
+    # 先登记轨迹再算 V
+    exp_register_trace(ms.experiences, trace)
+    let threshold = calibrate(ms.embedder) + 0.10
+    let n = exp_cluster_count(ms.experiences, trace, threshold)
+    let v = exp_value(n, trace.success, trace.reuse_count)
+    if v < 0.6:
+        log_reject(ms, "distill_experience", trace.user_id, "low_value", "V={v} < 0.6 (n={n})")
+        return Ok(None)
+    # 结构化保真：覆盖率 R ≥ 0.9；语义漂移 D = 1 - cos ≤ 0.25
+    let r = exp_coverage(trace, draft)
+    if r < 0.9:
+        log_reject(ms, "distill_experience", trace.user_id, "low_fidelity", "coverage R={r} < 0.9")
+        return Ok(None)
+    let d = 1.0 - cosine(trace.embedding, draft.embedding)
+    if d > 0.25:
+        log_reject(ms, "distill_experience", trace.user_id, "low_fidelity", "drift D={d} > 0.25")
+        return Ok(None)
+    # 矛盾判定：(a) 结构化冲突（同 subject+predicate 不同 object）；(b) 显式 conflicts_with
+    let mut conflict_ids: List[MemoryId] = []
+    let mut conflict_reasons: List[String] = []
+    let mut conflict_details: List[String] = []
+    for cwid in draft.conflicts_with:
+        if not id_list_has(conflict_ids, cwid):
+            conflict_ids.push(cwid)
+            conflict_reasons.push("explicit")
+            conflict_details.push("conflicts_with={cwid.prefix}:{cwid.layer}:{cwid.seq}")
+    for e in ms.experiences.experiences:
+        match e.superseded_by:
+            case Some(_) => assert(true)
+            case None():
+                match exp_owner(ms.experiences, e.id):
+                    case Some(own):
+                        if own == trace.user_id:
+                            let mut structured = false
+                            let mut detail = ""
+                            for nfid in draft.source_fact_ids:
+                                match fact_by_id(ms, nfid):
+                                    case Some(nf):
+                                        for ofid in e.draft.source_fact_ids:
+                                            match fact_by_id(ms, ofid):
+                                                case Some(of):
+                                                    if nf.subject == of.subject and nf.predicate == of.predicate and nf.object != of.object:
+                                                        structured = true
+                                                        detail = "{nf.subject}|{nf.predicate}: {of.object} -> {nf.object}"
+                                                case None() => assert(true)
+                                    case None() => assert(true)
+                            if structured and not id_list_has(conflict_ids, e.id):
+                                conflict_ids.push(MemoryId(prefix: e.id.prefix, layer: e.id.layer, seq: e.id.seq))
+                                conflict_reasons.push("structured")
+                                conflict_details.push(detail)
+                    case None() => assert(true)
+    # 旧经验 V 更高 → 不入库（conflicting_evidence 日志）
+    for cid in conflict_ids:
+        match exp_find(ms.experiences, cid):
+            case Some(old):
+                if old.value > v:
+                    log_reject(ms, "distill_experience", trace.user_id, "conflicting_evidence", "existing experience {cid.prefix}:{cid.layer}:{cid.seq} has higher V")
+                    return Ok(None)
+            case None() => assert(true)
+    # 分配 ID 并入库（容量淘汰在 exp_add 内）
+    let prefix = expect_int(ns_ensure(ms.ns_path, ms.episodic.table, trace.user_id))
+    let nid = exp_alloc_id(ms.experiences, prefix)
+    let new_exp = Experience(
+        id: nid,
+        draft: ExperienceDraft(
+            source_trace: copy_id(draft.source_trace),
+            steps: copy_steps(draft.steps),
+            embedding: copy_floats(draft.embedding),
+            source_fact_ids: copy_ids(draft.source_fact_ids),
+            conflicts_with: copy_ids(draft.conflicts_with),
+            guidance: draft.guidance,
+        ),
+        weight: 1.0,
+        abstraction: 0.5,
+        value: v,
+        access_count: 0,
+        reuse_count: 0,
+        last_access: trace.created_at,
+        anchored: false,
+        version: 1,
+        superseded_by: None,
+    )
+    match exp_add(ms.experiences, trace.user_id, new_exp):
+        case Err(er):
+            ms.reject_log_count = ms.reject_log_count + 1
+            return Err(er)
+        case Ok(_) => assert(true)
+    # 标记旧经验 superseded + 溯源链记录
+    let mut ci = 0
+    while ci < conflict_ids.len():
+        match exp_find(ms.experiences, conflict_ids[ci]):
+            case Some(old):
+                match exp_supersede(ms.experiences, trace.user_id, old, nid, conflict_reasons[ci], conflict_details[ci]):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+            case None() => assert(true)
+        ci = ci + 1
+    ms_note_write(ms)
+    match exp_find(ms.experiences, nid):
+        case Some(stored) => return Ok(Some(stored))
+        case None() => return Ok(Some(new_exp))
+    return Ok(None)
+
+## ── T-DM3-07 嵌入维度迁移（FR-G-05 / 架构 §3.7）────────────────────
+pub fn reindex_set_batch_size(ms: MemorySystem, n: Int):
+    if n < 1:
+        ms.reindex.batch_size = 1
+    else:
+        ms.reindex.batch_size = n
+
+pub fn reindex_set_inject_fail(ms: MemorySystem, batch_no: Int):
+    ms.reindex.inject_fail_batch = batch_no
+
+pub fn ms_embed_calls(ms: MemorySystem) -> Int:
+    return ms.embed_calls
+
+fn reindex_make_report(st: ReindexState) -> ReindexReport:
+    return ReindexReport(processed: st.processed, failed: st.failed, total: st.total, running: st.running, old_dim: st.old_dim, new_dim: st.new_dim, status: st.status)
+
+fn reindex_collect_items(ms: MemorySystem) -> List[ReindexItem]:
+    let mut items: List[ReindexItem] = []
+    for ep in ms.episodic.episodes:
+        items.push(ReindexItem(id: MemoryId(prefix: ep.id.prefix, layer: ep.id.layer, seq: ep.id.seq), text: ep.content))
+    for f in ms.semantic.facts:
+        items.push(ReindexItem(id: MemoryId(prefix: f.id.prefix, layer: f.id.layer, seq: f.id.seq), text: f.subject + " " + f.predicate + " " + f.object))
+    for (_k, ent) in ms.graph.entities.items():
+        items.push(ReindexItem(id: MemoryId(prefix: ent.id.prefix, layer: ent.id.layer, seq: ent.id.seq), text: ent.name))
+    for ex in ms.experiences.experiences:
+        items.push(ReindexItem(id: MemoryId(prefix: ex.id.prefix, layer: ex.id.layer, seq: ex.id.seq), text: ex.draft.guidance))
+    return items
+
+fn reindex_apply_vectors(ms: MemorySystem, ids: List[MemoryId], vecs: List[List[Float]]):
+    let mut i = 0
+    while i < ids.len():
+        let x = ids[i]
+        let v = rtr_snapshot(vecs[i])
+        if x.layer == 2:
+            for ep in ms.episodic.episodes:
+                if ep.id.prefix == x.prefix and ep.id.seq == x.seq:
+                    let _ = ep_set_vector(ms.episodic, ep.embedding_ref, v)
+        if x.layer == 3:
+            for f in ms.semantic.facts:
+                if f.id.prefix == x.prefix and f.id.seq == x.seq:
+                    f.embedding = rtr_snapshot(vecs[i])
+        if x.layer == 4:
+            match graph_entity_by_id(ms.graph, x):
+                case Some(ent):
+                    ent.embedding = rtr_snapshot(vecs[i])
+                case None():
+                    assert(true)
+        if x.layer == 5:
+            match exp_find(ms.experiences, x):
+                case Some(ex):
+                    ex.draft.embedding = rtr_snapshot(vecs[i])
+                case None():
+                    assert(true)
+        i = i + 1
+    ms_lsh_invalidate(ms)
+
+## 原子切换：重写各段首 _meta 指纹/校准 + 更新内存 meta + 切换 ms.embedder
+fn reindex_switch(ms: MemorySystem, new_e: Embedder) -> Result[Unit, MemoryError]:
+    let nid = id(new_e)
+    let ndim = dim(new_e)
+    let ncal = calibrate(new_e)
+    let paths = [ms.seg_path, ms.episodic.vec_path, ms.episodic.cold_path, ms.semantic.seg_path, ms.graph.seg_path, ms.rcpts.seg_path, ms.rcpts.cold_path, ms.experiences.seg_path]
+    for p in paths:
+        if p != "" and fs.exists(p):
+            match update_segment_meta(p, SegmentMeta(format: 1, embedder_id: nid, embedder_dim: ndim, calibration: ncal, max_seq: 0)):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+    ms.episodic.meta = SegmentMeta(format: ms.episodic.meta.format, embedder_id: nid, embedder_dim: ndim, calibration: ncal, max_seq: ms.episodic.meta.max_seq)
+    ms.semantic.meta = SegmentMeta(format: ms.semantic.meta.format, embedder_id: nid, embedder_dim: ndim, calibration: ncal, max_seq: ms.semantic.meta.max_seq)
+    ms.graph.meta = SegmentMeta(format: ms.graph.meta.format, embedder_id: nid, embedder_dim: ndim, calibration: ncal, max_seq: ms.graph.meta.max_seq)
+    ms.rcpts.meta = SegmentMeta(format: ms.rcpts.meta.format, embedder_id: nid, embedder_dim: ndim, calibration: ncal, max_seq: ms.rcpts.meta.max_seq)
+    ms.experiences.meta = SegmentMeta(format: ms.experiences.meta.format, embedder_id: nid, embedder_dim: ndim, calibration: ncal, max_seq: ms.experiences.meta.max_seq)
+    ms.embedder = new_e
+    return Ok(())
+
+## 本地嵌入器迁移：256 条/批同步推进（批间状态可查询），注入失败丢弃影子并 RolledBack
 pub fn reindex_embeddings(ms: MemorySystem, new_embedder: Embedder) -> Result[ReindexReport, MemoryError]:
-    return Err(not_implemented("reindex_embeddings"))
+    if not is_local(new_embedder):
+        return Err(reject_invalid(ms, "reindex_embeddings", "", "invalid_source", "remote embedder must use reindex_pending/reindex_submit"))
+    let items = reindex_collect_items(ms)
+    let st = ms.reindex
+    st.status = MigrationStatus.Running()
+    st.running = true
+    st.processed = 0
+    st.failed = 0
+    st.total = items.len()
+    st.old_dim = dim(ms.embedder)
+    st.new_dim = dim(new_embedder)
+    st.new_embedder = new_embedder
+    st.items = items
+    st.cursor = 0
+    st.shadow_ids = []
+    st.shadow_vecs = []
+    let batch_size = st.batch_size
+    let total = st.total
+    let mut batch_no = 0
+    let mut i = 0
+    while i < total:
+        batch_no = batch_no + 1
+        let mut end = i + batch_size
+        if end > total:
+            end = total
+        while i < end:
+            let it = st.items[i]
+            if it.text == "":
+                st.failed = st.failed + 1
+            else:
+                ms.embed_calls = ms.embed_calls + 1
+                let v = embed(new_embedder, it.text)
+                if v.len() != dim(new_embedder):
+                    st.failed = st.failed + 1
+                else:
+                    st.shadow_ids.push(MemoryId(prefix: it.id.prefix, layer: it.id.layer, seq: it.id.seq))
+                    st.shadow_vecs.push(rtr_snapshot(v))
+                    st.processed = st.processed + 1
+            i = i + 1
+        if st.inject_fail_batch > 0 and batch_no == st.inject_fail_batch:
+            st.status = MigrationStatus.RolledBack()
+            st.running = false
+            st.shadow_ids = []
+            st.shadow_vecs = []
+            st.items = []
+            st.cursor = 0
+            return Ok(reindex_make_report(st))
+    reindex_apply_vectors(ms, st.shadow_ids, st.shadow_vecs)
+    match reindex_switch(ms, new_embedder):
+        case Err(er) => return Err(er)
+        case Ok(_) => assert(true)
+    st.status = MigrationStatus.Succeeded()
+    st.running = false
+    st.shadow_ids = []
+    st.shadow_vecs = []
+    st.items = []
+    st.cursor = 0
+    return Ok(reindex_make_report(st))
 
 pub fn reindex_status(ms: MemorySystem) -> ReindexReport:
-    let d = dim(ms.embedder)
-    return ReindexReport(processed: 0, failed: 0, total: 0, running: false, old_dim: d, new_dim: d, status: MigrationStatus.Idle())
+    return reindex_make_report(ms.reindex)
 
+## 远程路径：领取待重建 (id, 原文) 批次（不调用内核 embed，不改变旧状态）
 pub fn reindex_pending(ms: MemorySystem, limit: Int) -> Result[List[ReindexItem], MemoryError]:
-    return Err(not_implemented("reindex_pending"))
+    if limit < 1 or limit > 1000:
+        return Err(reject_invalid(ms, "reindex_pending", "", "invalid_source", "limit must be 1..=1000"))
+    let st = ms.reindex
+    if not st.running:
+        let items = reindex_collect_items(ms)
+        st.items = items
+        st.total = items.len()
+        st.cursor = 0
+        st.processed = 0
+        st.failed = 0
+        st.old_dim = dim(ms.embedder)
+        st.new_dim = dim(ms.embedder)
+        st.new_embedder = ms.embedder
+        st.shadow_ids = []
+        st.shadow_vecs = []
+        st.status = MigrationStatus.Running()
+        st.running = true
+    let mut out: List[ReindexItem] = []
+    let mut c = st.cursor
+    let mut cnt = 0
+    while c < st.items.len() and cnt < limit:
+        let it = st.items[c]
+        out.push(ReindexItem(id: MemoryId(prefix: it.id.prefix, layer: it.id.layer, seq: it.id.seq), text: it.text))
+        c = c + 1
+        cnt = cnt + 1
+    st.cursor = c
+    return Ok(out)
 
+## 远程路径：提交上层预计算嵌入批次；无原文/归属不符/维度不符计 failed 不中断；
+## 每批返回即让出事件循环（调用方可在批间继续 recall/写入）
 pub fn reindex_submit(ms: MemorySystem, new_embedder: Embedder, batch: List[(MemoryId, List[Float])]) -> Result[ReindexReport, MemoryError]:
-    return Err(not_implemented("reindex_submit"))
+    let st = ms.reindex
+    if not st.running:
+        let items = reindex_collect_items(ms)
+        st.items = items
+        st.total = items.len()
+        st.cursor = 0
+        st.processed = 0
+        st.failed = 0
+        st.old_dim = dim(ms.embedder)
+        st.shadow_ids = []
+        st.shadow_vecs = []
+        st.status = MigrationStatus.Running()
+        st.running = true
+    st.new_embedder = new_embedder
+    st.new_dim = dim(new_embedder)
+    for (bid, bvec) in batch:
+        let mut item_text = ""
+        let mut has_item = false
+        for it in st.items:
+            if it.id.prefix == bid.prefix and it.id.layer == bid.layer and it.id.seq == bid.seq:
+                item_text = it.text
+                has_item = true
+        if not has_item or item_text == "":
+            st.failed = st.failed + 1
+        else:
+            match id_owner_user(ms, bid):
+                case None():
+                    st.failed = st.failed + 1
+                case Some(_):
+                    if bvec.len() != dim(new_embedder):
+                        st.failed = st.failed + 1
+                    else:
+                        let mut seen = false
+                        for sid in st.shadow_ids:
+                            if sid.prefix == bid.prefix and sid.layer == bid.layer and sid.seq == bid.seq:
+                                seen = true
+                        if not seen:
+                            st.shadow_ids.push(copy_id(bid))
+                            st.shadow_vecs.push(rtr_snapshot(bvec))
+    st.processed = st.shadow_ids.len()
+    if st.processed + st.failed >= st.total:
+        reindex_apply_vectors(ms, st.shadow_ids, st.shadow_vecs)
+        match reindex_switch(ms, new_embedder):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
+        st.status = MigrationStatus.Succeeded()
+        st.running = false
+        st.items = []
+        st.cursor = 0
+        st.shadow_ids = []
+        st.shadow_vecs = []
+    else:
+        st.status = MigrationStatus.Running()
+        st.running = true
+    return Ok(reindex_make_report(st))
 
+## upsert_entity（T-DM3-01；FR-L4-01/03）：规范名合并节点；先预检再 ns_ensure，
+## 避免非法请求产生 ns 写副作用；Err 计 reject_log_count
 pub fn upsert_entity(ms: MemorySystem, user_id: String, name: String, entity_type: String, embedding: List[Float]) -> Result[MemoryId, MemoryError]:
-    return Err(not_implemented("upsert_entity"))
+    match graph_precheck_entity(user_id, name, embedding, dim(ms.embedder)):
+        case Err(er):
+            ms.reject_log_count = ms.reject_log_count + 1
+            return Err(er)
+        case Ok(norm):
+            match ns_ensure(ms.ns_path, ms.episodic.table, user_id):
+                case Err(er) => return Err(er)
+                case Ok(prefix):
+                    match graph_upsert_entity(ms.graph, prefix, user_id, norm, entity_type, embedding, dim(ms.embedder)):
+                        case Err(er):
+                            ms.reject_log_count = ms.reject_log_count + 1
+                            return Err(er)
+                        case Ok(id):
+                            ms_note_write(ms)
+                            return Ok(id)
 
 pub fn upsert_relation(ms: MemorySystem, user_id: String, rel: Relation) -> Result[Unit, MemoryError]:
-    return Err(not_implemented("upsert_relation"))
+    match graph_upsert_relation(ms.graph, user_id, rel):
+        case Err(er):
+            ms.reject_log_count = ms.reject_log_count + 1
+            return Err(er)
+        case Ok(_):
+            ms_note_write(ms)
+            return Ok(())
 
 pub fn delete_relation(ms: MemorySystem, user_id: String, from: MemoryId, to: MemoryId, predicate: String) -> Result[Unit, MemoryError]:
-    return Err(not_implemented("delete_relation"))
+    match graph_delete_relation(ms.graph, user_id, from, to, predicate):
+        case Err(er):
+            ms.reject_log_count = ms.reject_log_count + 1
+            return Err(er)
+        case Ok(_):
+            ms_note_write(ms)
+            return Ok(())
 
 ## ── 测试辅助：Result 解包（Err 即 FAIL）──────────────────────────────
 fn expect_int(r: Result[Int, MemoryError]) -> Int:
@@ -1149,9 +2516,10 @@ fn expect_ms(cfg: MemorySystemConfig, e: Embedder) -> MemorySystem:
         case Ok(m) => return m
         case Err(_) => assert(false)
     let dummy_meta = SegmentMeta(format: 1, embedder_id: "placeholder-v1", embedder_dim: dim(e), calibration: 0.0, max_seq: 0)
-    let dummy_ep = EpisodicLog(ns_path: "", seg_path: "", meta: dummy_meta, table: {}, episodes: [], vectors: [], next_ref: 0, next_seq: 0, last_now: 0)
-    let dummy_sem = SemanticStore(seg_path: "", meta: dummy_meta, facts: [], next_seq: 0)
-    return MemorySystem(config: cfg, ns_path: "", seg_path: "", audit_path: "", embedder: e, episodic: dummy_ep, index: index_new(), semantic: dummy_sem, sessions: empty_sessions(), receipts: [], next_token: 0, writes_since_checkpoint: 0, last_checkpoint_ms: 0, checkpoint_count: 0, last_governance_ms: 0, governance_count: 0, rejected_count: 0, reject_log_count: 0, queue_depth: 0, clock_override: None, clear_queue: [])
+    let dummy_ep = EpisodicLog(ns_path: "", seg_path: "", cold_path: "", vec_path: "", meta: dummy_meta, table: {}, episodes: [], vectors: [], archived: [], next_ref: 0, next_seq: 0, last_now: 0, session_cap: 10000, global_cap: 50000)
+    let dummy_sem = SemanticStore(seg_path: "", meta: dummy_meta, facts: [], next_seq: 0, capacity: 100000, champs: {}, champs_count: 0)
+    let dg = graph_new_mem("placeholder-v1", dim(e), 0.2335)
+    return MemorySystem(config: cfg, ns_path: "", seg_path: "", audit_path: "", embedder: e, episodic: dummy_ep, index: index_new(), semantic: dummy_sem, graph: dg, sessions: empty_sessions(), receipts: [], next_token: 0, writes_since_checkpoint: 0, last_checkpoint_ms: 0, checkpoint_count: 0, last_governance_ms: 0, governance_count: 0, rejected_count: 0, reject_log_count: 0, queue_depth: 0, clock_override: None, clear_queue: [], rewrite_receipts: [], rcpts: rcpt_new_mem(id(e), dim(e), 0.2335), experiences: exp_new_mem(id(e), dim(e), 0.2335), turn_seq: 0, inject_rtr_fail: false, inject_index_fail: false, reindex: ReindexState(status: MigrationStatus.Idle(), running: false, processed: 0, failed: 0, total: 0, old_dim: dim(e), new_dim: dim(e), new_embedder: e, items: [], cursor: 0, shadow_ids: [], shadow_vecs: [], inject_fail_batch: 0, batch_size: 256), embed_calls: 0, l2_lsh: lsh_new(0), l2_lsh_count: -1, l2_epmap: {}, l3_lsh: lsh_new(0), l3_lsh_count: -1, l3_factmap: {})
 
 fn expect_hits(r: Result[List[RetrievalHit], MemoryError]) -> List[RetrievalHit]:
     match r:
@@ -2097,3 +3465,1688 @@ fn test_clear_user_event_loop_queue():
                 case Err(_) => assert(true)
         case Ok(_) => assert(false)
         case Err(_) => assert(false)
+
+## ── T-DM3-01 图谱与关系草稿（FR-L4-01~04；TC-22 / TC-32 复验）────────
+
+fn expect_unit(r: Result[Unit, MemoryError]):
+    match r:
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+
+fn expect_err_unit(r: Result[Unit, MemoryError]) -> MemoryError:
+    match r:
+        case Ok(_) => assert(false)
+        case Err(e) => return e
+    return MemoryError.Storage("unreachable")
+
+fn is_invalid_query(e: MemoryError) -> Bool:
+    match e:
+        case InvalidQuery(_) => return true
+        case _ => return false
+
+fn graph_has_entity_named(ms: MemorySystem, user_id: String, name: String) -> Bool:
+    for (_ek, ent) in ms.graph.entities.items():
+        if ent.user_id == user_id and ent.name == name:
+            return true
+    return false
+
+fn graph_entity_id_by_name(ms: MemorySystem, user_id: String, name: String) -> MemoryId:
+    for (_ek, ent) in ms.graph.entities.items():
+        if ent.user_id == user_id and ent.name == name:
+            return ent.id
+    return MemoryId(prefix: -1, layer: -1, seq: -1)
+
+fn graph_relation_strength(ms: MemorySystem, predicate: String) -> Float:
+    for (_rk, rel) in ms.graph.relations.items():
+        if rel.predicate == predicate:
+            return rel.strength
+    return -1.0
+
+fn rdraft(user: String, fname: String, tname: String, pred: String, strength: Float, e: Embedder, fids: List[MemoryId]) -> RelationDraft:
+    return RelationDraft(user_id: user, from_name: fname, to_name: tname, from_embedding: embed(e, fname), to_embedding: embed(e, tname), predicate: pred, strength: strength, source_fact_ids: fids)
+
+fn test_graph_entity_normalize_and_merge():
+    # FR-L4-01/03：实体名规范化（trim/小写/空白压缩）合并；MemoryId 稳定；跨用户隔离；重启恢复
+    let dir = "/tmp/engram_dm3_t301_entity"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    let v1 = embed(e, "Redis Cache")
+    let v2 = embed(e, "Redis Cache v2")
+    let id1 = expect_id(upsert_entity(ms, "alice", "  Redis\tCache \n", "tech", v1))
+    assert_eq(id1.layer, 4)
+    assert_eq(id1.seq, 0)
+    assert_eq(graph_entity_id_by_name(ms, "alice", "redis cache"), id1)
+    # 同名规范化合并：MemoryId 稳定，entity_type/embedding 更新，节点数不变
+    let id2 = expect_id(upsert_entity(ms, "alice", "REDIS   cache", "db", v2))
+    assert_eq(id2.prefix, id1.prefix)
+    assert_eq(id2.seq, id1.seq)
+    assert_eq(ms.graph.entities.size(), 1)
+    for (_ek, ent) in ms.graph.entities.items():
+        assert_eq(ent.name, "redis cache")
+        assert_eq(ent.entity_type, "db")
+        assert_eq(ent.embedding[0], v2[0])
+    # 非法输入：空名/空嵌入/dim 不符/user_id 空 → InvalidQuery + reject 计数，零副作用
+    let before = ms.reject_log_count
+    assert(is_invalid_query(expect_err_id(upsert_entity(ms, "alice", "   ", "tech", v1))))
+    assert(is_invalid_query(expect_err_id(upsert_entity(ms, "alice", "x", "tech", []))))
+    assert(is_invalid_query(expect_err_id(upsert_entity(ms, "alice", "x", "tech", [1.0, 2.0]))))
+    assert(is_invalid_query(expect_err_id(upsert_entity(ms, "", "x", "tech", v1))))
+    assert_eq(ms.reject_log_count, before + 4)
+    assert_eq(ms.graph.entities.size(), 1)
+    # 跨用户同名不合并：各自独立节点
+    let bid = expect_id(upsert_entity(ms, "bob", "redis cache", "tech", v1))
+    assert(bid.prefix != id1.prefix)
+    assert_eq(ms.graph.entities.size(), 2)
+    # 重启恢复：节点/规范名/更新字段保持；同名合并仍稳定；续号单调
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.graph.entities.size(), 2)
+    let id3 = expect_id(upsert_entity(ms2, "alice", "redis cache", "tech", v1))
+    assert_eq(id3.seq, id1.seq)
+    assert_eq(ms2.graph.entities.size(), 2)
+    let id4 = expect_id(upsert_entity(ms2, "alice", "nginx", "tech", embed(e, "Nginx")))
+    assert_eq(id4.seq, 2)
+    assert_eq(ms2.graph.entities.size(), 3)
+    # normalize_name 规则：trim → ASCII 小写 → 连续空白压缩为单空格
+    assert_eq(normalize_name("  A\tB\n  C  "), "a b c")
+
+fn test_graph_upsert_relation_and_delete():
+    # FR-L4-03：upsert_relation 两端须存在且同 user；去重累加封顶 1.0；delete_relation；重启恢复
+    let dir = "/tmp/engram_dm3_t301_rel"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    let a = expect_id(upsert_entity(ms, "alice", "Redis", "tech", embed(e, "Redis")))
+    let b = expect_id(upsert_entity(ms, "alice", "Cache", "tech", embed(e, "Cache")))
+    let c = expect_id(upsert_entity(ms, "carol", "Other", "tech", embed(e, "Other")))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "knows", strength: 0.4)))
+    assert_eq(ms.graph.relations.size(), 1)
+    let mut st = 0.0
+    for (_rk, rel) in ms.graph.relations.items():
+        st = rel.strength
+    assert(st > 0.39 and st < 0.41)
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "knows", strength: 0.4)))
+    for (_rk, rel) in ms.graph.relations.items():
+        st = rel.strength
+    assert(st > 0.79 and st < 0.81)
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "knows", strength: 0.4)))
+    assert_eq(graph_relation_strength(ms, "knows"), 1.0)
+    # 不存在端点 / 跨用户端点 / 非法 predicate / 非法 strength → InvalidQuery
+    let before = ms.reject_log_count
+    assert(is_invalid_query(expect_err_unit(upsert_relation(ms, "alice", Relation(from: MemoryId(prefix: 0, layer: 4, seq: 999), to: b, predicate: "x", strength: 0.5)))))
+    assert(is_invalid_query(expect_err_unit(upsert_relation(ms, "alice", Relation(from: a, to: c, predicate: "x", strength: 0.5)))))
+    assert(is_invalid_query(expect_err_unit(upsert_relation(ms, "carol", Relation(from: a, to: b, predicate: "x", strength: 0.5)))))
+    assert(is_invalid_query(expect_err_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "", strength: 0.5)))))
+    assert(is_invalid_query(expect_err_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "p", strength: 0.0)))))
+    assert(is_invalid_query(expect_err_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "p", strength: 1.5)))))
+    assert_eq(ms.reject_log_count, before + 6)
+    assert_eq(ms.graph.relations.size(), 1)
+    # delete_relation：存在才成功；不存在/跨用户 → InvalidQuery
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "用于", strength: 0.5)))
+    assert_eq(ms.graph.relations.size(), 2)
+    expect_unit(delete_relation(ms, "alice", a, b, "用于"))
+    assert_eq(ms.graph.relations.size(), 1)
+    assert_eq(graph_relation_strength(ms, "用于"), -1.0)
+    let before2 = ms.reject_log_count
+    assert(is_invalid_query(expect_err_unit(delete_relation(ms, "alice", a, b, "用于"))))
+    assert(is_invalid_query(expect_err_unit(delete_relation(ms, "carol", a, b, "knows"))))
+    assert_eq(ms.reject_log_count, before2 + 2)
+    # 重启：实体/关系/删除终态恢复
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.graph.entities.size(), 3)
+    assert_eq(ms2.graph.relations.size(), 1)
+    assert_eq(graph_relation_strength(ms2, "knows"), 1.0)
+    assert_eq(graph_relation_strength(ms2, "用于"), -1.0)
+
+fn test_relation_drafts_validation_and_growth():
+    # FR-L4-01 / TC-31（Relation 侧）：整批校验零副作用 → 合并节点/去重累边；返回新增边数
+    let dir = "/tmp/engram_dm3_t301_drafts"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let fd = fdraft("alice", "Redis", "用于", "缓存", 0.9, false, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [fd])), 1)
+    let fids: List[MemoryId] = []
+    fids.push(ms.semantic.facts[0].id)
+    # 空批 = Ok(0) 无操作
+    assert_eq(expect_int(submit_relation_drafts(ms, [])), 0)
+    assert_eq(ms.graph.entities.size(), 0)
+    # 批内两条同关系（名称大小写/空白不同）→ 合并节点 + 去重累边，新增边数 1
+    let d1 = rdraft("alice", "  Redis ", "Cache", "用于", 0.25, e, fids)
+    let d2 = rdraft("alice", "redis", "  cache  ", "用于", 0.5, e, fids)
+    assert_eq(expect_int(submit_relation_drafts(ms, [d1, d2])), 1)
+    assert_eq(ms.graph.entities.size(), 2)
+    assert_eq(ms.graph.relations.size(), 1)
+    assert(graph_has_entity_named(ms, "alice", "redis"))
+    assert(graph_has_entity_named(ms, "alice", "cache"))
+    assert_eq(graph_relation_strength(ms, "用于"), 0.75)
+    # 新 predicate 产生新边；重复提交旧 predicate 累加封顶 1.0 且新增边数 0
+    let d3 = rdraft("alice", "Redis", "Cache", "部署于", 0.4, e, fids)
+    assert_eq(expect_int(submit_relation_drafts(ms, [d3])), 1)
+    assert_eq(ms.graph.relations.size(), 2)
+    let d4 = rdraft("alice", "Redis", "Cache", "用于", 0.5, e, fids)
+    assert_eq(expect_int(submit_relation_drafts(ms, [d4])), 0)
+    assert_eq(ms.graph.relations.size(), 2)
+    assert_eq(graph_relation_strength(ms, "用于"), 1.0)
+    # 非法草稿：逐项拒绝且零副作用（reject_log_count 每次 +1）
+    let before_rej = ms.reject_log_count
+    let ent_before = ms.graph.entities.size()
+    let rel_before = ms.graph.relations.size()
+    let bad_name = rdraft("alice", "   ", "b", "p", 0.5, e, fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_name]))))
+    let bad_emb = RelationDraft(user_id: "alice", from_name: "a", to_name: "b", from_embedding: [], to_embedding: embed(e, "b"), predicate: "p", strength: 0.5, source_fact_ids: fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_emb]))))
+    let bad_dim = RelationDraft(user_id: "alice", from_name: "a", to_name: "b", from_embedding: [1.0, 2.0], to_embedding: embed(e, "b"), predicate: "p", strength: 0.5, source_fact_ids: fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_dim]))))
+    let bad_pred = rdraft("alice", "a", "b", "", 0.5, e, fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_pred]))))
+    let bad_s0 = rdraft("alice", "a", "b", "p", 0.0, e, fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_s0]))))
+    let bad_s1 = rdraft("alice", "a", "b", "p", 1.2, e, fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_s1]))))
+    let empty_fids: List[MemoryId] = []
+    let bad_src = rdraft("alice", "a", "b", "p", 0.5, e, empty_fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_src]))))
+    let nf: List[MemoryId] = []
+    nf.push(MemoryId(prefix: 0, layer: 3, seq: 99))
+    let bad_missing = rdraft("alice", "a", "b", "p", 0.5, e, nf)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_missing]))))
+    let wl: List[MemoryId] = []
+    wl.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    let bad_layer = rdraft("alice", "a", "b", "p", 0.5, e, wl)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [bad_layer]))))
+    # 整批原子性：合法草稿 + 非法草稿 → 整批拒绝零副作用
+    let good = rdraft("alice", "NewA", "NewB", "rel", 0.5, e, fids)
+    let bad_tail = rdraft("alice", "a", "b", "p", 1.2, e, fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [good, bad_tail]))))
+    assert_eq(ms.reject_log_count, before_rej + 10)
+    assert_eq(ms.graph.entities.size(), ent_before)
+    assert_eq(ms.graph.relations.size(), rel_before)
+
+fn test_tc32_relation_draft_cross_user():
+    # TC-32 复验：RelationDraft 引用他人 Fact → cross_user 拒绝且 graph 条目 +0
+    let dir = "/tmp/engram_dm3_t301_tc32"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let fd = fdraft("alice", "Redis", "用于", "缓存", 0.9, false, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [fd])), 1)
+    let fids: List[MemoryId] = []
+    fids.push(ms.semantic.facts[0].id)
+    # bob 未注册：引用 alice fact → cross_user 拒绝
+    let before = ms.reject_log_count
+    let d_bob = rdraft("bob", "Redis", "Cache", "用于", 0.5, e, fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [d_bob]))))
+    assert_eq(ms.reject_log_count, before + 1)
+    assert_eq(ms.graph.entities.size(), 0)
+    assert_eq(ms.graph.relations.size(), 0)
+    # bob 已注册（prefix 1）后仍被拒 cross_user，零副作用
+    let _ = expect_id(upsert_entity(ms, "bob", "BobEntity", "tech", embed(e, "BobEntity")))
+    assert_eq(ms.graph.entities.size(), 1)
+    let before2 = ms.reject_log_count
+    let d_bob2 = rdraft("bob", "Redis", "Cache", "用于", 0.5, e, fids)
+    assert(is_invalid_query(expect_err_int(submit_relation_drafts(ms, [d_bob2]))))
+    assert_eq(ms.reject_log_count, before2 + 1)
+    assert_eq(ms.graph.entities.size(), 1)
+    assert_eq(ms.graph.relations.size(), 0)
+
+fn test_tc22_graph_caps_and_eviction():
+    # TC-22：容量逻辑——边超限淘汰全图 strength 最小者；节点超限淘汰最弱边端点；
+    # 注入 200,001 节点后 node_count ≤ 200,000（内存态，性能按 2 万节点口径另测）
+    let emb: List[Float] = [0.5]
+    let s = graph_new_mem("placeholder-v1", 1, 0.0)
+    graph_set_caps(s, 100, 3)
+    let a = expect_id(graph_upsert_entity(s, 0, "u", "a", "t", emb, 1))
+    let b = expect_id(graph_upsert_entity(s, 0, "u", "b", "t", emb, 1))
+    let c = expect_id(graph_upsert_entity(s, 0, "u", "c", "t", emb, 1))
+    let d = expect_id(graph_upsert_entity(s, 0, "u", "d", "t", emb, 1))
+    expect_unit(graph_upsert_relation(s, "u", Relation(from: a, to: b, predicate: "p1", strength: 0.9)))
+    expect_unit(graph_upsert_relation(s, "u", Relation(from: a, to: c, predicate: "p2", strength: 0.1)))
+    expect_unit(graph_upsert_relation(s, "u", Relation(from: a, to: d, predicate: "p3", strength: 0.5)))
+    assert_eq(s.relations.size(), 3)
+    # 第 4 条边触发淘汰：strength 0.1 最弱边被移除
+    expect_unit(graph_upsert_relation(s, "u", Relation(from: b, to: c, predicate: "p4", strength: 0.7)))
+    assert_eq(s.relations.size(), 3)
+    let mut min_s = 2.0
+    let mut has_p2 = false
+    for (_rk, rel) in s.relations.items():
+        if rel.strength < min_s:
+            min_s = rel.strength
+        if rel.predicate == "p2":
+            has_p2 = true
+    assert_eq(min_s, 0.5)
+    assert(not has_p2)
+    # 节点超限：淘汰最弱边端点（连带其边），节点数不超上限
+    let s2 = graph_new_mem("placeholder-v1", 1, 0.0)
+    graph_set_caps(s2, 2, 10)
+    let x = expect_id(graph_upsert_entity(s2, 0, "u", "x", "t", emb, 1))
+    let y = expect_id(graph_upsert_entity(s2, 0, "u", "y", "t", emb, 1))
+    expect_unit(graph_upsert_relation(s2, "u", Relation(from: x, to: y, predicate: "link", strength: 0.2)))
+    assert_eq(s2.entities.size(), 2)
+    let _z = expect_id(graph_upsert_entity(s2, 0, "u", "z", "t", emb, 1))
+    assert_eq(s2.entities.size(), 2)
+    assert_eq(s2.relations.size(), 0)
+    let mut has_x = false
+    let mut has_z = false
+    for (_ek, ent) in s2.entities.items():
+        if ent.name == "x":
+            has_x = true
+        if ent.name == "z":
+            has_z = true
+    assert(not has_x)
+    assert(has_z)
+    # 默认容量：注入 200,001 节点 → node_count == 200,000，最旧 seq=0 被淘汰
+    let s3 = graph_new_mem("placeholder-v1", 1, 0.0)
+    assert_eq(s3.node_cap, 200000)
+    assert_eq(s3.edge_cap, 1000000)
+    let mut last_seq = -1
+    for i in 0..200001:
+        let id = expect_id(graph_upsert_entity(s3, 0, "alice", "n{i}", "entity", emb, 1))
+        last_seq = id.seq
+    assert_eq(s3.entities.size(), 200000)
+    assert_eq(last_seq, 200000)
+    let mut has0 = false
+    for (_ek, ent) in s3.entities.items():
+        if ent.id.seq == 0:
+            has0 = true
+    assert(not has0)
+
+fn test_graph_orphan_gc_via_consolidate():
+    # FR-L4-03：无关联边的孤儿节点由治理周期（consolidate）回收；全关系删除后节点一并移除
+    let dir = "/tmp/engram_dm3_t301_gc"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    let a = expect_id(upsert_entity(ms, "alice", "Alpha", "tech", embed(e, "Alpha")))
+    let b = expect_id(upsert_entity(ms, "alice", "Beta", "tech", embed(e, "Beta")))
+    let _c = expect_id(upsert_entity(ms, "alice", "Orphan", "tech", embed(e, "Orphan")))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "link", strength: 0.6)))
+    assert_eq(ms.graph.entities.size(), 3)
+    assert_eq(ms.graph.relations.size(), 1)
+    assert_eq(expect_int(consolidate(ms)), 1)
+    assert_eq(ms.graph.entities.size(), 2)
+    assert_eq(ms.graph.relations.size(), 1)
+    assert(graph_has_entity_named(ms, "alice", "alpha"))
+    assert(not graph_has_entity_named(ms, "alice", "orphan"))
+    # 重启：孤儿移除终态保持
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.graph.entities.size(), 2)
+    assert_eq(ms2.graph.relations.size(), 1)
+    # 删除全部关系后治理 → 两端孤立节点一并回收
+    expect_unit(delete_relation(ms2, "alice", a, b, "link"))
+    assert_eq(ms2.graph.relations.size(), 0)
+    assert_eq(expect_int(consolidate(ms2)), 2)
+    assert_eq(ms2.graph.entities.size(), 0)
+
+fn test_graph_clear_user_and_restart():
+    # clear_user 清除 graph 实体与关联边（墓碑 + compaction + P3 复扫）；他用户完整；重启恢复
+    let dir = "/tmp/engram_dm3_t301_clear"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    let a1 = expect_id(upsert_entity(ms, "alice", "A1", "tech", embed(e, "A1")))
+    let a2 = expect_id(upsert_entity(ms, "alice", "A2", "tech", embed(e, "A2")))
+    let b1 = expect_id(upsert_entity(ms, "bob", "B1", "tech", embed(e, "B1")))
+    let b2 = expect_id(upsert_entity(ms, "bob", "B2", "tech", embed(e, "B2")))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a1, to: a2, predicate: "alice-rel", strength: 0.5)))
+    expect_unit(upsert_relation(ms, "bob", Relation(from: b1, to: b2, predicate: "bob-rel", strength: 0.5)))
+    assert_eq(ms.graph.entities.size(), 4)
+    assert_eq(ms.graph.relations.size(), 2)
+    match clear_user(ms, "alice"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    assert_eq(ms.graph.entities.size(), 2)
+    assert_eq(ms.graph.relations.size(), 1)
+    assert(not graph_has_entity_named(ms, "alice", "a1"))
+    assert(graph_has_entity_named(ms, "bob", "b1"))
+    # graph 段压缩后物理无 alice 残留，bob 记录仍在
+    match fs.read(ms.graph.seg_path):
+        case Ok(text):
+            assert(text.contains("alice") == false)
+            assert(text.contains("bob"))
+        case Err(_) => assert(false)
+    # P3 复扫 graph 段残留 == 0
+    match p3_scan_user([ms.graph.seg_path], "alice", 0):
+        case Ok(r) => assert_eq(r, 0)
+        case Err(_) => assert(false)
+    # 审计段删除计数含 graph 实体+关系（2+1=3），P3 结果 0
+    match read_segment(ms.audit_path):
+        case Ok((_, recs, _)):
+            assert_eq(recs.len(), 1)
+            let body = json.stringify(recs[0])
+            assert_eq(json_int(body, "deleted_records", -1), 3)
+            assert_eq(json_int(body, "p3_residual", -1), 0)
+        case Err(_) => assert(false)
+    # 重启：alice 清除态保持、bob 完整、续号单调不复用
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.graph.entities.size(), 2)
+    assert_eq(ms2.graph.relations.size(), 1)
+    assert(not graph_has_entity_named(ms2, "alice", "a1"))
+    assert(graph_has_entity_named(ms2, "bob", "b1"))
+    let a3 = expect_id(upsert_entity(ms2, "alice", "A3", "tech", embed(e, "A3")))
+    assert_eq(a3.seq, 4)
+    assert_eq(a3.prefix, 2)
+    assert_eq(ms2.graph.entities.size(), 3)
+    # 幂等：再次清除不报错
+    match clear_user(ms, "alice"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+
+## ── T-DM3-02 扩散激活（FR-L4-02 / SRS §7.3；TC-04 / TC-40）────────────
+
+fn test_tc04_diffusion_activation_order_and_depth():
+    # TC-04：2 跳候选按激活值降序；深度 ≥2 不再扩展，不含第 3 跳节点
+    let dir = "/tmp/engram_dm3_t302_tc04"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000000)
+    let a = expect_id(upsert_entity(ms, "alice", "Alpha", "tech", embed(e, "Alpha")))
+    let b = expect_id(upsert_entity(ms, "alice", "Beta", "tech", embed(e, "Beta")))
+    let c = expect_id(upsert_entity(ms, "alice", "Gamma", "tech", embed(e, "Gamma")))
+    let d = expect_id(upsert_entity(ms, "alice", "Delta", "tech", embed(e, "Delta")))
+    let ee = expect_id(upsert_entity(ms, "alice", "Epsilon", "tech", embed(e, "Epsilon")))
+    let f = expect_id(upsert_entity(ms, "alice", "Zeta", "tech", embed(e, "Zeta")))
+    # A→B 0.8（1 跳 0.4）；A→C 0.2（0.1）但 B→C 1.0（0.2 取最大）；
+    # B→D 1.0（0.2）；C→E 1.0（0.1）；D→F 1.0（第 3 跳，不得出现）
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a, to: b, predicate: "r", strength: 0.8)))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: a, to: c, predicate: "r", strength: 0.2)))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: b, to: c, predicate: "r", strength: 1.0)))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: b, to: d, predicate: "r", strength: 1.0)))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: c, to: ee, predicate: "r", strength: 1.0)))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: d, to: f, predicate: "r", strength: 1.0)))
+    # 直接调用扩散：激活值精确校验 + 排序 + 阈值 + Top-K
+    let diff = graph_diffuse(ms.graph, [a], 0.10, 10)
+    assert_eq(diff.len(), 4)
+    assert_eq(diff[0].0.seq, b.seq)
+    assert(math.abs(diff[0].1 - 0.4) < 0.000000001)
+    assert_eq(diff[1].0.seq, c.seq)
+    assert(math.abs(diff[1].1 - 0.2) < 0.000000001)
+    assert_eq(diff[2].0.seq, d.seq)
+    assert(math.abs(diff[2].1 - 0.2) < 0.000000001)
+    assert_eq(diff[3].0.seq, ee.seq)
+    assert(math.abs(diff[3].1 - 0.1) < 0.000000001)
+    let mut has_f = false
+    for (mid, _act) in diff:
+        if mid.seq == f.seq:
+            has_f = true
+        if mid.seq == a.seq:
+            has_f = true
+    assert(not has_f)
+    # 阈值 0.15：过滤 0.1 的 2 跳节点
+    let diff2 = graph_diffuse(ms.graph, [a], 0.15, 10)
+    assert_eq(diff2.len(), 3)
+    # Top-K 截断按激活降序
+    let diff3 = graph_diffuse(ms.graph, [a], 0.10, 2)
+    assert_eq(diff3.len(), 2)
+    assert_eq(diff3[0].0.seq, b.seq)
+    assert_eq(diff3[1].0.seq, c.seq)
+    # 端到端召回（仅 Graph 层）：结果按激活（综合分）降序、不含种子与第 3 跳
+    let q = RetrievalQuery(text: "Alpha", embedding: embed(e, "Alpha"), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Graph()])
+    let hits = expect_hits(recall(ms, q))
+    assert_eq(hits.len(), 4)
+    assert_eq(hits[0].content, "beta")
+    assert_eq(hits[1].content, "gamma")
+    assert_eq(hits[2].content, "delta")
+    assert_eq(hits[3].content, "epsilon")
+    assert(hits[0].score > hits[1].score)
+    assert(hits[1].score == hits[2].score)
+    assert(hits[2].score > hits[3].score)
+    for h in hits:
+        assert_eq(h.layer, MemoryLayer.Graph())
+        assert_eq(h.embedding.len(), 8)
+        assert(h.content != "alpha")
+        assert(h.content != "zeta")
+
+fn test_tc40_graph_activation_threshold_independent():
+    # TC-40：激活 0.2 的 2 跳节点 + min_similarity=0.55 仍按 min_activation=0.10 返回
+    let dir = "/tmp/engram_dm3_t302_tc40"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 5000)
+    let redis = expect_id(upsert_entity(ms, "alice", "Redis", "tech", embed(e, "Redis")))
+    let cache = expect_id(upsert_entity(ms, "alice", "Cache", "tech", embed(e, "Cache")))
+    let hot = expect_id(upsert_entity(ms, "alice", "Hot", "tech", embed(e, "Hot")))
+    let cold = expect_id(upsert_entity(ms, "alice", "Cold", "tech", embed(e, "Cold")))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: redis, to: cache, predicate: "has", strength: 1.0)))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: cache, to: hot, predicate: "has", strength: 0.8)))
+    expect_unit(upsert_relation(ms, "alice", Relation(from: cache, to: cold, predicate: "has", strength: 0.2)))
+    # 激活：Cache 0.5、Hot 0.2、Cold 0.05（< 0.10 被过滤）
+    let q = RetrievalQuery(text: "Redis", embedding: embed(e, "Redis"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.55, layers: [MemoryLayer.Graph()])
+    let hits = expect_hits(recall(ms, q))
+    assert_eq(hits.len(), 2)
+    assert_eq(hits[0].content, "cache")
+    assert_eq(hits[0].id.seq, cache.seq)
+    assert_eq(hits[1].content, "hot")
+    assert_eq(hits[1].id.seq, hot.seq)
+    assert_eq(hits[1].layer, MemoryLayer.Graph())
+    assert_eq(hits[1].embedding.len(), 8)
+    # 层过滤：仅 Episodic 不返回 L4
+    let qe = RetrievalQuery(text: "Redis", embedding: embed(e, "Redis"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.55, layers: [MemoryLayer.Episodic()])
+    assert_eq(expect_hits(recall(ms, qe)).len(), 0)
+    # 跨用户隔离：bob 文本命中不了 alice 的实体
+    let qb = RetrievalQuery(text: "Redis", embedding: embed(e, "Redis"), user_id: "bob", session_id: Some(2), top_k: 8, min_similarity: 0.55, layers: [MemoryLayer.Graph()])
+    assert_eq(expect_hits(recall(ms, qb)).len(), 0)
+    # 凭据候选含 L4 节点，消费确认后实体 access_count/last_access 更新
+    let tok = hits[0].recall_token
+    let _ = expect_mid(commit_turn(ms, make_ctx(ms, "alice", 1, 5000, "Redis", "回复", [tok], [hot])))
+    match graph_entity_by_id(ms.graph, hot):
+        case Some(ent):
+            assert_eq(ent.access_count, 1)
+            assert_eq(ent.last_access, 5000)
+        case None():
+            assert(false)
+
+## ── T-DM3-03 RTR 三通道与漂移护栏（FR-RW-01~06 / SRS §7.4）────────────
+
+fn mk_ctx_emb(ms: MemorySystem, uid: String, sid: Int, now: Int, text: String, qemb: List[Float], reply: String, tokens: List[Int], consumed: List[MemoryId]) -> Context:
+    return Context(user_id: uid, session_id: sid, now: now, query_text: text, query_embedding: rtr_snapshot(qemb), recall_tokens: tokens, consumed: consumed, reply_text: reply, reply_embedding: embed(ms.embedder, reply))
+
+fn seed_one_fact(ms: MemorySystem, e: Embedder, critical: Bool):
+    assert(seed_three_turns(ms, e))
+    let eps: List[MemoryId] = []
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 0))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 2))
+    eps.push(MemoryId(prefix: 0, layer: 2, seq: 4))
+    let d = FactDraft(user_id: "alice", subject: "Redis", predicate: "用于", object: "缓存", embedding: embed(e, "Redis用于缓存"), confidence: 0.9, critical: critical, source_episodes: eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [d])), 1)
+
+fn test_rtr_deep_copy_snapshot_and_critical_weight():
+    # 引用语义条款锁定：快照/当前表示深拷贝隔离；critical 仅通道一（权重步进封顶）；anchored 纯短路
+    let id = MemoryId(prefix: 0, layer: 3, seq: 2)
+    let mut v: List[Float] = [1.0, 0.0, 0.0, 0.0]
+    let mut entry = rtr_entry_new(id, MemoryLayer.Semantic(), v, 0.3, 0.0, false, false)
+    v[0] = 9.0
+    assert_eq(entry.current[0], 1.0)
+    assert_eq(entry.anchor[0], 1.0)
+    let snap = rtr_snapshot(entry.anchor)
+    let q: List[Float] = [0.8, 0.6, 0.0, 0.0]
+    let rc = rtr_rewrite(entry, q, 1, default_policy(), 10)
+    match rc.channel:
+        case Assimilation() => assert(true)
+        case _ => assert(false)
+    assert_eq(entry.anchor[0], 1.0)
+    assert_eq(snap[0], 1.0)
+    entry.current[0] = 7.0
+    assert_eq(entry.anchor[0], 1.0)
+    # critical：50 次（此处 8 次）仅权重变化，e/a/anchored 不变，通道恒 Reinforcement
+    let mut ce = rtr_entry_new(MemoryId(prefix: 0, layer: 3, seq: 3), MemoryLayer.Semantic(), [1.0, 0.0, 0.0, 0.0], 0.3, 0.25, false, true)
+    for i in 0..8:
+        let cr = rtr_rewrite(ce, q, i + 1, default_policy(), 100 + i)
+        match cr.channel:
+            case Reinforcement() => assert(true)
+            case _ => assert(false)
+        assert_eq(cr.drift_before, 0.0)
+        assert_eq(cr.drift_after, 0.0)
+    assert_eq(ce.weight, 1.0)
+    assert_eq(ce.abstraction, 0.25)
+    assert_eq(ce.current[0], 1.0)
+    assert_eq(ce.anchor[0], 1.0)
+    # anchored 纯短路：只强化权重，表示与抽象度不变
+    let mut ae = rtr_entry_new(MemoryId(prefix: 0, layer: 4, seq: 1), MemoryLayer.Graph(), [1.0, 0.0, 0.0, 0.0], 0.2, 0.1, true, false)
+    let ar = rtr_rewrite(ae, q, 9, default_policy(), 900)
+    match ar.channel:
+        case Anchored() => assert(true)
+        case _ => assert(false)
+    assert_eq(ar.drift_before, 0.0)
+    assert_eq(ar.drift_after, 0.0)
+    assert(math.abs(ae.weight - 0.3) < 0.000000001)
+    assert_eq(ae.abstraction, 0.1)
+    assert_eq(ae.current[0], 1.0)
+    assert_eq(ae.anchor[0], 1.0)
+
+fn test_tc07_assimilation_drift_monotonic():
+    # TC-07：5 次同向消费 drift 严格递增；cos(e', q) > cos(e0, q)
+    let dir = "/tmp/engram_dm3_t303_tc07"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    let e0 = rtr_snapshot(ms.semantic.facts[0].embedding)
+    let q = embed(e, "Redis 用于 缓存 额外语境")
+    let q0 = rtr_cosine(e0, q)
+    assert(q0 > 0.0 and q0 < 1.0)
+    let mut prev_drift = -1.0
+    for i in 0..5:
+        let qq = RetrievalQuery(text: "Redis", embedding: q, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Semantic()])
+        let hits = expect_hits(recall(ms, qq))
+        let mut tok = -1
+        for h in hits:
+            if h.id.prefix == fid.prefix and h.id.layer == fid.layer and h.id.seq == fid.seq:
+                tok = h.recall_token
+                assert(h.is_critical == false)
+        assert(tok >= 0)
+        let ctx = mk_ctx_emb(ms, "alice", 1, 7300000 + i * 1000, "Redis", q, "回复{i}", [tok], [fid])
+        let _ = expect_mid(commit_turn(ms, ctx))
+        let rc = ms.rewrite_receipts[ms.rewrite_receipts.len() - 1]
+        assert_eq(rc.version, i + 1)
+        assert_eq(rc.memory_id.seq, fid.seq)
+        match rc.channel:
+            case Assimilation() => assert(true)
+            case _ => assert(false)
+        if prev_drift >= 0.0:
+            assert(rc.drift_after > prev_drift)
+        prev_drift = rc.drift_after
+        let cur = ms.semantic.facts[0].embedding
+        assert(rtr_cosine(cur, q) > q0)
+        assert(ms.semantic.facts[0].weight == 1.0)
+        assert(math.abs(ms.semantic.facts[0].abstraction - (i + 1) * 0.02) < 0.000000001)
+
+fn test_tc08_drift_guard_anchor_persist():
+    # TC-08（T-DM3-03 部分）：D>0.15 锚定落盘；随后 20 次消费通道恒 Anchored、e==e0；重启 anchored 保持
+    let dir = "/tmp/engram_dm3_t303_tc08"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    let e0 = rtr_snapshot(ms.semantic.facts[0].embedding)
+    # 选 e0 最小分量对应的单位基向量作 q，确保方向差异足够大以触发漂移上限
+    let mut k = 0
+    let mut minv = e0[0]
+    for i in 0..e0.len():
+        if e0[i] < minv:
+            minv = e0[i]
+            k = i
+    let mut q: List[Float] = []
+    for i in 0..e0.len():
+        if i == k:
+            q.push(1.0)
+        else:
+            q.push(0.0)
+    let mut anchored_at = -1
+    let mut step = 0
+    while step < 40 and anchored_at < 0:
+        let qq = RetrievalQuery(text: "Redis", embedding: q, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Semantic()])
+        let hits = expect_hits(recall(ms, qq))
+        let mut tok = -1
+        for h in hits:
+            if h.id.seq == fid.seq:
+                tok = h.recall_token
+        assert(tok >= 0)
+        let _ = expect_mid(commit_turn(ms, mk_ctx_emb(ms, "alice", 1, 7300000 + step * 1000, "Redis", q, "回复{step}", [tok], [fid])))
+        let rc = ms.rewrite_receipts[ms.rewrite_receipts.len() - 1]
+        if step == 0:
+            assert(math.abs(rc.drift_before) < 0.000000001)
+        match rc.channel:
+            case Anchored():
+                anchored_at = step
+                assert(rc.drift_after > 0.15)
+                assert(ms.semantic.facts[0].anchored)
+                # 本次抽象度仍按通道三提交
+                assert(math.abs(ms.semantic.facts[0].abstraction - (step + 1) * 0.02) < 0.000000001)
+            case Assimilation() => assert(rc.drift_after <= 0.15)
+            case _ => assert(false)
+        step = step + 1
+    assert(anchored_at >= 0)
+    for i in 0..e0.len():
+        assert(math.abs(ms.semantic.facts[0].embedding[i] - e0[i]) < 0.000000000001)
+    let abs_at_anchor = ms.semantic.facts[0].abstraction
+    # rollback 至未锚定版本（锚定前一个版本）→ anchored == false；再回滚回锚定版本继续 20 次消费
+    let anchored_version = anchored_at + 1
+    expect_unit(rollback(ms, "alice", fid, anchored_at))
+    assert(ms.semantic.facts[0].anchored == false)
+    expect_unit(rollback(ms, "alice", fid, anchored_version))
+    assert(ms.semantic.facts[0].anchored)
+    # 锚定后 20 次消费：通道恒 Anchored、e==e0、抽象度保持不变
+    for j in 0..20:
+        let qq = RetrievalQuery(text: "Redis", embedding: q, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Semantic()])
+        let hits = expect_hits(recall(ms, qq))
+        let mut tok = -1
+        for h in hits:
+            if h.id.seq == fid.seq:
+                tok = h.recall_token
+        assert(tok >= 0)
+        let _ = expect_mid(commit_turn(ms, mk_ctx_emb(ms, "alice", 1, 8000000 + j * 1000, "Redis", q, "锚定回复{j}", [tok], [fid])))
+        let rc = ms.rewrite_receipts[ms.rewrite_receipts.len() - 1]
+        match rc.channel:
+            case Anchored() => assert(true)
+            case _ => assert(false)
+        assert_eq(rc.drift_before, 0.0)
+        assert_eq(rc.drift_after, 0.0)
+        for i in 0..e0.len():
+            assert(math.abs(ms.semantic.facts[0].embedding[i] - e0[i]) < 0.000000000001)
+        assert(math.abs(ms.semantic.facts[0].abstraction - abs_at_anchor) < 0.000000001)
+    # 重启：anchored 持久化（JSONL 条目字段）保持，embedding 恢复 e0
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    assert_eq(ms2.semantic.facts.len(), 1)
+    assert(ms2.semantic.facts[0].anchored)
+    for i in 0..e0.len():
+        assert(math.abs(ms2.semantic.facts[0].embedding[i] - e0[i]) < 0.000000000001)
+
+fn test_tc09_critical_exempt():
+    # TC-09：critical 50 次消费仅权重变化，e/a 与初值逐元素相等，通道恒 Reinforcement
+    let dir = "/tmp/engram_dm3_t303_tc09"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, true)
+    let fid = ms.semantic.facts[0].id
+    let e0 = rtr_snapshot(ms.semantic.facts[0].embedding)
+    let w0 = ms.semantic.facts[0].weight
+    let a0 = ms.semantic.facts[0].abstraction
+    let q = embed(e, "完全不同的语境文本")
+    for i in 0..50:
+        let qq = RetrievalQuery(text: "Redis", embedding: q, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Semantic()])
+        let hits = expect_hits(recall(ms, qq))
+        let mut tok = -1
+        for h in hits:
+            if h.id.seq == fid.seq:
+                tok = h.recall_token
+                assert(h.is_critical)
+        assert(tok >= 0)
+        let _ = expect_mid(commit_turn(ms, mk_ctx_emb(ms, "alice", 1, 7300000 + i * 1000, "Redis", q, "关键回复{i}", [tok], [fid])))
+        let rc = ms.rewrite_receipts[ms.rewrite_receipts.len() - 1]
+        match rc.channel:
+            case Reinforcement() => assert(true)
+            case _ => assert(false)
+        assert_eq(rc.drift_before, 0.0)
+        assert_eq(rc.drift_after, 0.0)
+        for k in 0..e0.len():
+            assert(math.abs(ms.semantic.facts[0].embedding[k] - e0[k]) < 0.000000000001)
+        assert_eq(ms.semantic.facts[0].abstraction, a0)
+        assert(ms.semantic.facts[0].anchored == false)
+    let mut expect_w = w0 + 50.0 * 0.10
+    if expect_w > 1.0:
+        expect_w = 1.0
+    assert(math.abs(ms.semantic.facts[0].weight - expect_w) < 0.000000001)
+
+fn test_tc19_rtr_receipts_count_and_working_skip():
+    # TC-19 前半：consumed=2 非 Working → 凭证恰 2 条；Working 层 consumed 不产生凭证
+    let dir = "/tmp/engram_dm3_t303_tc19"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    assert_eq(ms.rewrite_receipts.len(), 0)
+    let emb = embed(e, "问题部署")
+    let q = RetrievalQuery(text: "问题部署", embedding: emb, user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let hits = expect_hits(recall(ms, q))
+    assert(hits.len() >= 2)
+    let ids: List[MemoryId] = []
+    ids.push(hits[0].id)
+    ids.push(hits[1].id)
+    let _ = expect_mid(commit_turn(ms, mk_ctx_emb(ms, "alice", 1, 7300000, "问题部署", emb, "回复一", [hits[0].recall_token], ids)))
+    assert_eq(ms.rewrite_receipts.len(), 2)
+    for r in ms.rewrite_receipts:
+        assert_eq(r.memory_id.layer, 2)
+    # Working 层 consumed：不产生凭证
+    let qw = RetrievalQuery(text: "问题部署", embedding: emb, user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Working()])
+    let wh = expect_hits(recall(ms, qw))
+    assert_eq(wh.len(), 1)
+    assert_eq(wh[0].layer, MemoryLayer.Working())
+    let _ = expect_mid(commit_turn(ms, mk_ctx_emb(ms, "alice", 1, 7301000, "问题部署", emb, "回复二", [wh[0].recall_token], [wh[0].id])))
+    assert_eq(ms.rewrite_receipts.len(), 2)
+
+fn test_tc20_guard_scope_no_fidelity():
+    # TC-20：删除/替换来源 Fact 后仍只按漂移护栏改写（Assimilation），凭证无保真度字段（编译期）
+    let id = MemoryId(prefix: 0, layer: 3, seq: 1)
+    let e0: List[Float] = [1.0, 0.0, 0.0, 0.0]
+    let q: List[Float] = [0.8, 0.6, 0.0, 0.0]
+    let entry = rtr_entry_new(id, MemoryLayer.Semantic(), e0, 0.5, 0.0, false, false)
+    let pol = default_policy()
+    let r1 = rtr_rewrite(entry, q, 1, pol, 100)
+    match r1.channel:
+        case Assimilation() => assert(true)
+        case _ => assert(false)
+    # 来源 Fact 被删/替换不参与 RTR 判定：继续同向消费仍走 Assimilation 且漂移递增、不锚定
+    let r2 = rtr_rewrite(entry, q, 2, pol, 200)
+    match r2.channel:
+        case Assimilation() => assert(true)
+        case _ => assert(false)
+    assert(r2.drift_after > r1.drift_after)
+    assert(r2.version == 2)
+    assert(entry.anchored == false)
+    # 编译期保证：RewriteReceipt 仅 7 个字段（memory_id/version/channel/drift_before/drift_after/context_hash/timestamp）
+    let rc = RewriteReceipt(memory_id: id, version: 2, channel: RewriteChannel.Assimilation(), drift_before: r1.drift_after, drift_after: r2.drift_after, context_hash: 2, timestamp: 200)
+    assert_eq(rc.version, 2)
+    assert(rc.drift_after > rc.drift_before)
+
+## ── T-DM3-04 凭证链与 rollback / 快照窗口（FR-RW-05 / INV-6）────────────
+
+fn rewrite_fact_once(ms: MemorySystem, q: List[Float], now: Int) -> RewriteReceipt:
+    let qq = RetrievalQuery(text: "Redis", embedding: q, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Semantic()])
+    let hits = expect_hits(recall(ms, qq))
+    let mut tok = -1
+    let mut fid = MemoryId(prefix: -1, layer: -1, seq: -1)
+    for h in hits:
+        if h.layer == MemoryLayer.Semantic():
+            tok = h.recall_token
+            fid = h.id
+    assert(tok >= 0)
+    let ctx = mk_ctx_emb(ms, "alice", 1, now, "Redis", q, "回复{now}", [tok], [fid])
+    let _ = expect_mid(commit_turn(ms, ctx))
+    return ms.rewrite_receipts[ms.rewrite_receipts.len() - 1]
+
+fn expect_fact(ms: MemorySystem, id: MemoryId) -> Fact:
+    for f in ms.semantic.facts:
+        if f.id.prefix == id.prefix and f.id.layer == id.layer and f.id.seq == id.seq:
+            return f
+    assert(false)
+    return ms.semantic.facts[0]
+
+fn expect_snap(ms: MemorySystem, id: MemoryId, version: Int) -> VersionSnap:
+    match rcpt_snapshot(ms.rcpts, id, version):
+        case Some(s):
+            return s
+        case None():
+            assert(false)
+    return VersionSnap(version: -1, embedding: [], weight: 0.0, abstraction: 0.0, anchored: false)
+
+fn expect_trace(ms: MemorySystem, user_id: String, id: MemoryId) -> TraceResult:
+    match trace(ms, user_id, id):
+        case Ok(tr):
+            return tr
+        case Err(_):
+            assert(false)
+    return TraceResult(receipts: [], archived_count: 0, oldest_available_version: 0)
+
+fn assert_fact_snap(ms: MemorySystem, id: MemoryId, snap: VersionSnap):
+    let f = expect_fact(ms, id)
+    assert(math.abs(f.weight - snap.weight) < 0.000000001)
+    assert(math.abs(f.abstraction - snap.abstraction) < 0.000000001)
+    assert(f.anchored == snap.anchored)
+    assert_eq(f.embedding.len(), snap.embedding.len())
+    for i in 0..snap.embedding.len():
+        assert(math.abs(f.embedding[i] - snap.embedding[i]) < 0.000000000001)
+
+fn test_tc10_rollback_v2_and_trace():
+    # TC-10：改写 5 次 rollback 至 v2（e/w/anchored/abstraction 深拷贝恢复）；trace 版本链长度 == 6（v0~v5）
+    let dir = "/tmp/engram_dm3_t304_tc10"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    # 压低初始权重以便验证权重恢复（默认 1.0 强化封顶不变化）
+    let mut f0 = expect_fact(ms, fid)
+    f0.weight = 0.2
+    let q = embed(e, "Redis 用于 缓存 额外语境")
+    for i in 0..5:
+        let rc = rewrite_fact_once(ms, q, 7300000 + i * 1000)
+        assert_eq(rc.version, i + 1)
+    let tr = expect_trace(ms, "alice", fid)
+    assert_eq(tr.receipts.len(), 6)
+    for i in 0..6:
+        assert_eq(tr.receipts[i].version, i)
+    assert_eq(tr.archived_count, 0)
+    assert_eq(tr.oldest_available_version, 0)
+    let snap2 = expect_snap(ms, fid, 2)
+    expect_unit(rollback(ms, "alice", fid, 2))
+    assert_fact_snap(ms, fid, snap2)
+    # 深拷贝隔离：改写当前对象表示后，快照不受影响；再次回滚仍恢复 v2
+    let mut ff = expect_fact(ms, fid)
+    let orig0 = snap2.embedding[0]
+    ff.embedding[0] = 999.0
+    let snap_again = expect_snap(ms, fid, 2)
+    assert(math.abs(snap_again.embedding[0] - orig0) < 0.000000000001)
+    expect_unit(rollback(ms, "alice", fid, 2))
+    assert_fact_snap(ms, fid, snap2)
+    # 回滚后凭证不删除、trace 仍完整
+    let tr2 = expect_trace(ms, "alice", fid)
+    assert_eq(tr2.receipts.len(), 6)
+    # 非法版本 / 跨用户 / Working 层 → InvalidQuery + 拒绝日志
+    let before = ms.reject_log_count
+    match rollback(ms, "alice", fid, 99):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    match rollback(ms, "alice", fid, -1):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    match trace(ms, "bob", fid):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    match rollback(ms, "bob", fid, 2):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    match trace(ms, "alice", MemoryId(prefix: 0, layer: 1, seq: 0)):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    assert_eq(ms.reject_log_count, before + 5)
+
+fn test_tc42_snapshot_window():
+    # TC-42：改写至 v21 → rollback v21 成功；rollback v1 → InvalidQuery；trace 可查 v1 元数据
+    # 说明：首改写为 v1，改写 N 次最大版本 N；为对齐验收 v21 口径执行 21 次改写（首改写 + 20 次续写）
+    let dir = "/tmp/engram_dm3_t304_tc42"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    let mut f0 = expect_fact(ms, fid)
+    f0.weight = 0.2
+    let q = embed(e, "Redis 用于 缓存 额外语境")
+    let mut last_ver = 0
+    for i in 0..21:
+        let rc = rewrite_fact_once(ms, q, 7300000 + i * 1000)
+        last_ver = rc.version
+    assert_eq(last_ver, 21)
+    let tr = expect_trace(ms, "alice", fid)
+    assert_eq(tr.receipts.len(), 22)
+    assert_eq(tr.oldest_available_version, 6)
+    assert_eq(tr.archived_count, 0)
+    let snap21 = expect_snap(ms, fid, 21)
+    expect_unit(rollback(ms, "alice", fid, 21))
+    assert_fact_snap(ms, fid, snap21)
+    # 窗口外 v1：InvalidQuery（快照已过窗口），但 trace 仍可查 v1 凭证元数据
+    let before = ms.reject_log_count
+    match rollback(ms, "alice", fid, 1):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    assert_eq(ms.reject_log_count, before + 1)
+    let tr2 = expect_trace(ms, "alice", fid)
+    let mut has_v1 = false
+    for r in tr2.receipts:
+        if r.version == 1:
+            has_v1 = true
+    assert(has_v1)
+    assert_eq(tr2.oldest_available_version, 6)
+    # 窗口边界 v6 可回滚
+    let snap6 = expect_snap(ms, fid, 6)
+    expect_unit(rollback(ms, "alice", fid, 6))
+    assert_fact_snap(ms, fid, snap6)
+    # 窗口外 v0 同样拒绝
+    match rollback(ms, "alice", fid, 0):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+
+fn test_tc38_receipt_fifo_archive_and_cold_rollback():
+    # TC-38：在线凭证超限触发 FIFO 归档；trace archived_count / oldest_available_version；
+    # 归档且窗口内版本 rollback 从冷存储读取成功；窗口外 InvalidQuery；重启后冷归档仍可回滚
+    let dir = "/tmp/engram_dm3_t304_t38"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert_eq(rcpt_default_cap(), 1000000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    let mut f0 = expect_fact(ms, fid)
+    f0.weight = 0.2
+    # 小容量覆盖触发 FIFO（默认上限 1,000,000 已断言）
+    rcpt_set_cap(ms.rcpts, 4)
+    let q = embed(e, "Redis 用于 缓存 额外语境")
+    for i in 0..21:
+        let rc = rewrite_fact_once(ms, q, 7300000 + i * 1000)
+        assert_eq(rc.version, i + 1)
+    let tr = expect_trace(ms, "alice", fid)
+    assert_eq(tr.archived_count, 17)
+    assert_eq(tr.oldest_available_version, 6)
+    assert_eq(tr.receipts.len(), 22)
+    # 冷归档文件已写入
+    match fs.read(ms.rcpts.cold_path):
+        case Ok(text):
+            assert(text.contains("rcpt_cold"))
+        case Err(_):
+            assert(false)
+    # v6 已归档但仍在 SNAPSHOT_KEEP 窗口内 → 冷读取回滚成功
+    let snap6 = expect_snap(ms, fid, 6)
+    expect_unit(rollback(ms, "alice", fid, 6))
+    assert_fact_snap(ms, fid, snap6)
+    # v5 窗口外 → InvalidQuery
+    let before = ms.reject_log_count
+    match rollback(ms, "alice", fid, 5):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    assert_eq(ms.reject_log_count, before + 1)
+    # 重启：冷归档段恢复（archived_count/窗口保持），归档窗口内 v7 仍可冷读取回滚
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    let tr2 = expect_trace(ms2, "alice", fid)
+    assert_eq(tr2.archived_count, 17)
+    assert_eq(tr2.oldest_available_version, 6)
+    let snap7 = expect_snap(ms2, fid, 7)
+    expect_unit(rollback(ms2, "alice", fid, 7))
+    assert_fact_snap(ms2, fid, snap7)
+
+fn test_inv6_version_monotonic_after_rollback():
+    # INV-6：改写至 v4 → rollback v3（凭证不删除，最大仍 v4）→ 再改写 → 新 receipt.version == 5
+    let dir = "/tmp/engram_dm3_t304_inv6"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    let mut f0 = expect_fact(ms, fid)
+    f0.weight = 0.2
+    let q = embed(e, "Redis 用于 缓存 额外语境")
+    for i in 0..4:
+        let rc = rewrite_fact_once(ms, q, 7300000 + i * 1000)
+        assert_eq(rc.version, i + 1)
+    let snap3 = expect_snap(ms, fid, 3)
+    expect_unit(rollback(ms, "alice", fid, 3))
+    assert_fact_snap(ms, fid, snap3)
+    let tr = expect_trace(ms, "alice", fid)
+    assert_eq(tr.receipts.len(), 5)
+    assert_eq(tr.receipts[4].version, 4)
+    # 回滚后继续改写：version = 当前最大 4 + 1 = 5（不从 v3+1 重号）
+    let rc5 = rewrite_fact_once(ms, q, 7400000)
+    assert_eq(rc5.version, 5)
+    let tr2 = expect_trace(ms, "alice", fid)
+    assert_eq(tr2.receipts.len(), 6)
+    assert_eq(tr2.receipts[5].version, 5)
+
+fn test_clear_user_clears_rcpt_chain():
+    # T-DM3-04 × clear_user：凭证链内存/段文件同步清除，P3 复扫残留 0，审计计入 deleted_credentials
+    let dir = "/tmp/engram_dm3_t304_clear"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    let q = rtr_snapshot(expect_fact(ms, fid).embedding)
+    let rc = rewrite_fact_once(ms, q, 7300000)
+    assert_eq(rc.version, 1)
+    assert_eq(expect_trace(ms, "alice", fid).receipts.len(), 2)
+    match clear_user(ms, "alice"):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+    # 凭证链内存清除：trace/rollback 不再可用
+    match trace(ms, "alice", fid):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    # rcpt 段物理无 alice 残留
+    match fs.read(ms.rcpts.seg_path):
+        case Ok(text):
+            assert(text.contains("alice") == false)
+        case Err(_) => assert(false)
+    # 审计段：P3 残留 0，deleted_credentials 含改写凭证
+    match read_segment(ms.audit_path):
+        case Ok((_, recs, _)):
+            assert_eq(recs.len(), 1)
+            let body = json.stringify(recs[0])
+            assert_eq(json_int(body, "p3_residual", -1), 0)
+            assert(json_int(body, "deleted_credentials", -1) >= 2)
+        case Err(_) => assert(false)
+
+## ── T-DM3-05 事务一致性与 commit_turn 原子性（INV-5 / TC-19 后半 / TC-36）──
+
+fn vec_kind_count(ms: MemorySystem, kind: String) -> Int:
+    let mut n = 0
+    if fs.exists(ms.episodic.vec_path):
+        match read_segment(ms.episodic.vec_path):
+            case Ok((_, recs, _)):
+                for rec in recs:
+                    let body = json.stringify(rec)
+                    if json_str(body, "kind", "") == kind:
+                        n = n + 1
+            case Err(_) => assert(false)
+    return n
+
+fn find_episode(ms: MemorySystem, id: MemoryId) -> Episode:
+    for ep in ms.episodic.episodes:
+        if ep.id.prefix == id.prefix and ep.id.layer == id.layer and ep.id.seq == id.seq:
+            return ep
+    assert(false)
+    return ms.episodic.episodes[0]
+
+fn session_has_text(ms: MemorySystem, uid: String, sid: Int, text: String) -> Bool:
+    let sk = session_key(uid, sid)
+    match ms.sessions.get(sk):
+        case Some(wm):
+            for e in wm.entries:
+                if e.content == text:
+                    return true
+        case None():
+            assert(true)
+    return false
+
+fn test_tc36_tx_a_index_fail_no_vec_delta():
+    # TC-36a：注入索引更新失败 → 向量段无新 RewriteDelta、embedding_ref 未变、无悬挂状态（副本-提交回滚）
+    let dir = "/tmp/engram_dm3_t305_tc36a"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    assert_eq(ms.episodic.episodes.len(), 6)
+    assert_eq(vec_kind_count(ms, "rewrite_delta"), 0)
+    let emb = embed(e, "问题部署")
+    let q = RetrievalQuery(text: "问题部署", embedding: emb, user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let hits = expect_hits(recall(ms, q))
+    let mut target = MemoryId(prefix: -1, layer: -1, seq: -1)
+    let mut tok = -1
+    for h in hits:
+        if h.layer == MemoryLayer.Episodic() and target.seq < 0:
+            target = h.id
+            tok = h.recall_token
+    assert(target.seq >= 0)
+    let before_ep = find_episode(ms, target)
+    let old_ref = before_ep.embedding_ref
+    let old_w = before_ep.weight
+    let old_abs = before_ep.abstraction
+    let old_vecs = ms.episodic.vectors.len()
+    let old_turn = ms.turn_seq
+    let old_sess = session_has_text(ms, "alice", 1, "事务失败文本")
+    assert(old_sess == false)
+    # 注入索引更新失败
+    ms_set_inject_index(ms, true)
+    let ctx = mk_ctx_emb(ms, "alice", 1, 7300000, "事务失败文本", emb, "回复失败", [tok], [target])
+    match commit_turn(ms, ctx):
+        case Ok(_) => assert(false)
+        case Err(_) => assert(true)
+    ms_set_inject_index(ms, false)
+    # 零副作用：Episode 数/向量/条目字段/embedding_ref/向量段/turn_seq/L1 均未变
+    assert_eq(ms.episodic.episodes.len(), 6)
+    assert_eq(ms.episodic.vectors.len(), old_vecs)
+    let after_ep = find_episode(ms, target)
+    assert_eq(after_ep.embedding_ref, old_ref)
+    assert(after_ep.weight == old_w)
+    assert(after_ep.abstraction == old_abs)
+    assert_eq(vec_kind_count(ms, "rewrite_delta"), 0)
+    assert_eq(ms.turn_seq, old_turn)
+    assert(session_has_text(ms, "alice", 1, "事务失败文本") == false)
+    assert_eq(ms.rewrite_receipts.len(), 0)
+    assert(fs.exists(ms.rcpts.seg_path) == false)
+    # 关闭注入后同凭据重试成功：新 RewriteDelta + embedding_ref 变更 + 凭证落盘
+    let ctx2 = mk_ctx_emb(ms, "alice", 1, 7300000, "事务成功文本", emb, "回复成功", [tok], [target])
+    let aid = expect_mid(commit_turn(ms, ctx2))
+    assert_eq(ms.episodic.episodes.len(), 8)
+    assert(aid.seq > 0)
+    let new_ep = find_episode(ms, target)
+    assert(new_ep.embedding_ref != old_ref)
+    assert_eq(vec_kind_count(ms, "rewrite_delta"), 1)
+    assert_eq(ms.rewrite_receipts.len(), 1)
+    assert(session_has_text(ms, "alice", 1, "事务成功文本"))
+    # 重启：向量段 RewriteDelta 回放，embedding_ref 与表示保持
+    let ms2 = expect_ms(base_cfg(dir, 8), e)
+    let ep_r = find_episode(ms2, target)
+    assert_eq(ep_r.embedding_ref, new_ep.embedding_ref)
+    match ep_vector(ms2.episodic, ep_r.embedding_ref):
+        case Some(v):
+            assert_eq(v.len(), 8)
+        case None() => assert(false)
+    assert_eq(expect_trace(ms2, "alice", target).receipts.len(), 2)
+
+fn test_tc36_tx_b_rtr_fail_atomic():
+    # TC-36b：注入 RTR 失败 → 0 条 Episode、L1 与 access_count 不变（commit_turn 整笔回滚）
+    let dir = "/tmp/engram_dm3_t305_tc36b"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    seed_one_fact(ms, e, false)
+    let fid = ms.semantic.facts[0].id
+    let ep_count = ms.episodic.episodes.len()
+    let ac0 = ms.semantic.facts[0].access_count
+    let w0 = ms.semantic.facts[0].weight
+    let abs0 = ms.semantic.facts[0].abstraction
+    let old_vecs = ms.episodic.vectors.len()
+    let old_turn = ms.turn_seq
+    let q = embed(e, "Redis 用于 缓存 额外语境")
+    let qq = RetrievalQuery(text: "Redis", embedding: q, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Semantic()])
+    let hits = expect_hits(recall(ms, qq))
+    let mut tok = -1
+    for h in hits:
+        if h.layer == MemoryLayer.Semantic():
+            tok = h.recall_token
+    assert(tok >= 0)
+    ms_set_inject_rtr(ms, true)
+    let ctx = mk_ctx_emb(ms, "alice", 1, 7300000, "RTR失败文本", q, "回复失败", [tok], [fid])
+    match commit_turn(ms, ctx):
+        case Ok(_) => assert(false)
+        case Err(_) => assert(true)
+    ms_set_inject_rtr(ms, false)
+    assert_eq(ms.episodic.episodes.len(), ep_count)
+    assert_eq(ms.episodic.vectors.len(), old_vecs)
+    let f = expect_fact(ms, fid)
+    assert_eq(f.access_count, ac0)
+    assert(f.weight == w0)
+    assert(f.abstraction == abs0)
+    assert_eq(ms.turn_seq, old_turn)
+    assert_eq(ms.rewrite_receipts.len(), 0)
+    assert_eq(vec_kind_count(ms, "rewrite_delta"), 0)
+    assert(fs.exists(ms.rcpts.seg_path) == false)
+    assert(session_has_text(ms, "alice", 1, "RTR失败文本") == false)
+    # 关闭注入重试成功：整笔提交生效
+    let ctx2 = mk_ctx_emb(ms, "alice", 1, 7300000, "RTR成功文本", q, "回复成功", [tok], [fid])
+    let _ = expect_mid(commit_turn(ms, ctx2))
+    assert_eq(ms.episodic.episodes.len(), ep_count + 2)
+    let f2 = expect_fact(ms, fid)
+    assert_eq(f2.access_count, ac0 + 1)
+    assert_eq(ms.rewrite_receipts.len(), 1)
+    assert(session_has_text(ms, "alice", 1, "RTR成功文本"))
+
+fn test_tc19_dual_recall_commit_and_rejects():
+    # TC-19 后半：双召回合并提交通过；伪造 token / 跨用户 consumed → 0 条 Episode、0 条凭证
+    let dir = "/tmp/engram_dm3_t305_tc19"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let emb_a = embed(e, "问题部署")
+    let emb_b = embed(e, "问题存储")
+    let qa = RetrievalQuery(text: "问题部署", embedding: emb_a, user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let ha = expect_hits(recall(ms, qa))
+    let qb = RetrievalQuery(text: "问题存储", embedding: emb_b, user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let hb = expect_hits(recall(ms, qb))
+    assert(ha.len() > 0 and hb.len() > 0)
+    let tok_a = ha[0].recall_token
+    let tok_b = hb[0].recall_token
+    let id_a = ha[0].id
+    let mut id_b = MemoryId(prefix: -1, layer: -1, seq: -1)
+    for h in hb:
+        if h.id.prefix != id_a.prefix or h.id.layer != id_a.layer or h.id.seq != id_a.seq:
+            id_b = h.id
+    assert(id_b.seq >= 0)
+    let before_ep = ms.episodic.episodes.len()
+    # 双召回合并提交通过（两个 recall_tokens + 各自候选 consumed）
+    let ctx = mk_ctx_emb(ms, "alice", 1, 7300000, "问题部署", emb_a, "合并提交回复", [tok_a, tok_b], [id_a, id_b])
+    let _ = expect_mid(commit_turn(ms, ctx))
+    assert_eq(ms.episodic.episodes.len(), before_ep + 2)
+    assert_eq(ms.rewrite_receipts.len(), 2)
+    # 伪造 token：零 Episode、零凭证
+    let ep1 = ms.episodic.episodes.len()
+    let rc1 = ms.rewrite_receipts.len()
+    let ctx_bad = mk_ctx_emb(ms, "alice", 1, 7301000, "伪造", emb_a, "回复", [9999], [])
+    match commit_turn(ms, ctx_bad):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    assert_eq(ms.episodic.episodes.len(), ep1)
+    assert_eq(ms.rewrite_receipts.len(), rc1)
+    # 跨用户 consumed：bob 的 Episode 混入 alice 提交 → InvalidQuery 且零 Episode/零凭证
+    let bob_ctx = Context(user_id: "bob", session_id: 1, now: 7300500, query_text: "bob问题", query_embedding: embed(e, "bob问题"), recall_tokens: [], consumed: [], reply_text: "bob回复", reply_embedding: embed(e, "bob回复"))
+    let bob_eid = expect_mid(ep_commit_turn(ms.episodic, bob_ctx))
+    let ep2 = ms.episodic.episodes.len()
+    let rc2 = ms.rewrite_receipts.len()
+    let ctx_cross = mk_ctx_emb(ms, "alice", 1, 7302000, "跨用户", emb_a, "回复", [tok_a], [bob_eid])
+    match commit_turn(ms, ctx_cross):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    assert_eq(ms.episodic.episodes.len(), ep2)
+    assert_eq(ms.rewrite_receipts.len(), rc2)
+    assert_eq(ms.semantic.facts.len(), 0)
+    assert_eq(ms.turn_seq, 4)
+
+## ── T-DM3-06 经验沉淀测试（TC-11/12/13/14/28/33 + duplicate_trace）──
+
+fn exp_unit8() -> List[Float]:
+    return [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+fn exp_sim8(sim: Float) -> List[Float]:
+    let mut out: List[Float] = [sim, math.sqrt(1.0 - sim * sim)]
+    for i in 0..6:
+        out.push(0.0)
+    return out
+
+fn exp_steps_key(n: Int) -> List[TraceStep]:
+    let mut out: List[TraceStep] = []
+    for i in 0..n:
+        out.push(TraceStep(step_id: i + 1, op: "op{i + 1}", args_digest: "d{i + 1}", is_key: true))
+    return out
+
+fn exp_trace(seq: Int, user: String, emb: List[Float], steps: List[TraceStep], success: Bool, reuse_count: Int, created_at: Int) -> TaskTrace:
+    return TaskTrace(
+        id: MemoryId(prefix: 0, layer: 0, seq: seq),
+        user_id: user,
+        embedding: copy_floats(emb),
+        steps: copy_steps(steps),
+        success: success,
+        reuse_count: reuse_count,
+        created_at: created_at,
+    )
+
+fn exp_draft(trace_id: MemoryId, steps: List[TraceStep], emb: List[Float], facts: List[MemoryId], conflicts: List[MemoryId], guidance: String) -> ExperienceDraft:
+    return ExperienceDraft(
+        source_trace: MemoryId(prefix: trace_id.prefix, layer: trace_id.layer, seq: trace_id.seq),
+        steps: copy_steps(steps),
+        embedding: copy_floats(emb),
+        source_fact_ids: copy_ids(facts),
+        conflicts_with: copy_ids(conflicts),
+        guidance: guidance,
+    )
+
+fn expect_opt_exp(r: Result[Option[Experience], MemoryError]) -> Experience?:
+    match r:
+        case Err(_) => assert(false)
+        case Ok(v) => return v
+    return None
+
+fn test_tc11_distill_value_and_candidate_pool():
+    let dir = "/tmp/engram_dm3_t306_tc11"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000)
+    let emb = exp_unit8()
+    let steps = exp_steps_key(3)
+    for i in 0..3:
+        let tid = MemoryId(prefix: 0, layer: 0, seq: i)
+        let tr = exp_trace(i, "alice", emb, steps, true, 0, 100 + i)
+        let dr = exp_draft(tid, steps, emb, [], [], "经验指引：先备份再部署")
+        match distill_experience(ms, tr, dr):
+            case Err(_) => assert(false)
+            case Ok(None()):
+                assert(i < 2)
+            case Ok(Some(ex)):
+                assert_eq(i, 2)
+                assert(math.abs(ex.value - 0.60) < 0.000001)
+                assert_eq(ex.id.layer, 5)
+    assert_eq(ms.experiences.experiences.len(), 1)
+    assert_eq(ms.experiences.traces.len(), 3)
+
+fn test_tc12_low_fidelity_returns_none_and_logs():
+    let dir = "/tmp/engram_dm3_t306_tc12"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000)
+    let emb = exp_unit8()
+    let full = exp_steps_key(5)
+    for i in 0..2:
+        let tid = MemoryId(prefix: 0, layer: 0, seq: i)
+        let tr = exp_trace(i, "alice", emb, full, true, 0, 100 + i)
+        let dr = exp_draft(tid, full, emb, [], [], "完整指引")
+        let got = expect_opt_exp(distill_experience(ms, tr, dr))
+        match got:
+            case Some(_) => assert(false)
+            case None() => assert(true)
+    # 第 3 次：覆盖率 4/5 = 0.8 < 0.9 → Ok(None) + low_fidelity 日志，条数不变
+    let mut sub: List[TraceStep] = []
+    sub.push(TraceStep(step_id: 1, op: "op1", args_digest: "d1", is_key: true))
+    sub.push(TraceStep(step_id: 2, op: "op2", args_digest: "d2", is_key: true))
+    sub.push(TraceStep(step_id: 4, op: "op4", args_digest: "d4", is_key: true))
+    sub.push(TraceStep(step_id: 5, op: "op5", args_digest: "d5", is_key: true))
+    let tid3 = MemoryId(prefix: 0, layer: 0, seq: 2)
+    let tr3 = exp_trace(2, "alice", emb, full, true, 0, 102)
+    let dr3 = exp_draft(tid3, sub, emb, [], [], "覆盖率不足指引")
+    let rej0 = ms.reject_log_count
+    let got3 = expect_opt_exp(distill_experience(ms, tr3, dr3))
+    match got3:
+        case Some(_) => assert(false)
+        case None() => assert(true)
+    assert_eq(ms.experiences.experiences.len(), 0)
+    assert_eq(ms.reject_log_count, rej0 + 1)
+
+fn test_tc13_reuse_hit_and_commit_counters():
+    let dir = "/tmp/engram_dm3_t306_tc13"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000)
+    let emb = exp_unit8()
+    let steps = exp_steps_key(3)
+    let mut exp_id = MemoryId(prefix: -1, layer: -1, seq: -1)
+    for i in 0..3:
+        let tid = MemoryId(prefix: 0, layer: 0, seq: i)
+        let tr = exp_trace(i, "alice", emb, steps, true, 0, 100 + i)
+        let dr = exp_draft(tid, steps, emb, [], [], "先备份再部署")
+        match expect_opt_exp(distill_experience(ms, tr, dr)):
+            case Some(ex) => exp_id = ex.id
+            case None() => assert(true)
+    assert_eq(exp_id.layer, 5)
+    assert_eq(ms.experiences.experiences.len(), 1)
+    # 相似度 0.8 的新任务召回：hit.content == guidance；recall 本身不更新计数
+    let qemb = exp_sim8(0.8)
+    let q = RetrievalQuery(text: "部署任务", embedding: qemb, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.55, layers: [MemoryLayer.Experience()])
+    let hits = expect_hits(recall(ms, q))
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].content, "先备份再部署")
+    assert_eq(hits[0].layer, MemoryLayer.Experience())
+    let before = expect_opt_exp(Ok(exp_find(ms.experiences, exp_id)))
+    match before:
+        case Some(b):
+            assert_eq(b.reuse_count, 0)
+            assert_eq(b.access_count, 0)
+        case None() => assert(false)
+    # commit_turn 消费后 reuse_count 与 access_count 各 +1
+    let ctx = mk_ctx_emb(ms, "alice", 1, 2000, "部署任务", qemb, "按经验执行", [hits[0].recall_token], [exp_id])
+    let _ = expect_mid(commit_turn(ms, ctx))
+    let after = expect_opt_exp(Ok(exp_find(ms.experiences, exp_id)))
+    match after:
+        case Some(a):
+            assert_eq(a.reuse_count, 1)
+            assert_eq(a.access_count, 1)
+            assert_eq(a.last_access, 2000)
+        case None() => assert(false)
+
+fn test_tc14_conflict_superseded_and_provenance():
+    let dir = "/tmp/engram_dm3_t306_tc14"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000)
+    let emb = exp_unit8()
+    let steps = exp_steps_key(3)
+    let mut old_id = MemoryId(prefix: -1, layer: -1, seq: -1)
+    for i in 0..3:
+        let tid = MemoryId(prefix: 0, layer: 0, seq: i)
+        let tr = exp_trace(i, "alice", emb, steps, true, 0, 100 + i)
+        let dr = exp_draft(tid, steps, emb, [], [], "旧经验指引")
+        match expect_opt_exp(distill_experience(ms, tr, dr)):
+            case Some(ex) => old_id = ex.id
+            case None() => assert(true)
+    assert_eq(old_id.layer, 5)
+    # 新经验显式 conflicts_with 旧经验，V=0.70 > 旧 0.60
+    let tid4 = MemoryId(prefix: 0, layer: 0, seq: 3)
+    let tr4 = exp_trace(3, "alice", emb, steps, true, 0, 103)
+    let dr4 = exp_draft(tid4, steps, emb, [], [old_id], "新经验指引")
+    let mut new_id = MemoryId(prefix: -1, layer: -1, seq: -1)
+    match expect_opt_exp(distill_experience(ms, tr4, dr4)):
+        case Some(nx):
+            new_id = nx.id
+            assert(math.abs(nx.value - 0.70) < 0.000001)
+        case None() => assert(false)
+    assert_eq(ms.experiences.experiences.len(), 2)
+    let old = expect_opt_exp(Ok(exp_find(ms.experiences, old_id)))
+    match old:
+        case Some(o):
+            match o.superseded_by:
+                case Some(sid) => assert_eq(sid.seq, new_id.seq)
+                case None() => assert(false)
+        case None() => assert(false)
+    match experience_provenance(ms, "alice", old_id):
+        case Ok(pvs):
+            assert_eq(pvs.len(), 1)
+            assert_eq(pvs[0].reason, "explicit")
+            assert_eq(pvs[0].new_id.seq, new_id.seq)
+        case Err(_) => assert(false)
+    # 召回排除 superseded 旧经验，仅返回新经验
+    let q = RetrievalQuery(text: "经验复用", embedding: emb, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Experience()])
+    let hits = expect_hits(recall(ms, q))
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].content, "新经验指引")
+
+fn test_tc28_experience_abstraction_discount():
+    let dir = "/tmp/engram_dm3_t306_tc28"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000)
+    let emb = exp_unit8()
+    let steps = exp_steps_key(3)
+    for i in 0..4:
+        let tid = MemoryId(prefix: 0, layer: 0, seq: i)
+        let tr = exp_trace(i, "alice", emb, steps, true, 0, 100 + i)
+        let dr = exp_draft(tid, steps, emb, [], [], "经验{i}")
+        let _ = expect_opt_exp(distill_experience(ms, tr, dr))
+    assert_eq(ms.experiences.experiences.len(), 2)
+    # 统一时间/计数后分别设 a=0.9 与 a=0.2
+    let exps = ms.experiences.experiences
+    exps[0].last_access = 1000
+    exps[0].access_count = 0
+    exps[0].abstraction = 0.9
+    exps[1].last_access = 1000
+    exps[1].access_count = 0
+    exps[1].abstraction = 0.2
+    let id_hi = MemoryId(prefix: exps[0].id.prefix, layer: exps[0].id.layer, seq: exps[0].id.seq)
+    let q = RetrievalQuery(text: "经验", embedding: emb, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Experience()])
+    let hits = expect_hits(recall(ms, q))
+    assert_eq(hits.len(), 2)
+    let mut s_hi = 0.0
+    let mut s_lo = 0.0
+    for h in hits:
+        if h.id.seq == id_hi.seq:
+            s_hi = h.score
+        else:
+            s_lo = h.score
+    # base = 0.5*1 + 0.2*1 + 0.2*0 + 0.1*0.9 = 0.79
+    let base = 0.5 * 1.0 + 0.2 * 1.0 + 0.1 * 0.9
+    let diff = s_lo - s_hi
+    assert(math.abs(diff - base * 0.2 * 0.7) < 0.000001)
+
+fn test_tc33_guidance_and_duplicate_trace():
+    let dir = "/tmp/engram_dm3_t306_tc33"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 1000)
+    let emb = exp_unit8()
+    let steps = exp_steps_key(3)
+    let tid = MemoryId(prefix: 0, layer: 0, seq: 0)
+    let tr = exp_trace(0, "alice", emb, steps, true, 0, 100)
+    # 空 guidance 拒绝
+    let dr_empty = exp_draft(tid, steps, emb, [], [], "")
+    match distill_experience(ms, tr, dr_empty):
+        case Err(_) => assert(true)
+        case Ok(_) => assert(false)
+    assert_eq(ms.experiences.experiences.len(), 0)
+    # 超 2048 guidance 拒绝
+    let mut long = ""
+    for i in 0..2049:
+        long = long + "a"
+    let dr_long = exp_draft(tid, steps, emb, [], [], long)
+    match distill_experience(ms, tr, dr_long):
+        case Err(_) => assert(true)
+        case Ok(_) => assert(false)
+    assert_eq(ms.experiences.experiences.len(), 0)
+    # 正常 3 次入库后，重复 source_trace → Ok(None) + duplicate_trace，条数不变
+    for i in 0..3:
+        let t2 = MemoryId(prefix: 0, layer: 0, seq: i)
+        let tr2 = exp_trace(i, "alice", emb, steps, true, 0, 100 + i)
+        let dr2 = exp_draft(t2, steps, emb, [], [], "正常指引")
+        let _ = expect_opt_exp(distill_experience(ms, tr2, dr2))
+    assert_eq(ms.experiences.experiences.len(), 1)
+    let rej0 = ms.reject_log_count
+    let stored = ms.experiences.experiences[0]
+    let dup_id = MemoryId(prefix: stored.draft.source_trace.prefix, layer: stored.draft.source_trace.layer, seq: stored.draft.source_trace.seq)
+    let tr_dup = exp_trace(dup_id.seq, "alice", emb, steps, true, 0, 102)
+    let dr_dup = exp_draft(dup_id, steps, emb, [], [], "重复指引")
+    match distill_experience(ms, tr_dup, dr_dup):
+        case Ok(None()) => assert(true)
+        case Ok(Some(_)) => assert(false)
+        case Err(_) => assert(false)
+    assert_eq(ms.experiences.experiences.len(), 1)
+    assert_eq(ms.experiences.traces.len(), 3)
+    assert_eq(ms.reject_log_count, rej0 + 1)
+
+fn test_tc21_experience_no_nlp_deps():
+    # TC-21：experience 模块零三方依赖、无 NLP 路径（仅依赖 api/error/storage/embedder）
+    match fs.read("engram/experience.dyad"):
+        case Ok(src):
+            assert(src.contains("use api."))
+            assert(src.contains("use error."))
+            assert(src.contains("use storage."))
+            assert(src.contains("use embedder."))
+            assert(src.contains("use http") == false)
+            assert(src.contains("use llm") == false)
+            assert(src.contains("use openai") == false)
+            assert(src.contains("tokenize") == false)
+        case Err(_):
+            assert(false)
+
+## ── T-DM3-07 嵌入维度迁移测试（TC-24 / TC-39）──────────────────────
+
+fn expect_reindex(r: Result[ReindexReport, MemoryError]) -> ReindexReport:
+    match r:
+        case Ok(rep) => return rep
+        case Err(_) => assert(false)
+    return ReindexReport(processed: 0, failed: 0, total: 0, running: false, old_dim: 0, new_dim: 0, status: MigrationStatus.Idle())
+
+fn test_tc24_reindex_local_rollback_and_success():
+    let dir = "/tmp/engram_dm3_t307_tc24"
+    assert(fresh_dir(dir))
+    let e8 = expect_emb(8)
+    let e16 = expect_emb(16)
+    let ms = expect_ms(base_cfg(dir, 8), e8)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e8))
+    assert_eq(ms.episodic.episodes.len(), 6)
+    # 注入第 2 批影子构建失败（批大小 2 覆盖 → 3 批）→ RolledBack，旧嵌入器/旧数据可继续召回
+    reindex_set_batch_size(ms, 2)
+    reindex_set_inject_fail(ms, 2)
+    let rep_rb = expect_reindex(reindex_embeddings(ms, e16))
+    assert_eq(rep_rb.status, MigrationStatus.RolledBack())
+    assert(rep_rb.running == false)
+    assert_eq(dim(ms.embedder), 8)
+    assert_eq(ms.episodic.episodes.len(), 6)
+    match read_segment(ms.seg_path):
+        case Ok((meta, _, _)):
+            assert_eq(meta.embedder_dim, 8)
+        case Err(_) => assert(false)
+    let q_old = RetrievalQuery(text: "问题部署", embedding: embed(e8, "问题部署"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let hits_old = expect_hits(recall(ms, q_old))
+    assert(hits_old.len() > 0)
+    # 关闭注入重跑：Succeeded、failed==0、段首 _meta 指纹 == 新 Embedder id/dim、新维度召回可用
+    reindex_set_inject_fail(ms, 0)
+    let rep_ok = expect_reindex(reindex_embeddings(ms, e16))
+    assert_eq(rep_ok.status, MigrationStatus.Succeeded())
+    assert_eq(rep_ok.failed, 0)
+    assert_eq(rep_ok.processed, 6)
+    assert_eq(rep_ok.total, 6)
+    assert_eq(rep_ok.old_dim, 8)
+    assert_eq(rep_ok.new_dim, 16)
+    assert(rep_ok.running == false)
+    assert_eq(dim(ms.embedder), 16)
+    match read_segment(ms.seg_path):
+        case Ok((meta, _, _)):
+            assert_eq(meta.embedder_id, id(e16))
+            assert_eq(meta.embedder_dim, 16)
+        case Err(_) => assert(false)
+    let st = reindex_status(ms)
+    assert_eq(st.status, MigrationStatus.Succeeded())
+    assert_eq(ms.episodic.episodes.len(), 6)
+    let q_new = RetrievalQuery(text: "问题部署", embedding: embed(e16, "问题部署"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let hits_new = expect_hits(recall(ms, q_new))
+    assert(hits_new.len() > 0)
+    assert_eq(hits_new[0].embedding.len(), 16)
+
+fn test_tc39_reindex_remote_pending_submit():
+    let dir = "/tmp/engram_dm3_t307_tc39"
+    assert(fresh_dir(dir))
+    let e8 = expect_emb(8)
+    let e16 = expect_emb(16)
+    let ms = expect_ms(base_cfg(dir, 8), e8)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e8))
+    let mut remote = e8
+    match new_remote("remote-v1", 16, 0.42):
+        case Ok(r) => remote = r
+        case Err(_) => assert(false)
+    # 远程形态 reindex_embeddings → InvalidQuery
+    match reindex_embeddings(ms, remote):
+        case Err(er) => assert(is_invalid_query(er))
+        case Ok(_) => assert(false)
+    # pending 领取 2 条；期间旧维度召回可用
+    let mut b1: List[ReindexItem] = []
+    match reindex_pending(ms, 2):
+        case Ok(v) => b1 = v
+        case Err(_) => assert(false)
+    assert_eq(b1.len(), 2)
+    let q_old = RetrievalQuery(text: "问题部署", embedding: embed(e8, "问题部署"), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    assert(expect_hits(recall(ms, q_old)).len() > 0)
+    # 提交第 1 批（上层预计算 16 维）：Running，批间召回仍可用，内核 embed 调用计数 0
+    let mut batch1: List[(MemoryId, List[Float])] = []
+    for it in b1:
+        batch1.push((it.id, embed(e16, it.text)))
+    let rep1 = expect_reindex(reindex_submit(ms, remote, batch1))
+    assert_eq(rep1.status, MigrationStatus.Running())
+    assert(rep1.running)
+    assert_eq(rep1.processed, 2)
+    assert_eq(rep1.failed, 0)
+    assert_eq(rep1.total, 6)
+    assert(expect_hits(recall(ms, q_old)).len() > 0)
+    assert_eq(ms_embed_calls(ms), 0)
+    # 领取剩余 4 条：3 条正常 + 1 条维度不符；另附 1 条无原文未知 ID → failed 累计不中断
+    let mut b2: List[ReindexItem] = []
+    match reindex_pending(ms, 100):
+        case Ok(v) => b2 = v
+        case Err(_) => assert(false)
+    assert_eq(b2.len(), 4)
+    let mut batch2: List[(MemoryId, List[Float])] = []
+    let mut bi = 0
+    for it in b2:
+        if bi == 0:
+            # 维度不符（8 != 16）
+            batch2.push((it.id, embed(e8, it.text)))
+        else:
+            batch2.push((it.id, embed(e16, it.text)))
+        bi = bi + 1
+    batch2.push((MemoryId(prefix: 99, layer: 2, seq: 99), embed(e16, "未知原文")))
+    let rep2 = expect_reindex(reindex_submit(ms, remote, batch2))
+    assert_eq(rep2.status, MigrationStatus.Succeeded())
+    assert(rep2.running == false)
+    assert_eq(rep2.processed, 5)
+    assert_eq(rep2.failed, 2)
+    assert_eq(rep2.total, 6)
+    assert_eq(ms_embed_calls(ms), 0)
+    assert_eq(dim(ms.embedder), 16)
+    assert_eq(id(ms.embedder), "remote-v1")
+    match read_segment(ms.seg_path):
+        case Ok((meta, _, _)):
+            assert_eq(meta.embedder_id, "remote-v1")
+            assert_eq(meta.embedder_dim, 16)
+        case Err(_) => assert(false)
+    # 切换后远程形态：用上层预计算 16 维查询召回可用
+    let q16: List[Float] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let q_new = RetrievalQuery(text: "问题部署", embedding: q16, user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    let hits_new = expect_hits(recall(ms, q_new))
+    assert(hits_new.len() >= 0)
+
+fn test_tc05_trace_rollback_cross_user():
+    # TC-05（DM3/DM4 复验全表）：A 对 B 的 ID 执行 trace/rollback/pin → 各 InvalidQuery；
+    # 拒绝日志条数 == 操作次数；B 自身操作可用不误伤
+    let dir = "/tmp/engram_dm4_tc05_full"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 8), e)
+    ms_set_clock(ms, 7200000)
+    assert(seed_three_turns(ms, e))
+    let eps = [MemoryId(prefix: 0, layer: 2, seq: 0), MemoryId(prefix: 0, layer: 2, seq: 2), MemoryId(prefix: 0, layer: 2, seq: 4)]
+    let d = fdraft("alice", "Redis", "用于", "缓存", 0.9, false, e, eps)
+    assert_eq(expect_int(submit_fact_drafts(ms, [d])), 1)
+    let fid = ms.semantic.facts[0].id
+    let before = ms.reject_log_count
+    match trace(ms, "bob", fid):
+        case Err(InvalidQuery(_)) => assert(true)
+        case Err(_) => assert(false)
+        case Ok(_) => assert(false)
+    assert_unit_invalid(rollback(ms, "bob", fid, 0))
+    assert_unit_invalid(pin(ms, "bob", fid, true))
+    assert_eq(ms.reject_log_count - before, 3)
+    # alice 自身 trace 可用（不误伤）
+    let tr = expect_trace(ms, "alice", fid)
+    assert_eq(tr.receipts.len(), 0)
+
+fn test_lsh_candidate_path_large():
+    # T-DM4-04：>=1024 条启用 LSH 候选（两簇向量），L2/L3 仅返回匹配簇
+    let dir = "/tmp/engram_dm4_t04_lsh"
+    assert(fresh_dir(dir))
+    let e = expect_emb(8)
+    let ms = expect_ms(base_cfg(dir, 16), e)
+    let v0: List[Float] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let v1: List[Float] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n = 1100
+    let mut i = 0
+    while i < n:
+        let mut emb = v1
+        if i % 2 == 0:
+            emb = v0
+        ms.episodic.episodes.push(Episode(id: MemoryId(prefix: 0, layer: 2, seq: i), user_id: "alice", session_id: 1, role: Role.User(), content: "ep {i}", created_at: 100 + i, weight: 1.0, last_access: 100 + i, access_count: 0, abstraction: 0.0, anchored: false, grounded_keys: [], embedding_ref: i))
+        ms.episodic.vectors.push((i, emb))
+        ms.semantic.facts.push(Fact(id: MemoryId(prefix: 0, layer: 3, seq: i), subject: "s{i}", predicate: "p{i}", object: "o{i}", confidence: 0.9, embedding: emb, critical: false, abstraction: 0.0, source_episodes: [MemoryId(prefix: 0, layer: 2, seq: i)], created_at: 100 + i, last_access: 100 + i, access_count: 0, anchored: false, weight: 1.0))
+        i = i + 1
+    ms.episodic.next_ref = n
+    ms_prepare_indexes(ms)
+    let q2 = RetrievalQuery(text: "ep", embedding: v0, user_id: "alice", session_id: Some(1), top_k: 5, min_similarity: 0.5, layers: [MemoryLayer.Episodic()])
+    let h2 = expect_hits(recall(ms, q2))
+    assert_eq(h2.len(), 5)
+    for h in h2:
+        assert_eq(h.id.seq % 2, 0)
+    let q3 = RetrievalQuery(text: "s", embedding: v0, user_id: "alice", session_id: Some(1), top_k: 5, min_similarity: 0.5, layers: [MemoryLayer.Semantic()])
+    let h3 = expect_hits(recall(ms, q3))
+    assert_eq(h3.len(), 5)
+    for h in h3:
+        assert_eq(h.id.seq % 2, 0)

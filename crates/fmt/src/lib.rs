@@ -529,12 +529,13 @@ pub fn ty(t: &Type) -> String {
 // ── 表达式（含优先级括号还原） ──────────────────────────────
 
 /// 节点自身的优先级（规格 §7.1：or(1) < and(2) < cmp(3) < range(4)
-/// < +- (5) < */ (6) < 一元(7) < 后缀(8)；原子与后缀链按最高处理）
+/// < |(5) < ^(6) < &(7) < 移位(8) < +- (9) < */ (10) < 一元(11) < 后缀(12)；
+/// 原子与后缀链按最高处理）
 fn prec(e: &Expr) -> u8 {
     match e {
         Expr::Binary { op, .. } => op_prec(op),
         Expr::Range { .. } => 4,
-        Expr::UnaryNeg { .. } | Expr::UnaryNot { .. } => 7,
+        Expr::UnaryNeg { .. } | Expr::UnaryNot { .. } => 11,
         _ => 100,
     }
 }
@@ -544,8 +545,12 @@ fn op_prec(op: &BinOp) -> u8 {
         BinOp::Or | BinOp::OrElse => 1,
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
-        BinOp::Add | BinOp::Sub => 5,
-        BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
+        BinOp::BitOr => 5,
+        BinOp::BitXor => 6,
+        BinOp::BitAnd => 7,
+        BinOp::Shl | BinOp::Shr => 8,
+        BinOp::Add | BinOp::Sub => 9,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 10,
     }
 }
 
@@ -565,6 +570,11 @@ fn op_str(op: &BinOp) -> &'static str {
         BinOp::Mul => "*",
         BinOp::Div => "/",
         BinOp::Rem => "%",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
     }
 }
 
@@ -619,19 +629,19 @@ fn expr(e: &Expr) -> String {
                 items.iter().map(expr).collect::<Vec<_>>().join(", ")
             )
         }
-        // RFC-0009：Map 字面量规范形 `{"k": v, ...}`；空表 `{}`；保留键序
+        // RFC-0015：Map 字面量规范形 `{k: v, ...}`；键值均为表达式；保留键序
         Expr::Map { entries, .. } => {
             format!(
                 "{{{}}}",
                 entries
                     .iter()
-                    .map(|(k, v)| format!("\"{}\": {}", escape_str_lit(k), expr(v)))
+                    .map(|(k, v)| format!("{}: {}", expr(k), expr(v)))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
         }
         Expr::Path { segs, .. } => segs.join("."),
-        Expr::Field { recv, name, .. } => format!("{}.{}", at_least(recv, 8), name),
+        Expr::Field { recv, name, .. } => format!("{}.{}", at_least(recv, 12), name),
         Expr::Method {
             recv,
             name,
@@ -639,7 +649,7 @@ fn expr(e: &Expr) -> String {
             args,
             ..
         } => {
-            let mut s = format!("{}.{}", at_least(recv, 8), name);
+            let mut s = format!("{}.{}", at_least(recv, 12), name);
             if !type_args.is_empty() {
                 s.push_str(&format!(
                     "[{}]",
@@ -656,7 +666,7 @@ fn expr(e: &Expr) -> String {
             ..
         } => {
             // 显式类型实参（Channel[Int](1)）必须保留，否则 fmt 改变语义/类型推断
-            let mut s = at_least(callee, 8);
+            let mut s = at_least(callee, 12);
             if !type_args.is_empty() {
                 s.push_str(&format!(
                     "[{}]",
@@ -666,11 +676,11 @@ fn expr(e: &Expr) -> String {
             s.push_str(&format!("({})", args_str(args)));
             s
         }
-        Expr::Index { recv, idx, .. } => format!("{}[{}]", at_least(recv, 8), expr(idx)),
+        Expr::Index { recv, idx, .. } => format!("{}[{}]", at_least(recv, 12), expr(idx)),
         Expr::Question { inner, .. } => format!("{}?", expr(inner)),
-        Expr::UnaryNeg { inner, .. } => format!("-{}", at_least(inner, 8)),
-        // C5 批：not / ! 双形态规范化为 not（操作数后缀 8：一元不嵌套加括号）
-        Expr::UnaryNot { inner, .. } => format!("not {}", at_least(inner, 8)),
+        Expr::UnaryNeg { inner, .. } => format!("-{}", at_least(inner, 12)),
+        // C5 批：not / ! 双形态规范化为 not（操作数阈值 12：同为一元时补括号，如 -(not k)）
+        Expr::UnaryNot { inner, .. } => format!("not {}", at_least(inner, 12)),
         Expr::Binary { op, lhs, rhs, .. } => {
             let p = op_prec(op);
             format!(

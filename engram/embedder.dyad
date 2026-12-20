@@ -22,10 +22,32 @@ pub struct PhState:
     dim: Int
     threshold: Float
 
+## 远程嵌入器状态（T-DM3-07 迁移远程路径测试用；INV-8：内核永不调用其 embed）
+pub struct RemoteState:
+    id: String
+    dim: Int
+    threshold: Float
+
+## hash-v1（T-DM4-04）：FNV-1a 64 位哈希 + 计数 + L2 归一化；阈值由校准语料实测回填
+pub struct HashState:
+    dim: Int
+    threshold: Float
+
 ## Embedder enum（契约 §4）：match 穷尽派发；新增变体属 breaking 变更，须同步契约并重校准
 pub enum Embedder:
     Placeholder(PhState)
-# HashFNV(HashState) —— DM3+：待 P1 RFC #8/#9（位运算+溢出语义）落地后新增
+    Remote(RemoteState)
+    HashFNV(HashState)
+
+## hash-v1 校准阈值：calibrate.dyad 受控语料实测（2026-12-19）
+## positive_min=0.12598815766974242 / negative_max=0.0 / 中点 → 0.06299407883487121
+pub fn default_hash_calibration() -> Float:
+    return 0.06299407883487121
+
+pub fn new_hash_fnv(dim: Int) -> Result[Embedder, MemoryError]:
+    if dim < 1 or dim > dim_max():
+        return Err(MemoryError.InvalidQuery("embedder dim {dim} out of range 1..=128 (server tier cap)"))
+    return Ok(Embedder.HashFNV(HashState(dim: dim, threshold: default_hash_calibration())))
 
 ## 构造占位嵌入器：dim ∈ [1, 128]，超上限初始化失败（契约 §4；验收项）
 pub fn new_placeholder(dim: Int) -> Result[Embedder, MemoryError]:
@@ -33,31 +55,52 @@ pub fn new_placeholder(dim: Int) -> Result[Embedder, MemoryError]:
         return Err(MemoryError.InvalidQuery("embedder dim {dim} out of range 1..=128 (server tier cap)"))
     return Ok(Embedder.Placeholder(PhState(dim: dim, threshold: default_calibration())))
 
+## 构造远程嵌入器形态（T-DM3-07）：仅作迁移目标/指纹携带，内核路径不调用 embed（INV-8）
+pub fn new_remote(rid: String, dim: Int, threshold: Float) -> Result[Embedder, MemoryError]:
+    if dim < 1 or dim > dim_max():
+        return Err(MemoryError.InvalidQuery("embedder dim {dim} out of range 1..=128 (server tier cap)"))
+    if rid.len() == 0:
+        return Err(MemoryError.InvalidQuery("remote embedder id must be non-empty"))
+    return Ok(Embedder.Remote(RemoteState(id: rid, dim: dim, threshold: threshold)))
+
 ## ── 派发函数（match 穷尽；语义对应 Engram 03 §4 五方法）────────────────
 
 ## Placeholder → true；远程实现不存在内核内变体（INV-8），本地实现在循环内同步调用
 pub fn is_local(e: Embedder) -> Bool:
     match e:
         case Placeholder(_) => return true
+        case HashFNV(_) => return true
+        case Remote(_) => return false
 
 ## 单向映射：同文同向量、L2 归一化（‖v‖=1）；不返回 Result、不得 panic、不得阻塞（INV-8）
 pub fn embed(e: Embedder, text: String) -> List[Float]:
     match e:
         case Placeholder(s) => return placeholder_embed(s, text)
+        case HashFNV(s) => return hash_embed(s, text)
+        case Remote(_):
+            # INV-8：远程嵌入器不得进入内核 embed 调用路径（测试形态触及即失败）
+            assert(false)
+            return []
 
 pub fn dim(e: Embedder) -> Int:
     match e:
         case Placeholder(s) => return s.dim
+        case HashFNV(s) => return s.dim
+        case Remote(s) => return s.dim
 
 ## 稳定标识，写入段首元数据行指纹（FR-G-04；与 dim/calibration 共同构成指纹三元组）
 pub fn id(e: Embedder) -> String:
     match e:
         case Placeholder(_) => return "placeholder-v1"
+        case HashFNV(_) => return "hash-v1"
+        case Remote(s) => return s.id
 
 ## 建议召回阈值（衍生需求 §3.9：不沿用 0.55，受控语料实测校准）
 pub fn calibrate(e: Embedder) -> Float:
     match e:
         case Placeholder(s) => return s.threshold
+        case HashFNV(s) => return s.threshold
+        case Remote(s) => return s.threshold
 
 ## ── placeholder-v1 实现 ──────────────────────────────────────────────
 
@@ -128,21 +171,69 @@ fn l2_normalize(v: List[Float]) -> List[Float]:
 fn placeholder_embed(s: PhState, text: String) -> List[Float]:
     return l2_normalize(bucket_counts(tokenize_values(text.codepoints()), s.dim))
 
+## ── hash-v1 实现（T-DM4-04 / RFC-0013）────────────────────────────────
+
+## FNV-1a 64 位常量：offset basis 0xcbf29ce484222325（i64 二补数）、prime 0x100000001b3
+fn fnv_offset() -> Int:
+    return -3750763034362895579
+
+fn fnv_prime() -> Int:
+    return 1099511628211
+
+fn fnv1a_step(h: Int, cp: Int) -> Int:
+    return (h ^ cp) * fnv_prime()
+
+## 与 tokenize_values 同切分规则，但对每个 token 的码点序列做 FNV-1a（而非求和）
+fn fnv_tokenize_hashes(cps: List[Int]) -> List[Int]:
+    let mut hashes: List[Int] = []
+    let mut run = fnv_offset()
+    let mut has_run = false
+    let n = cps.len()
+    let mut i = 0
+    while i < n:
+        let cp = cps[i]
+        if is_cjk(cp):
+            if has_run:
+                hashes.push(run)
+                run = fnv_offset()
+                has_run = false
+            if i + 1 < n and is_cjk(cps[i + 1]):
+                let h = fnv1a_step(fnv1a_step(fnv_offset(), cp), cps[i + 1])
+                hashes.push(h)
+                i = i + 2
+            else:
+                hashes.push(fnv1a_step(fnv_offset(), cp))
+                i = i + 1
+        else if is_word(cp):
+            run = fnv1a_step(run, cp)
+            has_run = true
+            i = i + 1
+        else:
+            if has_run:
+                hashes.push(run)
+                run = fnv_offset()
+                has_run = false
+            i = i + 1
+    if has_run:
+        hashes.push(run)
+    return hashes
+
+fn hash_bucket_counts(hashes: List[Int], dim: Int) -> List[Float]:
+    let mut counts: List[Float] = []
+    for j in 0..dim:
+        counts.push(0.0)
+    for h in hashes:
+        let idx = (h & 9223372036854775807) % dim
+        counts[idx] = counts[idx] + 1.0
+    return counts
+
+fn hash_embed(s: HashState, text: String) -> List[Float]:
+    return l2_normalize(hash_bucket_counts(fnv_tokenize_hashes(text.codepoints()), s.dim))
+
 ## 余弦相似度（一般形态，不假定已归一化；零向量 → 0.0）；同维度前提由调用方保证
+## RFC-0014：转接原生 math.cosine（dim=128 逐元素 Dyad 循环 → Rust 内建）
 pub fn cosine(a: List[Float], b: List[Float]) -> Float:
-    let mut d = 0.0
-    let mut na = 0.0
-    let mut nb = 0.0
-    let n = a.len()
-    for i in 0..n:
-        let x = a[i]
-        let y = b[i]
-        d = d + x * y
-        na = na + x * x
-        nb = nb + y * y
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return d / math.sqrt(na * nb)
+    return math.cosine(a, b)
 
 ## ── 测试 ─────────────────────────────────────────────────────────────
 
@@ -234,6 +325,38 @@ fn test_cosine_basics():
     let s = cosine(a, u)
     assert(s > 0.0)
     assert(s <= 1.0)
+
+fn expect_hash(dim: Int) -> Embedder:
+    match new_hash_fnv(dim):
+        case Ok(e) => return e
+        case Err(_) => assert(false)
+    return Embedder.HashFNV(HashState(dim: 0, threshold: 0.0))
+
+fn test_hash_fnv_embed_deterministic_unit_norm():
+    let e = expect_hash(64)
+    assert(is_local(e))
+    assert_eq(id(e), "hash-v1")
+    let v1 = embed(e, "用户询问如何部署服务")
+    let v2 = embed(e, "用户询问如何部署服务")
+    assert_eq(v1.len(), 64)
+    assert_eq(v1, v2)
+    let mut sq = 0.0
+    for x in v1:
+        sq = sq + x * x
+    assert(math.abs(sq - 1.0) < 0.000000001)
+    # 空文本 → 零向量；不同文本 → 不同向量
+    let z = embed(e, "")
+    for x in z:
+        assert_eq(x, 0.0)
+    let v3 = embed(e, "数据库密码加密存储")
+    assert(v1 != v3)
+
+fn test_hash_fnv_distinguishes_codepoint_sum_collisions():
+    # 码点求和碰撞：'ab' 与 'ba' 求和相同（195），FNV 序敏感应区分
+    let a = fnv_tokenize_hashes("ab".codepoints())
+    let b = fnv_tokenize_hashes("ba".codepoints())
+    assert(a.len() == 1 and b.len() == 1)
+    assert(a[0] != b[0])
 
 # TC-23 联验（embedder × storage.verify_fingerprint）放 engram.dyad 入口：
 # 依赖方向白名单（架构设计 §2）embedder → error，横向不依赖 storage，联验属入口职责。

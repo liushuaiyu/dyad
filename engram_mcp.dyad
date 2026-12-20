@@ -1,0 +1,42 @@
+# DM4 MCP stdio 外部入口（形态三，T-DM4-01）
+# 用法：printf '<json-rpc line>\n' | dyad run engram_mcp.dyad [--backend vm|interp]
+# 环境变量：ENGRAM_MCP_DIR（数据目录，默认 /tmp/engram_mcp_data）
+#           ENGRAM_MCP_DIM（嵌入维度，默认 64）
+# stdout 仅输出协议响应行；日志走 stderr
+
+use engram.mcp.{mcp_state, mcp_serve}
+use engram.engine.{ms_new}
+use engram.embedder.{new_placeholder}
+use engram.api.{MemorySystemConfig}
+
+fn main():
+    let mut dir = "/tmp/engram_mcp_data"
+    match env.get("ENGRAM_MCP_DIR"):
+        case Some(v):
+            if v.len() > 0:
+                dir = v
+        case None():
+            assert(true)
+    let mut dim = 64
+    match env.get("ENGRAM_MCP_DIM"):
+        case Some(v):
+            match v.parse_int():
+                case Ok(n):
+                    if n > 0:
+                        dim = n
+                case Err(_):
+                    assert(true)
+        case None():
+            assert(true)
+    match new_placeholder(dim):
+        case Err(_):
+            log.error("mcp: embedder init failed")
+            exit(1)
+        case Ok(emb):
+            let cfg = MemorySystemConfig(data_dir: dir, max_memory_mb: 512, enable_rtr: true, enable_distillation: true, event_queue_capacity: 1024)
+            match ms_new(cfg, emb):
+                case Err(_):
+                    log.error("mcp: memory system init failed")
+                    exit(1)
+                case Ok(ms):
+                    mcp_serve(mcp_state(ms))

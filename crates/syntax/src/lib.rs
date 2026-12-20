@@ -10,6 +10,7 @@ pub mod ast;
 pub mod dyi;
 pub mod lexer;
 pub mod parser;
+pub mod std_registry;
 pub mod token;
 
 pub use ast::*;

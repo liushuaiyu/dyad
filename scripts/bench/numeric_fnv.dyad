@@ -1,0 +1,18 @@
+# 数值基准 B：FNV-1a 64 位哈希（RFC-0018，独立于 Engram §8.1）
+# 位运算 & | ^ << >> 与 Int 环绕语义（RFC-0013）；由 scripts/bench_numeric_gate.py 运行
+fn fnv1a(cps: List[Int]) -> Int:
+    let mut h = -3750763034362895579
+    let prime = 1099511628211
+    for cp in cps:
+        h = (h ^ cp) * prime
+    return h
+
+fn main():
+    let mut s = ""
+    for i in 0..80:
+        s = s + "the quick brown fox jumps over the lazy dog 0123456789 "
+    let cps = s.codepoints()
+    let mut acc = 0
+    for i in 0..300:
+        acc += fnv1a(cps)
+    log.info("fnv checksum {acc}")

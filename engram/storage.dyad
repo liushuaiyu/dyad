@@ -43,7 +43,9 @@ pub fn json_float(text: String, key: String, dflt: Float) -> Float:
     match json.parse(text):
         case Ok(m):
             match m.get(key):
-                case Some(v) => return v
+                # json.stringify 对整值浮点输出无小数点（如 1.0 → 1），回放会被解析为 Int；
+                # `+ 0.0` 统一提升为 Float，避免持久化往返后的类型漂移。
+                case Some(v) => return v + 0.0
                 case None() => return dflt
         case Err(_) => return dflt
 
@@ -262,6 +264,26 @@ fn last_meta_of(path: String) -> SegmentMeta?:
 ## 未注册 → prefix = max(表内最大 prefix + 1, ns 段尾 meta.max_seq)，追加 ns 记录行 +
 ## 尾 _meta（max_seq = prefix + 1，记下一个可用序号）并进表。T-DM2-06 收口：清除用户
 ## 会移除 ns 表项，续号靠尾 meta 单调推进，不因表项删除而重号或复用已清除用户的 prefix。
+## 前缀预览（T-DM3-05 事务副本阶段用）：与 ns_ensure 同分配规则但不写段/不改表
+pub fn ns_peek_prefix(path: String, table: Map[String, Int], user_id: String) -> Result[Int, MemoryError]:
+    match table.get(user_id):
+        case Some(p) => return Ok(p)
+        case None() => assert(true)
+    let mut next_from_meta = 0
+    if fs.exists(path):
+        match last_meta_of(path):
+            case Some(m):
+                next_from_meta = m.max_seq
+            case None() => assert(true)
+    let mut max_in_table = -1
+    for (_k, p) in table.items():
+        if p > max_in_table:
+            max_in_table = p
+    let mut prefix = max_in_table + 1
+    if next_from_meta > prefix:
+        prefix = next_from_meta
+    return Ok(prefix)
+
 pub fn ns_ensure(path: String, table: Map[String, Int], user_id: String) -> Result[Int, MemoryError]:
     match table.get(user_id):
         case Some(p) => return Ok(p)
@@ -342,6 +364,18 @@ pub fn rewrite_segment(path: String, meta: SegmentMeta, recs: List[Map[String, V
             match fs.rename(tmp, path):
                 case Ok(_) => return Ok(kept)
                 case Err(e) => return Err(MemoryError.Storage("{tmp} -> {path}: rename failed: {e}"))
+
+## 原子更新段首元数据行指纹/校准（T-DM3-07 迁移切换；保留记录行不变）；段不存在 → Ok
+pub fn update_segment_meta(path: String, meta: SegmentMeta) -> Result[Unit, MemoryError]:
+    if not fs.exists(path):
+        return Ok(())
+    match read_segment(path):
+        case Err(e) => return Err(e)
+        case Ok((old, recs, _)):
+            let nm = SegmentMeta(format: meta.format, embedder_id: meta.embedder_id, embedder_dim: meta.embedder_dim, calibration: meta.calibration, max_seq: old.max_seq)
+            match rewrite_segment(path, nm, recs):
+                case Err(e) => return Err(e)
+                case Ok(_) => return Ok(())
 
 ## 按完整 user_id 字符串物理剔除记录并重写段（冷段 / ns 段用：保留原记录行与 emb_csv，
 ## 不重建内存态；墓碑行一并清除）；段不存在 → Ok(0)

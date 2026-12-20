@@ -117,6 +117,8 @@ struct Unit {
     dir: PathBuf,
     prog: Program,
     all_pub: bool,
+    /// 所属依赖包名（包内本地模块继承入口的包名；主程序/本地模块为 None）
+    pkg: Option<String>,
     /// 顶层符号名 → 是否 pub
     syms: HashMap<String, bool>,
     /// 重命名前缀（跨模块重名消歧用），全局唯一
@@ -217,12 +219,14 @@ fn load_file(
         .and_then(|s| s.to_str())
         .unwrap_or("mod")
         .to_string();
+    let pkg = units[importer].pkg.clone();
     units.push(Unit {
         name: stem.clone(),
         path: path.to_path_buf(),
         dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
         prog,
         all_pub: false,
+        pkg,
         syms: HashMap::new(),
         prefix: unique_prefix(&stem, prefixes),
         imports: HashMap::new(),
@@ -285,11 +289,16 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
         let idx = units.len();
         let prefix = unique_prefix(&input.name, &mut prefixes);
         units.push(Unit {
-            name: input.name,
+            name: input.name.clone(),
             path: input.path.clone(),
             dir: input.path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             prog,
             all_pub: input.all_pub,
+            pkg: if input.all_pub {
+                Some(input.name)
+            } else {
+                None
+            },
             syms: HashMap::new(),
             prefix,
             imports: HashMap::new(),
@@ -299,20 +308,8 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
     }
     let entry_idx = units.len() - 1;
 
-    // 2. 依赖包入口内部的本地 use 不支持（v0 包 = 单入口文件）
-    for u in units.iter().take(units.len() - 1) {
-        for it in &u.prog.items {
-            if let Item::Use(use_) = it {
-                if is_local_use(use_) {
-                    return Err(format!(
-                        "E_USE: 依赖包 {} 入口不支持本地文件模块 use {}（v0 包为单入口文件）",
-                        u.name,
-                        use_.path.join(".")
-                    ));
-                }
-            }
-        }
-    }
+    // 2. 依赖包入口内部的本地 use：T-DM4-02 起支持多文件包（包内模块继承入口包名，
+    //    由步骤 3 递归加载；宿主选择性导入按包内定义单元解析）
 
     // 3. 工作表：逐单元解析本地 use 边（文件模块递归加载；processed 防重复入队）
     let mut processed: HashSet<usize> = HashSet::new();
@@ -420,15 +417,30 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
             }
             if let Some(names) = &use_.selective {
                 for n in names {
+                    // 多文件包（T-DM4-02）：入口未声明该符号时，在包内各模块中定位定义单元
+                    let mut sym_target = target;
+                    if !units[target].syms.contains_key(n) && units[target].all_pub {
+                        if let Some(pk) = &units[target].pkg {
+                            for (j, uj) in units.iter().enumerate() {
+                                if j != target
+                                    && uj.pkg.as_deref() == Some(pk.as_str())
+                                    && uj.syms.contains_key(n)
+                                {
+                                    sym_target = j;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if let Some(prev) = sel_edges[idx].get(n) {
-                        if prev.0 != target {
+                        if prev.0 != sym_target {
                             return Err(format!(
                                 "E_USE: {} 中符号 {n} 同时导入自两个模块",
                                 u.path.display()
                             ));
                         }
                     } else {
-                        sel_edges[idx].insert(n.clone(), (target, n.clone(), use_.span));
+                        sel_edges[idx].insert(n.clone(), (sym_target, n.clone(), use_.span));
                     }
                 }
             }
@@ -533,22 +545,38 @@ pub fn resolve(inputs: Vec<ModuleInput>) -> Result<ModuleSet, String> {
         let mut ns = HashMap::new();
         for (ns_name, edge) in &ns_edges[idx] {
             let mut table = HashMap::new();
-            for (sym, &pub_) in &units[edge.target].syms {
-                let exported = pub_ || units[edge.target].all_pub;
-                let fin = if mangled.contains(&(edge.target, sym.clone())) {
-                    mangle_name(&units[edge.target].prefix, sym)
-                } else {
-                    sym.clone()
-                };
-                // selective 限定可见清单
-                let visible = match &edge.selective {
-                    Some(list) => list.contains(sym),
-                    None => true,
-                };
-                table.insert(
-                    sym.clone(),
-                    if exported && visible { Some(fin) } else { None },
-                );
+            // 多文件包（T-DM4-02）：命名空间表并入包内各模块的导出符号
+            let mut owners: Vec<usize> = vec![edge.target];
+            if units[edge.target].all_pub {
+                if let Some(pk) = &units[edge.target].pkg {
+                    for (j, uj) in units.iter().enumerate() {
+                        if j != edge.target && uj.pkg.as_deref() == Some(pk.as_str()) {
+                            owners.push(j);
+                        }
+                    }
+                }
+            }
+            for &oi in &owners {
+                for (sym, &pub_) in &units[oi].syms {
+                    if table.contains_key(sym) {
+                        continue;
+                    }
+                    let exported = pub_ || units[oi].all_pub;
+                    let fin = if mangled.contains(&(oi, sym.clone())) {
+                        mangle_name(&units[oi].prefix, sym)
+                    } else {
+                        sym.clone()
+                    };
+                    // selective 限定可见清单
+                    let visible = match &edge.selective {
+                        Some(list) => list.contains(sym),
+                        None => true,
+                    };
+                    table.insert(
+                        sym.clone(),
+                        if exported && visible { Some(fin) } else { None },
+                    );
+                }
             }
             ns.insert(ns_name.clone(), table);
         }

@@ -43,6 +43,16 @@ std module core:
     ## P1（2026-12-18）：调试输出（stdout；print 不换行）
     fn print(msg: String) -> Unit
     fn println(msg: String) -> Unit
+    ## 2026-12-19（DM3/DM4 缺口 P1）：值深拷贝（List/Map/Struct/Enum 递归复制；
+    ## 句柄类 Channel/Mutex/Task/闭包等按引用共享）
+    fn deep_clone(v: T) -> T
+    ## 2026-12-19（DM3/DM4 缺口 P1）：Panic 隔离边界（请求级隔离）——执行 f()，
+    ## 捕获 Panic（含 must 校验失败/断言失败）→ Err(消息)；Exit 等其余控制流照常传播
+    fn catch_panic(f: fn() -> T) -> Result[T, String]
+    ## 2026-12-19（RFC-0014）：f32 紧凑向量（typed array；元素按 f32 舍入存储）
+    fn Float32Array(xs: List[Float]) -> Float32Array
+    ## 2026-12-19（RFC-0017）：字节序列（元素 0..=255；越界/类型不符 → Panic）
+    fn Bytes(xs: List[Int]) -> Bytes
 
 std module log:
     ## stdout；warn / error → stderr
@@ -64,6 +74,8 @@ std module time:
     fn mono_us() -> Int
     ## Unix epoch 微秒
     fn unix_us() -> Int
+    ## 2026-12-19（DM3/DM4 缺口 P1）：阻塞休眠（服务器档周期任务；负值按 0）
+    fn sleep(d: Duration) -> Unit
 
 std module process:
     ## P2（2026-12-18）：当前进程常驻内存 kB（Linux /proc → Unix ps → Windows PowerShell；
@@ -83,6 +95,17 @@ std module math:
     ## 返回 Float 保持简单（不设 Int 变体）
     fn floor(x: Float) -> Float
     fn ceil(x: Float) -> Float
+    ## 2026-12-19（DM3/DM4 缺口 P1）：Float 向量点积/余弦（长度不一致 → Panic；
+    ## 余弦对零范数返回 0.0；元素非 Float → Panic）
+    fn dot(a: List[Float], b: List[Float]) -> Float
+    fn cosine(a: List[Float], b: List[Float]) -> Float
+    ## 2026-12-19（RFC-0014）：f32 舍入（round-trip 到 IEEE-754 单精度）
+    fn f32(x: Float) -> Float
+    ## 向量 axpy：返回新 List（y + alpha*x；长度不一致 → Panic）
+    fn axpy(x: List[Float], y: List[Float], alpha: Float) -> List[Float]
+    ## f32 typed array 向量点积/余弦（长度不一致 → Panic；余弦零范数 → 0.0）
+    fn dot_f32(a: Float32Array, b: Float32Array) -> Float
+    fn cosine_f32(a: Float32Array, b: Float32Array) -> Float
 
 std module io:
     ## 读取 stdin 一行（去尾部 \n 或 \r\n）；EOF → None
@@ -110,19 +133,37 @@ std module fs:
     fn size(path: String) -> Result[Int, String]
     ## 重命名/移动文件或目录（跟随 fs 家族 Err(String) 风格）
     fn rename(old: String, new: String) -> Result[Unit, String]
+    ## 2026-12-19（DM3/DM4 缺口 P2）：递归遍历目录下全部文件（返回完整路径，字典序；失败 → Err）
+    fn walk(path: String) -> Result[List[String], String]
 
 std module csv:
     fn read(path: String) -> Result[List[Map[String, String]], String]
 
 std module json:
-    ## 值类型 V 为 JsonValue 约束集（String | Int | Float | Bool | None |
-    ## List[JsonValue] | Map[String, JsonValue]）；递归别名挂 #9，v0 以泛型过渡
-    ## **C2 批（2026-12-09）：V 完全自由、按使用点绑定**——Map 用法（下标/get/keys/
-    ## insert/remove）与 List 迭代在使用点物化对应形态，标量用法直接统一（替代
-    ## T-DM1-06 期间的"独立小函数+包层提取"规避模式）；运行时形态错误 = Panic 契约
+    ## 旧接口（C2 批 2026-12-09）：V 完全自由、按使用点绑定——Map 用法与 List 迭代
+    ## 在使用点物化对应形态，标量用法直接统一；运行时形态错误 = Panic 契约。
+    ## 2026-12-19 起推荐新代码使用 JsonValue 统一值模型（parse_value + 访问器/模式匹配）
     fn parse(text: String) -> Result[V, String]
-    ## 非 JsonValue（struct/enum/元组/Task/NaN）→ Panic（程序员 bug）
+    ## 2026-12-19（DM3/DM4 缺口 P1）：统一 JsonValue 值模型——解析为内建枚举
+    ## JsonValue（Null | Bool(Bool) | Int(Int) | Float(Float) | Str(String) |
+    ## Array(List[JsonValue]) | Object(Map[String, JsonValue])），消除 V 单变量规则残留
+    fn parse_value(text: String) -> Result[JsonValue, String]
+    ## 非 JsonValue（struct/enum/元组/Task/NaN）→ Panic（程序员 bug）；JsonValue 展开为 JSON
     fn stringify(v: V) -> String
+    ## 动态访问/遍历 API（参数须为 JsonValue，否则 Panic）
+    fn kind(v: JsonValue) -> String
+    fn is_null(v: JsonValue) -> Bool
+    fn get(v: JsonValue, key: String) -> Option[JsonValue]
+    fn at(v: JsonValue, idx: Int) -> Option[JsonValue]
+    fn has(v: JsonValue, key: String) -> Bool
+    fn keys(v: JsonValue) -> List[String]
+    fn size(v: JsonValue) -> Int
+    fn as_str(v: JsonValue) -> Option[String]
+    fn as_int(v: JsonValue) -> Option[Int]
+    fn as_float(v: JsonValue) -> Option[Float]
+    fn as_bool(v: JsonValue) -> Option[Bool]
+    fn as_array(v: JsonValue) -> Option[List[JsonValue]]
+    fn as_object(v: JsonValue) -> Option[Map[String, JsonValue]]
 
 std module http:
     ## handler 不表达具体签名（编译期按形参类型装配，docs/标准库_v1.md §4.1），
@@ -146,6 +187,28 @@ std module concurrent:
     ## 任务树文本渲染（决策 #15）：main 为根，子任务按创建序缩进树形，
     ## 状态含阻塞原因标注（Blocked: channel / mutex / select）
     fn dump() -> String
+
+std module regex:
+    ## 2026-12-19（T-DM4-03）：最小正则/字符串扫描原语（零外部依赖；interp/vm 同源）。
+    ## 子集：字面量 / `.` / `[abc]` `[a-z]` `[^...]` / `\d \D \w \W \s \S \b \B`
+    ## / `* + ? {m} {m,} {m,n}`（尾随 `?` 惰性）/ `(...)` / `|` / `^ $`；非法模式 → Panic
+    fn is_match(pattern: String, text: String) -> Bool
+    ## 首个匹配文本（无 → None）
+    fn find(pattern: String, text: String) -> Option[String]
+    ## 全部非空匹配（左到右不重叠；零长度匹配跳过）
+    fn find_all(pattern: String, text: String) -> List[String]
+
+std module bytes:
+    ## 2026-12-19（RFC-0017）：CRC-32（IEEE 802.3；返回无符号 32 位值 0..=4294967295）
+    fn crc32(data: Bytes) -> Int
+    ## 无符号 LEB128 编码（负数 → Panic）
+    fn varint_encode(n: Int) -> Bytes
+    ## ULEB128 解码：返回 (值, 新偏移)；数据错误 → Err(String)
+    fn varint_decode(data: Bytes, offset: Int) -> Result[(Int, Int), String]
+    ## 读取位域（LSB-first 小端位序；width 0..=63；越界 → Panic）
+    fn get_bits(data: Bytes, bit_offset: Int, width: Int) -> Int
+    ## 就地写入位域（只修改 width 位，value 取低 width 位）
+    fn set_bits(data: Bytes, bit_offset: Int, width: Int, value: Int) -> Unit
 
 std class Server:
     fn get(self, path: String, handler: Py) -> Unit
@@ -219,6 +282,25 @@ std class Int:
 std class Float:
     ## 2026-12-10（无争议小项）：截断向零（对齐 Rust `as i64`；NaN → 0，溢出饱和）
     fn to_int(self) -> Int
+
+std class Bytes:
+    fn len(self) -> Int
+    fn get(self, i: Int) -> Int
+    fn set(self, i: Int, v: Int) -> Unit
+    fn push(self, v: Int) -> Unit
+    fn to_list(self) -> List[Int]
+    ## 字节下标半开区间 [start, end)；越界/负数/逆序 → Panic
+    fn slice(self, start: Int, end: Int) -> Bytes
+
+std class Float32Array:
+    ## 2026-12-19（RFC-0014）：f32 typed array（就地可变引用语义）
+    fn len(self) -> Int
+    fn get(self, i: Int) -> Float
+    fn set(self, i: Int, v: Float) -> Unit
+    fn push(self, v: Float) -> Unit
+    fn to_list(self) -> List[Float]
+    ## 就地 axpy：self += alpha * x（长度不一致 → Panic）
+    fn axpy(self, x: Float32Array, alpha: Float) -> Unit
 
 std class List:
     fn len(self) -> Int

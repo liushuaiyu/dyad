@@ -1,0 +1,435 @@
+# rcpt — 改写凭证版本链与快照（T-DM3-04；FR-RW-05 / 衍生需求 §3.7 / 架构 §4）
+# 语义要点：
+#   ① 每条记忆版本链：v0 基线快照（首次改写落盘 rcpt_base 行）+ v1..vN 凭证与快照（rcpt 行）
+#   ② version 一律取当前最大 version + 1（rollback 不删凭证、不从目标版本重号，INV-6）
+#   ③ SNAPSHOT_KEEP=16 窗口：oldest_available_version = max(0, max_version - 15)；
+#      回滚仅允许 [oldest, max]；窗口外返回 InvalidQuery，但凭证元数据仍可查
+#   ④ 全局在线凭证上限 1,000,000 条，超出 FIFO 将最旧凭证连同快照移入冷存储文件（不删除）；
+#      归档不改可回滚性（由窗口决定），窗口内归档版本 rollback 从冷存储读取快照
+#   ⑤ 快照/锚点一律显式深拷贝（契约 §2.2 引用语义条款）
+use api.{MemoryId, RewriteChannel, RewriteReceipt, TraceResult}
+use error.{MemoryError}
+use storage.{SegmentMeta, json_int, json_str, json_float, create_segment, append_record, read_segment, rewrite_segment}
+
+pub fn rcpt_default_cap() -> Int:
+    return 1000000
+
+pub fn rcpt_snapshot_keep() -> Int:
+    return 16
+
+pub struct VersionSnap:
+    version: Int
+    embedding: List[Float]
+    weight: Float
+    abstraction: Float
+    anchored: Bool
+
+pub struct RcptChain:
+    id: MemoryId
+    user_id: String
+    anchor: List[Float]
+    baseline: VersionSnap
+    receipts: List[RewriteReceipt]
+    snaps: List[VersionSnap]       # 在线快照（v1..，含窗口外未物理删除者；窗口判定见 oldest）
+    cold_snaps: List[VersionSnap]  # 已归档到冷存储的快照（FIFO 移入；rollback 窗口内可读）
+
+pub struct RcptStore:
+    seg_path: String
+    cold_path: String
+    meta: SegmentMeta
+    chains: Map[String, RcptChain]
+    fifo: List[(String, Int)]      # 在线凭证 FIFO 顺序 (chain_key, version)
+    fifo_head: Int
+    online_cap: Int
+
+fn empty_chains() -> Map[String, RcptChain]:
+    return {}
+
+fn chain_key(id: MemoryId) -> String:
+    return "{id.prefix}:{id.layer}:{id.seq}"
+
+fn copy_vec(v: List[Float]) -> List[Float]:
+    let mut out: List[Float] = []
+    for x in v:
+        out.push(x)
+    return out
+
+fn copy_snap(s: VersionSnap) -> VersionSnap:
+    return VersionSnap(version: s.version, embedding: copy_vec(s.embedding), weight: s.weight, abstraction: s.abstraction, anchored: s.anchored)
+
+fn parse_vec(text: String) -> List[Float]:
+    let mut out: List[Float] = []
+    if text == "":
+        return out
+    for p in text.split(","):
+        match p.parse_float():
+            case Ok(x) => out.push(x)
+            case Err(_) => assert(false)
+    return out
+
+fn vec_csv(v: List[Float]) -> String:
+    let mut s = ""
+    let mut first = true
+    for x in v:
+        if first:
+            s = "{x}"
+            first = false
+        else:
+            s = s + ",{x}"
+    return s
+
+fn rcpt_fixture(body: String) -> Map[String, V]:
+    match json.parse(body):
+        case Ok(rec) => return rec
+        case Err(reason) => assert_eq(reason, "rcpt-fixture-unreachable")
+    return rcpt_fixture("{{}}")
+
+fn channel_text(ch: RewriteChannel) -> String:
+    match ch:
+        case Reinforcement() => return "Reinforcement"
+        case Assimilation() => return "Assimilation"
+        case Abstraction() => return "Abstraction"
+        case Anchored() => return "Anchored"
+
+fn channel_from_text(s: String) -> RewriteChannel:
+    if s == "Assimilation":
+        return RewriteChannel.Assimilation()
+    if s == "Abstraction":
+        return RewriteChannel.Abstraction()
+    if s == "Anchored":
+        return RewriteChannel.Anchored()
+    return RewriteChannel.Reinforcement()
+
+fn bool_int(b: Bool) -> Int:
+    if b:
+        return 1
+    return 0
+
+fn base_rec(user_id: String, id: MemoryId, baseline: VersionSnap) -> Map[String, V]:
+    let uj = json.stringify(user_id)
+    let ej = json.stringify(vec_csv(baseline.embedding))
+    let p = id.prefix
+    let l = id.layer
+    let s = id.seq
+    let w = baseline.weight
+    let a = baseline.abstraction
+    let an = bool_int(baseline.anchored)
+    return rcpt_fixture("{{\"kind\": \"rcpt_base\", \"user_id\": {uj}, \"prefix\": {p}, \"layer\": {l}, \"seq\": {s}, \"emb_csv\": {ej}, \"weight\": {w}, \"abstraction\": {a}, \"anchored\": {an}}}")
+
+fn receipt_fields(receipt: RewriteReceipt, snap: VersionSnap) -> String:
+    let p = receipt.memory_id.prefix
+    let l = receipt.memory_id.layer
+    let s = receipt.memory_id.seq
+    let v = receipt.version
+    let ch = json.stringify(channel_text(receipt.channel))
+    let db = receipt.drift_before
+    let da = receipt.drift_after
+    let h = receipt.context_hash
+    let ts = receipt.timestamp
+    let ej = json.stringify(vec_csv(snap.embedding))
+    let w = snap.weight
+    let a = snap.abstraction
+    let an = bool_int(snap.anchored)
+    return "\"prefix\": {p}, \"layer\": {l}, \"seq\": {s}, \"version\": {v}, \"channel\": {ch}, \"drift_before\": {db}, \"drift_after\": {da}, \"context_hash\": {h}, \"timestamp\": {ts}, \"emb_csv\": {ej}, \"weight\": {w}, \"abstraction\": {a}, \"anchored\": {an}"
+
+fn rcpt_rec(user_id: String, receipt: RewriteReceipt, snap: VersionSnap) -> Map[String, V]:
+    let uj = json.stringify(user_id)
+    let f = receipt_fields(receipt, snap)
+    return rcpt_fixture("{{\"kind\": \"rcpt\", \"user_id\": {uj}, {f}}}")
+
+fn cold_rec(user_id: String, receipt: RewriteReceipt, snap: VersionSnap) -> Map[String, V]:
+    let uj = json.stringify(user_id)
+    let f = receipt_fields(receipt, snap)
+    return rcpt_fixture("{{\"kind\": \"rcpt_cold\", \"user_id\": {uj}, {f}}}")
+
+fn snap_from_body(body: String, version: Int) -> VersionSnap:
+    return VersionSnap(
+        version: version,
+        embedding: parse_vec(json_str(body, "emb_csv", "")),
+        weight: json_float(body, "weight", 0.0),
+        abstraction: json_float(body, "abstraction", 0.0),
+        anchored: json_int(body, "anchored", 0) == 1,
+    )
+
+fn receipt_from_body(body: String, version: Int) -> RewriteReceipt:
+    let id = MemoryId(prefix: json_int(body, "prefix", 0), layer: json_int(body, "layer", 0), seq: json_int(body, "seq", 0))
+    return RewriteReceipt(
+        memory_id: id,
+        version: version,
+        channel: channel_from_text(json_str(body, "channel", "Reinforcement")),
+        drift_before: json_float(body, "drift_before", 0.0),
+        drift_after: json_float(body, "drift_after", 0.0),
+        context_hash: json_int(body, "context_hash", 0),
+        timestamp: json_int(body, "timestamp", 0),
+    )
+
+fn append_row(store: RcptStore, path: String, rec: Map[String, V]) -> Result[Unit, MemoryError]:
+    if not fs.exists(path):
+        match create_segment(path, SegmentMeta(format: 1, embedder_id: store.meta.embedder_id, embedder_dim: store.meta.embedder_dim, calibration: store.meta.calibration, max_seq: 0)):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
+    return append_record(path, rec)
+
+## 纯内存 store（测试/占位；不读写段文件）
+pub fn rcpt_new_mem(embedder_id: String, dim: Int, calibration: Float) -> RcptStore:
+    let meta = SegmentMeta(format: 1, embedder_id: embedder_id, embedder_dim: dim, calibration: calibration, max_seq: 0)
+    return RcptStore(seg_path: "", cold_path: "", meta: meta, chains: empty_chains(), fifo: [], fifo_head: 0, online_cap: 1000000)
+
+## 打开/恢复：在线 rcpt 段顺序回放（base 行 + 凭证行），冷段回放归档快照并重建 FIFO
+pub fn rcpt_open(seg_path: String, cold_path: String, e_id: String, e_dim: Int, calibration: Float) -> Result[RcptStore, MemoryError]:
+    let meta = SegmentMeta(format: 1, embedder_id: e_id, embedder_dim: e_dim, calibration: calibration, max_seq: 0)
+    let mut store = RcptStore(seg_path: seg_path, cold_path: cold_path, meta: meta, chains: empty_chains(), fifo: [], fifo_head: 0, online_cap: 1000000)
+    if seg_path != "" and fs.exists(seg_path):
+        match read_segment(seg_path):
+            case Err(er) => return Err(er)
+            case Ok((_m, recs, _bad)):
+                for rec in recs:
+                    let body = json.stringify(rec)
+                    let kind = json_str(body, "kind", "")
+                    if kind == "rcpt_base":
+                        let id = MemoryId(prefix: json_int(body, "prefix", 0), layer: json_int(body, "layer", 0), seq: json_int(body, "seq", 0))
+                        let uid = json_str(body, "user_id", "")
+                        let base = snap_from_body(body, 0)
+                        let chain = RcptChain(id: id, user_id: uid, anchor: copy_vec(base.embedding), baseline: base, receipts: [], snaps: [], cold_snaps: [])
+                        let _ = store.chains.insert(chain_key(id), chain)
+                    else if kind == "rcpt":
+                        let ver = json_int(body, "version", 0)
+                        let rc = receipt_from_body(body, ver)
+                        let sn = snap_from_body(body, ver)
+                        let k = chain_key(rc.memory_id)
+                        match store.chains.get(k):
+                            case Some(chain):
+                                chain.receipts.push(rc)
+                                chain.snaps.push(sn)
+                            case None():
+                                assert(true)
+    if cold_path != "" and fs.exists(cold_path):
+        match read_segment(cold_path):
+            case Err(er) => return Err(er)
+            case Ok((_m, recs, _bad)):
+                for rec in recs:
+                    let body = json.stringify(rec)
+                    let kind = json_str(body, "kind", "")
+                    if kind == "rcpt_cold":
+                        let ver = json_int(body, "version", 0)
+                        let rc = receipt_from_body(body, ver)
+                        let sn = snap_from_body(body, ver)
+                        let k = chain_key(rc.memory_id)
+                        match store.chains.get(k):
+                            case Some(chain):
+                                # 凭证元数据已在线加载；未加载（段裁剪）则补入
+                                let mut has_rc = false
+                                for r in chain.receipts:
+                                    if r.version == ver:
+                                        has_rc = true
+                                if not has_rc:
+                                    chain.receipts.push(rc)
+                                # 从在线快照移出到冷快照
+                                let mut idx = -1
+                                let mut i = 0
+                                while i < chain.snaps.len():
+                                    if chain.snaps[i].version == ver:
+                                        idx = i
+                                        break
+                                    i = i + 1
+                                if idx >= 0:
+                                    let _ = chain.snaps.remove(idx)
+                                chain.cold_snaps.push(sn)
+                            case None():
+                                assert(true)
+    # 重建 FIFO：按链键升序 + 凭证版本升序，仅在线（不在冷快照集合中）
+    for (k, chain) in store.chains.items():
+        for r in chain.receipts:
+            let mut is_cold = false
+            for cs in chain.cold_snaps:
+                if cs.version == r.version:
+                    is_cold = true
+            if not is_cold:
+                store.fifo.push((k, r.version))
+    return Ok(store)
+
+## 测试/容量覆盖：设置在线凭证上限并立即触发 FIFO 归档
+pub fn rcpt_set_cap(store: RcptStore, cap: Int):
+    store.online_cap = cap
+    match rcpt_trim(store):
+        case Ok(_) => assert(true)
+        case Err(_) => assert(false)
+
+fn rcpt_trim(store: RcptStore) -> Result[Unit, MemoryError]:
+    while store.fifo.len() - store.fifo_head > store.online_cap:
+        let item = store.fifo[store.fifo_head]
+        store.fifo_head = store.fifo_head + 1
+        let k = item.0
+        let ver = item.1
+        match store.chains.get(k):
+            case Some(chain):
+                let mut idx = -1
+                let mut i = 0
+                while i < chain.snaps.len():
+                    if chain.snaps[i].version == ver:
+                        idx = i
+                        break
+                    i = i + 1
+                if idx >= 0:
+                    let sn = chain.snaps[idx]
+                    let arch = copy_snap(sn)
+                    let _ = chain.snaps.remove(idx)
+                    chain.cold_snaps.push(arch)
+                    let mut rc_opt: RewriteReceipt? = None
+                    for r in chain.receipts:
+                        if r.version == ver:
+                            rc_opt = Some(r)
+                    match rc_opt:
+                        case Some(rc):
+                            if store.cold_path != "":
+                                match append_row(store, store.cold_path, cold_rec(chain.user_id, rc, arch)):
+                                    case Err(er) => return Err(er)
+                                    case Ok(_) => assert(true)
+                        case None():
+                            assert(true)
+            case None():
+                assert(true)
+    return Ok(())
+
+## 追加凭证 + 版本快照（首次自动写 rcpt_base 基线行）；返回前触发 FIFO 归档
+pub fn rcpt_append(store: RcptStore, user_id: String, id: MemoryId, receipt: RewriteReceipt, snap: VersionSnap, baseline: VersionSnap) -> Result[Unit, MemoryError]:
+    let k = chain_key(id)
+    let mut exists = false
+    match store.chains.get(k):
+        case Some(_):
+            exists = true
+        case None():
+            assert(true)
+    if not exists:
+        let b = VersionSnap(version: 0, embedding: copy_vec(baseline.embedding), weight: baseline.weight, abstraction: baseline.abstraction, anchored: baseline.anchored)
+        let chain = RcptChain(id: id, user_id: user_id, anchor: copy_vec(baseline.embedding), baseline: b, receipts: [], snaps: [], cold_snaps: [])
+        let _ = store.chains.insert(k, chain)
+        if store.seg_path != "":
+            match append_row(store, store.seg_path, base_rec(user_id, id, b)):
+                case Err(er) => return Err(er)
+                case Ok(_) => assert(true)
+    match store.chains.get(k):
+        case Some(chain):
+            let s = copy_snap(snap)
+            chain.receipts.push(receipt)
+            chain.snaps.push(s)
+            if store.seg_path != "":
+                match append_row(store, store.seg_path, rcpt_rec(user_id, receipt, s)):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+            store.fifo.push((k, receipt.version))
+            return rcpt_trim(store)
+        case None():
+            return Err(MemoryError.Storage("rcpt chain missing"))
+
+pub fn rcpt_anchor(store: RcptStore, id: MemoryId) -> List[Float]?:
+    match store.chains.get(chain_key(id)):
+        case Some(chain):
+            return Some(chain.anchor)
+        case None():
+            return None
+
+pub fn rcpt_max_version(store: RcptStore, id: MemoryId) -> Int:
+    match store.chains.get(chain_key(id)):
+        case Some(chain):
+            let mut m = 0
+            for r in chain.receipts:
+                if r.version > m:
+                    m = r.version
+            return m
+        case None():
+            return 0
+
+pub fn rcpt_oldest_available(store: RcptStore, id: MemoryId) -> Int:
+    let m = rcpt_max_version(store, id)
+    let o = m - (rcpt_snapshot_keep() - 1)
+    if o < 0:
+        return 0
+    return o
+
+pub fn rcpt_archived_count(store: RcptStore, id: MemoryId) -> Int:
+    match store.chains.get(chain_key(id)):
+        case Some(chain):
+            return chain.cold_snaps.len()
+        case None():
+            return 0
+
+## trace：凭证元数据全链（含 v0 基线占位凭证）+ 归档数 + 窗口内最早可回滚版本
+pub fn rcpt_trace(store: RcptStore, id: MemoryId) -> TraceResult:
+    let mut list: List[RewriteReceipt] = []
+    let mut archived = 0
+    let mut oldest = 0
+    match store.chains.get(chain_key(id)):
+        case Some(chain):
+            list.push(RewriteReceipt(
+                memory_id: id,
+                version: 0,
+                channel: RewriteChannel.Reinforcement(),
+                drift_before: 0.0,
+                drift_after: 0.0,
+                context_hash: 0,
+                timestamp: 0,
+            ))
+            for r in chain.receipts:
+                list.push(r)
+            archived = chain.cold_snaps.len()
+            oldest = rcpt_oldest_available(store, id)
+        case None():
+            assert(true)
+    return TraceResult(receipts: list, archived_count: archived, oldest_available_version: oldest)
+
+## 快照读取（深拷贝返回）：先在线后冷存储；version 0 取基线快照
+pub fn rcpt_snapshot(store: RcptStore, id: MemoryId, version: Int) -> VersionSnap?:
+    match store.chains.get(chain_key(id)):
+        case Some(chain):
+            if version == 0:
+                return Some(copy_snap(chain.baseline))
+            for s in chain.snaps:
+                if s.version == version:
+                    return Some(copy_snap(s))
+            for s in chain.cold_snaps:
+                if s.version == version:
+                    return Some(copy_snap(s))
+            return None
+        case None():
+            return None
+
+## clear_user 子层：移除用户全部凭证链并返回移除的凭证条数（engine 计入 deleted_credentials）
+pub fn rcpt_clear_user(store: RcptStore, user_id: String) -> Int:
+    let mut removed = 0
+    let mut keys: List[String] = []
+    for (k, chain) in store.chains.items():
+        if chain.user_id == user_id:
+            removed = removed + chain.receipts.len()
+            keys.push(k)
+    for k in keys:
+        let _ = store.chains.remove(k)
+    return removed
+
+## clear_user compaction：物理重写在线/冷段，剔除目标用户行（P3 复扫残留 0）
+pub fn rcpt_clear_compact(store: RcptStore, user_id: String) -> Result[Unit, MemoryError]:
+    if store.seg_path != "" and fs.exists(store.seg_path):
+        match read_segment(store.seg_path):
+            case Err(er) => return Err(er)
+            case Ok((meta, recs, _bad)):
+                let mut kept: List[Map[String, V]] = []
+                for rec in recs:
+                    let body = json.stringify(rec)
+                    if json_str(body, "user_id", "") != user_id:
+                        kept.push(rec)
+                match rewrite_segment(store.seg_path, meta, kept):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+    if store.cold_path != "" and fs.exists(store.cold_path):
+        match read_segment(store.cold_path):
+            case Err(er) => return Err(er)
+            case Ok((meta, recs, _bad)):
+                let mut kept: List[Map[String, V]] = []
+                for rec in recs:
+                    let body = json.stringify(rec)
+                    if json_str(body, "user_id", "") != user_id:
+                        kept.push(rec)
+                match rewrite_segment(store.cold_path, meta, kept):
+                    case Err(er) => return Err(er)
+                    case Ok(_) => assert(true)
+    return Ok(())

@@ -83,6 +83,12 @@ pub enum Tk {
     Bang,
     /// %（C5 批 2026-12-09：取模运算符）
     Percent,
+    /// 位运算（RFC-0013）：& | ^ << >>
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
     PlusEq,
     MinusEq,
     StarEq,

@@ -147,6 +147,19 @@ pub struct Fact:
     anchored: Bool
     weight: Float
 
+pub struct Entity:
+    id: MemoryId
+    user_id: String
+    name: String
+    entity_type: String
+    embedding: List[Float]
+    weight: Float
+    abstraction: Float
+    access_count: Int
+    last_access: Int
+    activation: Float   # 扩散激活瞬时值，非持久状态（重启归 0）
+    anchored: Bool
+
 pub struct Relation:
     from: MemoryId
     to: MemoryId
@@ -175,7 +188,7 @@ pub struct ExperienceDraft:
     embedding: List[Float]
     source_fact_ids: List[MemoryId]
     conflicts_with: List[MemoryId]
-    guidance: String must len(1..=2048)
+    guidance: String   # T-DM3-06：长度 1..=2048 由 distill_experience 确定性校验拒绝（TC-33 可注入空/超长草稿）
 
 pub struct Experience:
     id: MemoryId

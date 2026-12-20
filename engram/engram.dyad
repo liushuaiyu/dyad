@@ -1,13 +1,13 @@
-# 跨包消费（use engram.{item}）只可见本文件顶层 pub 声明（包管理 v0 拼接语义），
-# 门面函数集随各任务在此 re-export；公共类型先行导出，门面 struct 随 T-DM1-07 落地。
+# 包入口（entry）：纳入包编译/测试范围；T-DM4-02 起包内本地模块随依赖方自动解析，
+# 宿主可直接 `use engram.{门面函数}`（多文件包支持，见 crates/cli/src/modules.rs）。
 ## engram — 包入口（entry）
 use error.{MemoryError}
 
 use api.{MemoryId, MemoryLayer, Role, Context, RecallReceipt, RetrievalQuery, RetrievalHit, RewritePolicy, RewriteReceipt, RewriteChannel, TraceResult, MigrationStatus, ReindexReport, ReindexItem, EpisodeFilter, Episode, Fact, Relation, TraceStep, TaskTrace, ExperienceDraft, Experience, FactDraft, RelationDraft, MemorySystemConfig}
 
-use storage.{SegmentMeta, checksum, encode_line, decode_body, create_segment, append_meta, append_record, append_tombstone, read_segment, verify_fingerprint, compact_segment, recover_next_seq, ns_load, ns_ensure}
+use storage.{SegmentMeta, checksum, encode_line, decode_body, create_segment, append_meta, append_record, append_tombstone, read_segment, verify_fingerprint, compact_segment, recover_next_seq, ns_load, ns_ensure, p3_scan_user}
 
-use engine.{commit_record}
+use engine.{commit_record, MemorySystem, ms_new, recall, commit_turn, submit_fact_drafts, submit_relation_drafts, consolidate, decay, clear_user, end_session, pin, set_token_counter, conflict_history, trace, rollback, rollback_experience, query_cold_archive, query_episodes, distill_experience, reindex_embeddings, reindex_status, reindex_pending, reindex_submit, upsert_entity, upsert_relation, delete_relation}
 
 use embedder.{Embedder, PhState, new_placeholder, is_local, embed, dim, id, default_calibration, cosine}
 
@@ -23,7 +23,10 @@ use api.{Context, Role}
 
 # 形态二入口纳入包编译与测试范围（T-DM1-11）：未导入的模块不会被 dyad check/test 加载。
 # 模块文件命名为 httpd 而非 http：http 是内建前缀（modules v0 NON_LOCAL），同名本地模块不可导入
-use httpd.{HttpState, http_state, http_serve, http_bind_ok}
+use httpd.{HttpState, http_state, http_serve, http_bind_ok, http_recall, http_commit_turn, http_query_episodes}
+
+# 形态三入口纳入包编译与测试范围（T-DM4-01）
+use mcp.{McpState, mcp_state, mcp_handle_line, mcp_serve, mcp_get_raw, mcp_get_str, mcp_get_int, mcp_get_float}
 
 # 性能基准模块（T-DM1-12）：同样纳入包编译范围
 use perf.{PerfStats, PerfBundle, perf_run}
@@ -122,7 +125,7 @@ fn test_episodic_wired_in():
     match new_placeholder(4):
         case Err(_) => assert(false)
         case Ok(e):
-            match ep_open("/tmp/engram_ep_wired/ns.jsonl", "/tmp/engram_ep_wired/ep.jsonl", "/tmp/engram_ep_wired/ep-cold.jsonl", e):
+            match ep_open("/tmp/engram_ep_wired/ns.jsonl", "/tmp/engram_ep_wired/ep.jsonl", "/tmp/engram_ep_wired/ep-cold.jsonl", "/tmp/engram_ep_wired/vec.jsonl", e):
                 case Err(_) => assert(false)
                 case Ok(ep):
                     let ctx = Context(user_id: "gina", session_id: 1, now: 100, query_text: "接线冒烟", query_embedding: [0.1, 0.2, 0.3, 0.4], recall_tokens: [], consumed: [], reply_text: "冒烟回复", reply_embedding: [0.5, 0.6, 0.7, 0.8])
@@ -146,3 +149,574 @@ fn test_index_wired_in():
     assert_eq(ce[0].seq, 2)
     let rebuilt = index_rebuild([Episode(id: MemoryId(prefix: 2, layer: 3, seq: 1), user_id: "gina", session_id: 1, role: Role.User(), content: "接线冒烟内容", created_at: 1, weight: 1.0, last_access: 1, access_count: 0, abstraction: 0.0, anchored: false, grounded_keys: [], embedding_ref: 0)])
     assert_eq(index_lookup(rebuilt, "冒烟").len(), 1)
+
+## ── T-DM4-02 源码包形态与三形态一致性（TC-15 / TC-18）───────────────
+
+struct FormsHit:
+    content: String
+    score: Float
+    token: Int
+    prefix: Int
+    layer: Int
+    seq: Int
+
+struct FormsSnapshot:
+    hit_content: String
+    hit_score: Float
+    hit_token: Int
+    hit_prefix: Int
+    hit_layer: Int
+    hit_seq: Int
+    commit_prefix: Int
+    commit_layer: Int
+    commit_seq: Int
+    episode_count: Int
+    trace_len: Int
+    trace_last_version: Int
+    trace_last_channel: String
+
+fn forms_last_token(ms: MemorySystem) -> Int:
+    let n = ms.receipts.len()
+    if n == 0:
+        return -1
+    return ms.receipts[n - 1].receipt.token
+
+fn forms_channel_name(x: RewriteChannel) -> String:
+    return match x:
+        case Reinforcement() => "Reinforcement"
+        case Assimilation() => "Assimilation"
+        case Abstraction() => "Abstraction"
+        case Anchored() => "Anchored"
+
+fn forms_floats_json(xs: List[Float]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + json.stringify(x + 0.0)
+        first = false
+    return out + "]"
+
+fn forms_lib_fixture(tag: String) -> MemorySystem?:
+    let dir = "/tmp/engram_forms_{tag}"
+    let _ = fs.remove_all(dir)
+    match new_placeholder(64):
+        case Err(_) => return None
+        case Ok(e):
+            let cfg = MemorySystemConfig(data_dir: dir, max_memory_mb: 512, enable_rtr: true, enable_distillation: true, event_queue_capacity: 8)
+            match ms_new(cfg, e):
+                case Ok(ms) => return Some(ms)
+                case Err(_) => return None
+
+fn forms_http_fixture(tag: String) -> HttpState?:
+    match forms_lib_fixture(tag):
+        case None() => return None
+        case Some(ms):
+            let mut tokens: Map[String, String] = {}
+            let _ = tokens.insert("tok-alice", "alice")
+            return Some(http_state(ms, tokens, "admin-secret"))
+
+fn forms_mcp_fixture(tag: String) -> McpState?:
+    match forms_lib_fixture(tag):
+        case None() => return None
+        case Some(ms):
+            return Some(mcp_state(ms))
+
+fn forms_build_snapshot(ms: MemorySystem, content: String, score: Float, token: Int, hp: Int, hl: Int, hs: Int, mid: MemoryId) -> FormsSnapshot?:
+    let hid = MemoryId(prefix: hp, layer: hl, seq: hs)
+    match query_episodes(ms, EpisodeFilter(user_id: "alice", session_id: None, from_ms: None, to_ms: None, role: None, limit: 50)):
+        case Err(_) => return None
+        case Ok(eps):
+            match trace(ms, "alice", hid):
+                case Err(_) => return None
+                case Ok(tr):
+                    let tl = tr.receipts.len()
+                    let mut lv = 0
+                    let mut lc = ""
+                    if tl > 0:
+                        lv = tr.receipts[tl - 1].version
+                        lc = forms_channel_name(tr.receipts[tl - 1].channel)
+                    return Some(FormsSnapshot(hit_content: content, hit_score: score, hit_token: token, hit_prefix: hp, hit_layer: hl, hit_seq: hs, commit_prefix: mid.prefix, commit_layer: mid.layer, commit_seq: mid.seq, episode_count: eps.len(), trace_len: tl, trace_last_version: lv, trace_last_channel: lc))
+
+fn forms_snapshot_eq(a: FormsSnapshot, b: FormsSnapshot) -> Bool:
+    if a.hit_content != b.hit_content:
+        return false
+    let d = a.hit_score - b.hit_score
+    let mut ad = d
+    if d < 0.0:
+        ad = 0.0 - d
+    if ad > 0.000001:
+        return false
+    if a.hit_token != b.hit_token:
+        return false
+    if a.hit_prefix != b.hit_prefix or a.hit_layer != b.hit_layer or a.hit_seq != b.hit_seq:
+        return false
+    if a.commit_prefix != b.commit_prefix or a.commit_layer != b.commit_layer or a.commit_seq != b.commit_seq:
+        return false
+    if a.episode_count != b.episode_count:
+        return false
+    if a.trace_len != b.trace_len or a.trace_last_version != b.trace_last_version:
+        return false
+    if a.trace_last_channel != b.trace_last_channel:
+        return false
+    return true
+
+## 形态一（库）：直接调用门面函数
+fn forms_snapshot_lib(ms: MemorySystem, e: Embedder) -> FormsSnapshot?:
+    let texts = ["deploy alpha", "storage beta", "retry gamma"]
+    let replies = ["answer one", "answer two", "answer three"]
+    let mut i = 0
+    while i < 3:
+        let t = texts[i]
+        let r = replies[i]
+        let q = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [])
+        match recall(ms, q):
+            case Err(_) => return None
+            case Ok(_) => assert(true)
+        let tok = forms_last_token(ms)
+        let now = i * 3600000
+        let ctx = Context(user_id: "alice", session_id: 1, now: now, query_text: t, query_embedding: embed(e, t), recall_tokens: [tok], consumed: [], reply_text: r, reply_embedding: embed(e, r))
+        match commit_turn(ms, ctx):
+            case Err(_) => return None
+            case Ok(_) => assert(true)
+        i = i + 1
+    let qt = RetrievalQuery(text: "deploy alpha", embedding: embed(e, "deploy alpha"), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    match recall(ms, qt):
+        case Err(_) => return None
+        case Ok(hits):
+            if hits.len() == 0:
+                return None
+            let h = hits[0]
+            let ctx2 = Context(user_id: "alice", session_id: 1, now: 10800000, query_text: "deploy alpha", query_embedding: embed(e, "deploy alpha"), recall_tokens: [h.recall_token], consumed: [h.id], reply_text: "answer four", reply_embedding: embed(e, "answer four"))
+            match commit_turn(ms, ctx2):
+                case Err(_) => return None
+                case Ok(mid):
+                    return forms_build_snapshot(ms, h.content, h.score, h.recall_token, h.id.prefix, h.id.layer, h.id.seq, mid)
+
+## 形态二（HTTP）：经鉴权 handler（token tok-alice → alice）
+fn forms_snapshot_http(st: HttpState, e: Embedder) -> FormsSnapshot?:
+    let texts = ["deploy alpha", "storage beta", "retry gamma"]
+    let replies = ["answer one", "answer two", "answer three"]
+    let mut i = 0
+    while i < 3:
+        let t = texts[i]
+        let r = replies[i]
+        let q = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [])
+        match http_recall(st, q, "tok-alice"):
+            case Err(_) => return None
+            case Ok(_) => assert(true)
+        let tok = forms_last_token(st.ms)
+        let now = i * 3600000
+        let ctx = Context(user_id: "alice", session_id: 1, now: now, query_text: t, query_embedding: embed(e, t), recall_tokens: [tok], consumed: [], reply_text: r, reply_embedding: embed(e, r))
+        match http_commit_turn(st, ctx, "tok-alice"):
+            case Err(_) => return None
+            case Ok(_) => assert(true)
+        i = i + 1
+    let qt = RetrievalQuery(text: "deploy alpha", embedding: embed(e, "deploy alpha"), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+    match http_recall(st, qt, "tok-alice"):
+        case Err(_) => return None
+        case Ok(hits):
+            if hits.len() == 0:
+                return None
+            let h = hits[0]
+            let ctx2 = Context(user_id: "alice", session_id: 1, now: 10800000, query_text: "deploy alpha", query_embedding: embed(e, "deploy alpha"), recall_tokens: [h.recall_token], consumed: [h.id], reply_text: "answer four", reply_embedding: embed(e, "answer four"))
+            match http_commit_turn(st, ctx2, "tok-alice"):
+                case Err(_) => return None
+                case Ok(mid):
+                    return forms_build_snapshot(st.ms, h.content, h.score, h.recall_token, h.id.prefix, h.id.layer, h.id.seq, mid)
+
+## 形态三（MCP）：经 stdio JSON-RPC 工具调用
+fn forms_q_args(uid: String, text: String, emb: String, layers: String) -> String:
+    let uj = json.stringify(uid)
+    let tj = json.stringify(text)
+    return "{{\"text\": {tj}, \"embedding\": {emb}, \"user_id\": {uj}, \"session_id\": 1, \"top_k\": 10, \"min_similarity\": 0.0, \"layers\": {layers}}}"
+
+fn forms_ctx_args(uid: String, sid: Int, now: Int, qtext: String, qemb: String, toks: String, consumed: String, rtext: String, remb: String) -> String:
+    let uj = json.stringify(uid)
+    let qj = json.stringify(qtext)
+    let rj = json.stringify(rtext)
+    return "{{\"user_id\": {uj}, \"session_id\": {sid}, \"now\": {now}, \"query_text\": {qj}, \"query_embedding\": {qemb}, \"recall_tokens\": {toks}, \"consumed\": {consumed}, \"reply_text\": {rj}, \"reply_embedding\": {remb}}}"
+
+fn forms_mcp_call(st: McpState, id: Int, tool: String, args: String) -> String:
+    let tj = json.stringify(tool)
+    let line = "{{\"jsonrpc\": \"2.0\", \"id\": {id}, \"method\": \"tools/call\", \"params\": {{\"name\": {tj}, \"arguments\": {args}}}}}"
+    match mcp_handle_line(st, line):
+        case Some(r) => return r
+        case None() => return ""
+
+fn forms_mcp_text(resp: String) -> String:
+    match mcp_get_raw(resp, "result"):
+        case None() => return ""
+        case Some(res):
+            match mcp_get_raw(res, "content"):
+                case None() => return ""
+                case Some(craw):
+                    match json.parse(craw):
+                        case Err(_) => return ""
+                        case Ok(xs):
+                            for item in xs:
+                                let raw = json.stringify(item)
+                                match mcp_get_str(raw, "text"):
+                                    case Some(t) => return t
+                                    case None() => assert(true)
+                            return ""
+
+fn forms_mcp_is_error(resp: String) -> Bool:
+    match mcp_get_raw(resp, "result"):
+        case None() => return true
+        case Some(res):
+            match mcp_get_raw(res, "isError"):
+                case Some(v) => return v == "true"
+                case None() => return false
+
+fn forms_parse_hit(raw: String) -> FormsHit?:
+    match mcp_get_str(raw, "content"):
+        case None() => return None
+        case Some(c):
+            match mcp_get_float(raw, "score"):
+                case None() => return None
+                case Some(sc):
+                    match mcp_get_int(raw, "recall_token"):
+                        case None() => return None
+                        case Some(tk):
+                            match mcp_get_raw(raw, "id"):
+                                case None() => return None
+                                case Some(idraw):
+                                    match mcp_get_int(idraw, "prefix"):
+                                        case None() => return None
+                                        case Some(p):
+                                            match mcp_get_int(idraw, "layer"):
+                                                case None() => return None
+                                                case Some(l):
+                                                    match mcp_get_int(idraw, "seq"):
+                                                        case None() => return None
+                                                        case Some(q):
+                                                            return Some(FormsHit(content: c, score: sc, token: tk, prefix: p, layer: l, seq: q))
+
+fn forms_first_hit(text: String) -> FormsHit?:
+    match json.parse(text):
+        case Err(_) => return None
+        case Ok(xs):
+            for item in xs:
+                return forms_parse_hit(json.stringify(item))
+            return None
+
+fn forms_parse_id_obj(text: String) -> MemoryId?:
+    match mcp_get_int(text, "prefix"):
+        case None() => return None
+        case Some(p):
+            match mcp_get_int(text, "layer"):
+                case None() => return None
+                case Some(l):
+                    match mcp_get_int(text, "seq"):
+                        case None() => return None
+                        case Some(s):
+                            return Some(MemoryId(prefix: p, layer: l, seq: s))
+
+fn forms_snapshot_mcp(st: McpState, e: Embedder) -> FormsSnapshot?:
+    let texts = ["deploy alpha", "storage beta", "retry gamma"]
+    let replies = ["answer one", "answer two", "answer three"]
+    let mut i = 0
+    let mut cid = 100
+    while i < 3:
+        let t = texts[i]
+        let r = replies[i]
+        let qargs = forms_q_args("alice", t, forms_floats_json(embed(e, t)), "[]")
+        let rr = forms_mcp_call(st, cid, "engram_recall", qargs)
+        cid = cid + 1
+        if forms_mcp_is_error(rr):
+            return None
+        let tok = forms_last_token(st.ms)
+        let now = i * 3600000
+        let cargs = forms_ctx_args("alice", 1, now, t, forms_floats_json(embed(e, t)), "[{tok}]", "[]", r, forms_floats_json(embed(e, r)))
+        let cr = forms_mcp_call(st, cid, "engram_commit_turn", cargs)
+        cid = cid + 1
+        if forms_mcp_is_error(cr):
+            return None
+        i = i + 1
+    let qargs2 = forms_q_args("alice", "deploy alpha", forms_floats_json(embed(e, "deploy alpha")), "[\"Episodic\"]")
+    let rr2 = forms_mcp_call(st, cid, "engram_recall", qargs2)
+    cid = cid + 1
+    if forms_mcp_is_error(rr2):
+        return None
+    match forms_first_hit(forms_mcp_text(rr2)):
+        case None() => return None
+        case Some(h):
+            let toks = "[{h.token}]"
+            let cons = "[{{\"prefix\": {h.prefix}, \"layer\": {h.layer}, \"seq\": {h.seq}}}]"
+            let cargs2 = forms_ctx_args("alice", 1, 10800000, "deploy alpha", forms_floats_json(embed(e, "deploy alpha")), toks, cons, "answer four", forms_floats_json(embed(e, "answer four")))
+            let cr2 = forms_mcp_call(st, cid, "engram_commit_turn", cargs2)
+            if forms_mcp_is_error(cr2):
+                return None
+            match forms_parse_id_obj(forms_mcp_text(cr2)):
+                case None() => return None
+                case Some(mid):
+                    return forms_build_snapshot(st.ms, h.content, h.score, h.token, h.prefix, h.layer, h.seq, mid)
+
+fn forms_count_sub(hay: String, needle: String) -> Int:
+    let mut n = 0
+    let mut rest = hay
+    let mut go = true
+    while go:
+        match rest.find(needle):
+            case None():
+                go = false
+            case Some(i):
+                n = n + 1
+                rest = rest.slice(i + needle.len(), rest.len())
+    return n
+
+fn test_tc15_forms_semantic_equivalence():
+    # TC-15：宿主 import 源码包（形态一）/ HTTP 形态（形态二）/ MCP 形态（形态三）
+    # 同一操作序列语义相等：content/score/recall_token/commit id/episode 数/版本链 receipt 值相等
+    match forms_lib_fixture("tc15_lib"):
+        case None() => assert(false)
+        case Some(ms):
+            let e = ms.embedder
+            match forms_snapshot_lib(ms, e):
+                case None() => assert(false)
+                case Some(sl):
+                    match forms_http_fixture("tc15_http"):
+                        case None() => assert(false)
+                        case Some(hst):
+                            match forms_snapshot_http(hst, hst.ms.embedder):
+                                case None() => assert(false)
+                                case Some(sh):
+                                    assert(forms_snapshot_eq(sl, sh))
+                                    match forms_mcp_fixture("tc15_mcp"):
+                                        case None() => assert(false)
+                                        case Some(mst):
+                                            match forms_snapshot_mcp(mst, mst.ms.embedder):
+                                                case None() => assert(false)
+                                                case Some(sm):
+                                                    assert(forms_snapshot_eq(sl, sm))
+                                                    assert(forms_snapshot_eq(sh, sm))
+                                                    assert_eq(sl.episode_count, 8)
+                                                    assert_eq(sl.commit_layer, 2)
+                                                    assert(sl.trace_len >= 1)
+                                                    assert_eq(sl.trace_last_channel, "Assimilation")
+
+fn test_tc18_single_facade_definition():
+    # TC-18：门面函数集全包仅 1 处定义（engine.dyad）；http/mcp 不重复实现业务门面；
+    # 三形态同用例回归（与 TC-15 同一快照对比）
+    let facades = ["recall", "commit_turn", "submit_fact_drafts", "submit_relation_drafts", "consolidate", "decay", "clear_user", "end_session", "set_token_counter", "pin", "conflict_history", "trace", "rollback", "rollback_experience", "query_cold_archive", "query_episodes", "distill_experience", "reindex_embeddings", "reindex_status", "reindex_pending", "reindex_submit", "upsert_entity", "upsert_relation", "delete_relation"]
+    match fs.list("engram"):
+        case Err(_) => assert(false)
+        case Ok(entries):
+            let mut files: List[String] = []
+            for name in entries:
+                if name.ends_with(".dyad"):
+                    files.push("engram/{name}")
+            assert(files.len() >= 10)
+            for fname in facades:
+                let needle = "fn {fname}("
+                let mut total = 0
+                let mut in_engine = 0
+                for path in files:
+                    match fs.read(path):
+                        case Err(_) => assert(false)
+                        case Ok(src):
+                            let c = forms_count_sub(src, needle)
+                            total = total + c
+                            if path == "engram/engine.dyad":
+                                in_engine = in_engine + c
+                assert_eq(total, 1)
+                assert_eq(in_engine, 1)
+    # 三形态同用例回归（独立 tag 再跑一遍，防状态串扰）
+    match forms_lib_fixture("tc18_lib"):
+        case None() => assert(false)
+        case Some(ms):
+            match forms_snapshot_lib(ms, ms.embedder):
+                case None() => assert(false)
+                case Some(sl):
+                    match forms_http_fixture("tc18_http"):
+                        case None() => assert(false)
+                        case Some(hst):
+                            match forms_snapshot_http(hst, hst.ms.embedder):
+                                case None() => assert(false)
+                                case Some(sh):
+                                    assert(forms_snapshot_eq(sl, sh))
+                                    match forms_mcp_fixture("tc18_mcp"):
+                                        case None() => assert(false)
+                                        case Some(mst):
+                                            match forms_snapshot_mcp(mst, mst.ms.embedder):
+                                                case None() => assert(false)
+                                                case Some(sm):
+                                                    assert(forms_snapshot_eq(sl, sm))
+
+## ── T-DM4-03 隐私验收 P1~P3 与出网禁令审计（TC-25）──────────────────
+
+## P2 行扫描：命中数（身份证 18 位 / 银行卡 16~19 位连续数字，排除浮点小数位；API Key 前缀形态）
+fn privacy_line_hits(line: String) -> Int:
+    let mut hits = 0
+    if line.contains("sk-") or line.contains("AKIA") or line.contains("ghp_") or line.contains("xoxb-") or line.contains("AIza"):
+        hits = hits + 1
+    let cps = line.codepoints()
+    let mut run = 0
+    let mut prev = 0
+    let mut i = 0
+    while i < cps.len():
+        let c = cps[i]
+        if c >= 48 and c <= 57:
+            if run == 0:
+                prev = 0
+                if i > 0:
+                    prev = cps[i - 1]
+            run = run + 1
+        else:
+            if run >= 16 and prev != 46 and c != 46:
+                hits = hits + 1
+            else if run == 17 and prev != 46 and (c == 88 or c == 120):
+                hits = hits + 1
+            run = 0
+        i = i + 1
+    if run >= 16 and prev != 46:
+        hits = hits + 1
+    return hits
+
+## 递归扫描目录下全部 .jsonl（段文件分布在 segments/ 与 cold/ 子目录）
+fn privacy_scan_dir(dir: String) -> Result[Int, String]:
+    let mut hits = 0
+    match fs.list(dir):
+        case Err(e) => return Err(e)
+        case Ok(names):
+            for name in names:
+                let p = dir + "/" + name
+                match fs.read(p):
+                    case Ok(text):
+                        if name.ends_with(".jsonl"):
+                            for line in text.split("\n"):
+                                hits = hits + privacy_line_hits(line)
+                    case Err(_):
+                        match privacy_scan_dir(p):
+                            case Ok(sub) => hits = hits + sub
+                            case Err(_) => assert(true)
+    return Ok(hits)
+
+fn privacy_seed_standard(ms: MemorySystem, e: Embedder, uid: String, sid: Int, base_now: Int) -> Bool:
+    let texts = ["项目会议纪要", "release notes alpha", "部署检查清单"]
+    let replies = ["纪要回复", "notes reply", "checklist reply"]
+    let mut i = 0
+    while i < 3:
+        let t = texts[i]
+        let q = RetrievalQuery(text: t, embedding: embed(e, t), user_id: uid, session_id: Some(sid), top_k: 10, min_similarity: 0.0, layers: [])
+        match recall(ms, q):
+            case Err(_) => return false
+            case Ok(_) => assert(true)
+        let tok = forms_last_token(ms)
+        let now = base_now + i * 3600000
+        let ctx = Context(user_id: uid, session_id: sid, now: now, query_text: t, query_embedding: embed(e, t), recall_tokens: [tok], consumed: [], reply_text: replies[i], reply_embedding: embed(e, replies[i]))
+        match commit_turn(ms, ctx):
+            case Err(_) => return false
+            case Ok(_) => assert(true)
+        i = i + 1
+    return true
+
+fn privacy_seed_experience(ms: MemorySystem, e: Embedder, uid: String) -> Bool:
+    let emb = embed(e, "deploy guide")
+    let mut steps: List[TraceStep] = []
+    steps.push(TraceStep(step_id: 1, op: "backup", args_digest: "sha256:tool-digest-1", is_key: true))
+    steps.push(TraceStep(step_id: 2, op: "deploy", args_digest: "sha256:tool-digest-2", is_key: true))
+    steps.push(TraceStep(step_id: 3, op: "verify", args_digest: "sha256:tool-digest-3", is_key: true))
+    let mut i = 0
+    while i < 3:
+        let tid = MemoryId(prefix: 0, layer: 0, seq: i)
+        let tr = TaskTrace(id: tid, user_id: uid, embedding: emb, steps: steps, success: true, reuse_count: 0, created_at: 100 + i)
+        let dr = ExperienceDraft(source_trace: tid, steps: steps, embedding: emb, source_fact_ids: [], conflicts_with: [], guidance: "经验指引：先备份再部署")
+        match distill_experience(ms, tr, dr):
+            case Err(_) => return false
+            case Ok(None()) => assert(i < 2)
+            case Ok(Some(_)) => assert_eq(i, 2)
+        i = i + 1
+    return true
+
+fn test_tc25_p123():
+    # ── P1：API 面无向量反演接口（签名审计）──
+    # 全包源码扫描：无反演/解码命名；api.dyad 轨迹字段仅 args_digest，无工具参数原文字段
+    let forbidden_p1 = ["unembed", "deembed", "invert_embed", "embedding_to_text", "detokenize", "reverse_embed", "embed_to_text", "reconstruct_text"]
+    # 出网禁令：内核无 HTTP client / socket 调用路径
+    let forbidden_net = ["http.get", "http.post", "http.put", "http.delete", "http.request", "http.send", "http.connect", "HttpClient", "socket", "TcpStream", "curl ", "wget "]
+    match fs.list("engram"):
+        case Err(_) => assert(false)
+        case Ok(entries):
+            let mut files: List[String] = []
+            for name in entries:
+                if name.ends_with(".dyad"):
+                    files.push("engram/{name}")
+            assert(files.len() >= 10)
+            for path in files:
+                match fs.read(path):
+                    case Err(_) => assert(false)
+                    case Ok(src):
+                        # 审计范围排除入口/测试文件自身（其中含禁词清单字面量）
+                        if path != "engram/engram.dyad":
+                            for tok in forbidden_p1:
+                                assert_eq(forms_count_sub(src, tok), 0)
+                            for tok in forbidden_net:
+                                assert_eq(forms_count_sub(src, tok), 0)
+                            if path == "engram/engine.dyad" or path == "engram/embedder.dyad" or path == "engram/storage.dyad":
+                                assert_eq(forms_count_sub(src, "http."), 0)
+                        if path == "engram/api.dyad":
+                            assert(src.contains("args_digest: String"))
+                            assert_eq(forms_count_sub(src, "args_raw"), 0)
+                            assert_eq(forms_count_sub(src, "tool_args"), 0)
+    # ── P2：JSONL 行扫描（身份证/银行卡/API Key 模式命中 == 0）──
+    match forms_lib_fixture("privacy_p2"):
+        case None() => assert(false)
+        case Some(ms):
+            let e = ms.embedder
+            assert(privacy_seed_standard(ms, e, "alice", 1, 0))
+            let eps: List[MemoryId] = [MemoryId(prefix: 0, layer: 2, seq: 0), MemoryId(prefix: 0, layer: 2, seq: 2), MemoryId(prefix: 0, layer: 2, seq: 4)]
+            let femb = embed(e, "发布使用JSONL")
+            let d = FactDraft(user_id: "alice", subject: "发布", predicate: "使用", object: "JSONL", embedding: femb, confidence: 0.9, critical: false, source_episodes: eps)
+            match submit_fact_drafts(ms, [d]):
+                case Ok(n) => assert_eq(n, 1)
+                case Err(_) => assert(false)
+            assert(privacy_seed_experience(ms, e, "alice"))
+            match consolidate(ms):
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
+            match decay(ms, 20000000):
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
+            match privacy_scan_dir(ms.config.data_dir):
+                case Ok(hits) => assert_eq(hits, 0)
+                case Err(_) => assert(false)
+            # 交互轨迹只存 args_digest（摘要可查，无工具参数原文字段）
+            match fs.read(ms.experiences.seg_path):
+                case Ok(text):
+                    assert(text.contains("sha256:tool-digest-1"))
+                case Err(_) => assert(false)
+    # ── P3：clear_user 后按完整 user_id 复扫 == 0；他用户完整 ──
+    match forms_lib_fixture("privacy_p3"):
+        case None() => assert(false)
+        case Some(ms):
+            let e = ms.embedder
+            assert(privacy_seed_standard(ms, e, "alice", 1, 0))
+            let eps: List[MemoryId] = [MemoryId(prefix: 0, layer: 2, seq: 0), MemoryId(prefix: 0, layer: 2, seq: 2), MemoryId(prefix: 0, layer: 2, seq: 4)]
+            let femb = embed(e, "发布使用JSONL")
+            let d = FactDraft(user_id: "alice", subject: "发布", predicate: "使用", object: "JSONL", embedding: femb, confidence: 0.9, critical: false, source_episodes: eps)
+            match submit_fact_drafts(ms, [d]):
+                case Ok(n) => assert_eq(n, 1)
+                case Err(_) => assert(false)
+            assert(privacy_seed_experience(ms, e, "alice"))
+            assert(privacy_seed_standard(ms, e, "bob", 2, 14400000))
+            match clear_user(ms, "alice"):
+                case Ok(_) => assert(true)
+                case Err(_) => assert(false)
+            let paths = [ms.seg_path, ms.episodic.cold_path, ms.episodic.vec_path, ms.semantic.seg_path, ms.graph.seg_path, ms.rcpts.seg_path, ms.rcpts.cold_path, ms.experiences.seg_path, ms.ns_path, ms.audit_path]
+            match p3_scan_user(paths, "alice", 0):
+                case Ok(r) => assert_eq(r, 0)
+                case Err(_) => assert(false)
+            # 非审计段物理无 alice 完整 user_id
+            for path in [ms.seg_path, ms.episodic.cold_path, ms.semantic.seg_path, ms.ns_path, ms.experiences.seg_path]:
+                if fs.exists(path):
+                    match fs.read(path):
+                        case Ok(text) => assert(text.contains("alice") == false)
+                        case Err(_) => assert(false)
+            # 他用户数据完整：bob recall 仍命中
+            let bq = RetrievalQuery(text: "项目会议纪要", embedding: embed(e, "项目会议纪要"), user_id: "bob", session_id: Some(2), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+            match recall(ms, bq):
+                case Ok(hits) => assert(hits.len() >= 1)
+                case Err(_) => assert(false)

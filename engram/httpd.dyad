@@ -202,19 +202,19 @@ fn unit_reply(reply: Channel[MemoryResponse]) -> Result[Bool, HttpError]:
         case Err(_) => return Err(http_error(Status.InternalServerError, "event loop did not reply"))
 
 ## ── 已实现端点（DM1 门面）──────────────────────────────────────────
-fn http_recall(st: HttpState, body: RetrievalQuery, token: String = "") -> Result[List[RetrievalHit], HttpError]:
+pub fn http_recall(st: HttpState, body: RetrievalQuery, token: String = "") -> Result[List[RetrievalHit], HttpError]:
     let uid = auth_user(st, token)?
     if body.user_id != uid:
         return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
     return dispatch_recall(st, body)
 
-fn http_commit_turn(st: HttpState, body: Context, token: String = "") -> Result[MemoryId, HttpError]:
+pub fn http_commit_turn(st: HttpState, body: Context, token: String = "") -> Result[MemoryId, HttpError]:
     let uid = auth_user(st, token)?
     if body.user_id != uid:
         return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))
     return dispatch_turn(st, body)
 
-fn http_query_episodes(st: HttpState, body: EpisodeFilter, token: String = "") -> Result[List[Episode], HttpError]:
+pub fn http_query_episodes(st: HttpState, body: EpisodeFilter, token: String = "") -> Result[List[Episode], HttpError]:
     let uid = auth_user(st, token)?
     if body.user_id != uid:
         return Err(http_error(Status.Forbidden, "token user mismatch: body.user_id"))

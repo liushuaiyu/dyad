@@ -18,6 +18,29 @@ fn assert_idempotent(src: &str) -> String {
 // ── 五示例验收：幂等 + 重解析稳定 ───────────────────────────
 
 #[test]
+fn bitwise_precedence_roundtrip() {
+    // RFC-0013：| < ^ < & < 移位 < +- < */% < 一元 < 后缀
+    let src = "fn main():\n    let x = 1 | 2 ^ 3 & 7 << 1 + 1 * 2\n";
+    let out = assert_idempotent(src);
+    assert_eq!(out, src);
+    let grouped = "fn main():\n    let x = (1 | 2) & 3\n";
+    let out2 = assert_idempotent(grouped);
+    assert_eq!(out2, grouped);
+}
+
+#[test]
+fn map_non_string_key_roundtrip() {
+    let src = "fn f():\n    let a = {1: \"x\", 2 + 1: \"y\"}\n    let b: Map[Bool, Int] = {true: 1, false: 0}\n    let c: Map[Int, Int] = {}\n";
+    let out = assert_idempotent(src);
+    assert!(out.contains("{1: \"x\", 2 + 1: \"y\"}"), "{out}");
+    assert!(
+        out.contains("Map[Bool, Int] = {true: 1, false: 0}"),
+        "{out}"
+    );
+    assert!(out.contains("Map[Int, Int] = {}"), "{out}");
+}
+
+#[test]
 fn five_examples_idempotent() {
     for name in [
         "main.dyad",

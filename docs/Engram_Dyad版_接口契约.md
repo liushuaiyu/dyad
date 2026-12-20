@@ -80,7 +80,7 @@ enum MemoryError {
 | `TraceResult` | SRS §6.3 | `oldest_available_version` 为 SNAPSHOT_KEEP=16 窗口内最早可回滚版本；归档不改可回滚性（Engram 03 §2.1） |
 | `ReindexReport` / `MigrationStatus` / `ReindexItem` | SRS §6.3 | `failed` 计数 = 无原文、归属不符或维度不符者；`status` 四态见 FR-G-05 |
 | `EpisodeFilter` / `EpisodeFilterOwned` | SRS §6.3 | `limit` 上限 1,000（must）；Owned 版本仅供跨线程投递 |
-| `FactDraft` / `RelationDraft` / `TaskTrace` / `TraceStep` / `ExperienceDraft` | SRS §5.1 | 嵌入字段必填且 dim 匹配（INV-4）；confidence∈[0,1]、strength∈(0,1]、guidance 1~2048 字符（must）；`FactDraft.critical` 由上层显式提交（缺省 false），内核不推断 |
+| `FactDraft` / `RelationDraft` / `TaskTrace` / `TraceStep` / `ExperienceDraft` | SRS §5.1 | 嵌入字段必填且 dim 匹配（INV-4）；confidence∈[0,1]、strength∈(0,1]（must）；guidance 1~2048 字符由 `distill_experience` 运行期校验拒绝（T-DM3-06：移除 must 以便 TC-33 可注入空/超长草稿）；`FactDraft.critical` 由上层显式提交（缺省 false），内核不推断 |
 | `Episode` / `Fact` / `Entity` / `Relation` / `Experience` | SRS §5.1 | `Entity` 不出 API；`Relation` 仅作 upsert_relation 输入不作查询结果；其余仅经查询/蒸馏接口返回 |
 | `RewritePolicy` / `RewriteReceipt` / `RewriteChannel` | SRS §6.5 | 内核内部类型；`RewriteReceipt.context_hash` 为 turn 序号 Int；**无保真度字段**（V1.5） |
 | `MemorySystemConfig` | SRS §6.6 | `data_dir` 必须已存在或可创建；`max_memory_mb` 仅接受 512/64；dim 上限校验在 engine/嵌入器初始化时执行（128/64），不在本结构构造时校验 |
@@ -155,11 +155,12 @@ Dyad 形态差异（相对 Engram 03 逐方法语义）：
 ```dyad
 enum Embedder {
     Placeholder(PhState),   // DM1 占位实现 placeholder-v1
-    HashFNV(HashState),     // DM3+：待 P1 RFC #8/#9（位运算+溢出语义）落地后新增
+    Remote(RemoteState),    // T-DM3-07 迁移远程路径测试形态（is_local=false；内核 embed 不调用，INV-8）
+    HashFNV(HashState),     // ✅ T-DM4-04（RFC-0013/0014）：FNV-1a 正式版 hash-v1（calibrate=0.06299407883487121）
 }
 
 // 派发函数（match 穷尽；语义对应 Engram 03 §4 五方法）
-fn is_local(e: Embedder) -> Bool        // Placeholder → true；远程实现不存在内核内变体（INV-8）
+fn is_local(e: Embedder) -> Bool        // Placeholder → true；Remote → false（仅迁移 pending/submit 携带指纹，不参与内核 embed，INV-8）
 fn embed(e: Embedder, text: String) -> List[Float]   // 单向映射：同文同向量、L2 归一化（‖v‖=1）
 fn dim(e: Embedder) -> Int              // 服务器档 ≤128、64 MB 档 ≤64，engine/嵌入器初始化时校验
 fn id(e: Embedder) -> String            // 写入段首元数据行指纹
@@ -168,7 +169,7 @@ fn calibrate(e: Embedder) -> Float      // 建议召回阈值；placeholder-v1 �
 
 - **行为/错误/调用时机**：以 Engram 03 §4 为权威。`embed` 不返回 Result——实现方不得 panic、不得阻塞（INV-8）；本地实现在循环内同步调用（仅维度迁移与 L1 命中路径）；远程实现只被上层在循环外调用，产出随 RetrievalQuery/Context/各 Draft/TaskTrace 提交。
 - **占位实现诚实边界**（衍生需求 §3.9）：码点求和不是好哈希，placeholder-v1 召回语义质量必然低于原文 hash-v1；`calibrate()` 阈值 DM1 实测校准后回填，不预设。
-- **enum 变体演进**：新增 `HashFNV` 变体属 breaking 变更，须同步修订本文并重新校准阈值（升级段头指纹触发 reindex）。
+- **enum 变体演进**：`HashFNV` 变体已按 breaking 流程落地（T-DM4-04）：`id()="hash-v1"`、`is_local()=true`、受控语料重新校准阈值 0.06299407883487121（positive_min=0.125988 / negative_max=0.0）；后续再新增变体须同步修订本文并重新校准阈值（升级段头指纹触发 reindex）。
 
 ## 5. 三形态映射契约
 
@@ -187,8 +188,9 @@ fn calibrate(e: Embedder) -> Float      // 建议召回阈值；placeholder-v1 �
 | 项 | 契约 |
 |---|---|
 | 服务器并发形态 | std.http.Server 当前为单线程顺序处理（interp 后端）——事件循环语义天然匹配，每请求经 `Channel[MemoryRequest](1024)` 入队；队列满降级：上层请求 join_timeout 超时 → 回投 `Busy`（衍生需求 §5） |
-| MCP stdio | `io.stdin_line()` 读请求行、stdout 写响应行；server 不主动写协议外内容（基础已备，DM4 交付） |
-| 出网禁令 | std.http 仅作本机服务监听；内核无任何 client 出网代码路径（代码审计项，衍生需求 §7.4） |
+| 形态一宿主导入（T-DM4-02） | 包内多文件模块解析落地（依赖包入口本地 `use` 递归载入，包内模块继承包名，pub/D0115 可见性）；宿主 `use engram.{recall, commit_turn, ...}` 直达 `engine.dyad` 定义（24 门面函数 + `MemorySystem`/类型/嵌入器构造）；`engram_mcp.dyad` 为 MCP 外部入口 |
+| MCP stdio（T-DM4-01） | `mcp.dyad`：`io.stdin_line()` 读请求行、stdout `println` 写响应行（仅协议消息，日志走 stderr）；方法 `initialize`/`ping`/`tools/list`/`tools/call`，通知（无 id）不产生响应行；协议错误码 -32700 解析错误 / -32600 非法请求 / -32601 方法不存在 / -32602 参数非法（未知工具、缺参、must 约束违规预校验）；工具业务错误 → result `isError:true` 且 content text 为 `{"error":{"type":"InvalidQuery|EmbedderMismatch|CapacityExceeded|Storage|CorruptedRecord|Busy|Internal","message":"..."}}`；工具 20 个（Engram 03 §5 表去 4 库形态专属）；`MemoryId` 参数接受 `"prefix:layer:seq"` 或 `{prefix,layer,seq}` 对象；返回 payload：List 结果直接数组、MemoryId 对象、计数 `{"count":n}`、Unit `{"ok":true}`、distill `{"experience":obj|null}` |
+| 出网禁令 | std.http 仅作本机服务监听；内核无任何 client 出网代码路径（T-DM4-03 源码审计 0 命中，见 `Engram_Dyad版_隐私与出网审计报告.md`） |
 
 ## 6. 跨模块不变量
 
@@ -208,3 +210,4 @@ fn calibrate(e: Embedder) -> Float      // 建议召回阈值；placeholder-v1 �
 | 2026-12-09 | T-DM1-02 落地修正：§3 写路径 `Result[Unit, MemoryError]` 全部改 `Result[Bool, MemoryError]`（7 处：clear_user/end_session/pin/rollback/rollback_experience/upsert_relation/delete_relation；`Ok` 返回 true） | Dyad 无法字面构造 Unit 值（`()` 是空元组类型），且 `Ok(())` 的 E 推断缺陷（得 `Result[(), ?]`，注解绑定无效）；engram/storage.dyad 实测定案 |
 | 2026-12-10 | C14 批回写：§3 上述 7 处写路径恢复 `Result[Unit, MemoryError]`（撤销上一行绕行）；engram 内部写路径同步（storage append_* 家族/verify_fingerprint、working wm_put 改 `Ok(())`） | Dyad C14 批落地：`()` 即 Unit 字面量，`Ok(())` 在 `Result[Unit, E]` 注解下 E 可推断（2026-12-09，全量测试绿）；engram 48/48 双后端回归通过 |
 | 2026-12-10 | 最新能力回改批：§2.3 `EmbedderMismatch` 改 RFC-0007 命名字段 `EmbedderMismatch(expected:, actual:)`；鉴权改 RFC-0010 `Headers` 形参（`Authorization: Bearer <token>` 优先，query token 兼容）；路由改 RFC-0011 段内后缀 `/v1/memories/:id:pin` 等；错误体改 RFC-0012 递归 JSON `{"error": <value>}` | Dyad RFC-0007/0010/0011/0012 与 Map 字面量/Channel 类型实参/try_send 均落地；engram 65/65 双后端绿 |
+| 2026-12-19 | T-DM4 回写：§5 形态层附加契约补「形态一宿主导入」（多文件包 `use engram.{门面}`）与「MCP stdio」细节（方法/错误码/工具错误 payload/参数与返回形态）；出网禁令注明审计报告 | DM4 实现定案（`mcp.dyad` + Dyad 多文件包支持） |

@@ -317,15 +317,21 @@ fn main():
     let _ = display(&dyad_interp::Value::Unit);
 }
 
-// ── http 仅 interp 后端（v1 决策，docs/标准库_v1.md §4）──
+// ── http server：interp/vm 双后端 parity（docs/标准库_v1.md §4）──
 
 #[test]
-fn http_server_rejected_on_vm() {
-    // Server 构造编译通过（BUILTIN_SINGLE 含 Server），运行时报明确错误
-    // 而非「未知调用目标」；单线程协作式调度下 accept 会阻塞整个调度器
-    let src = "fn main():\n    let s = Server(\":8000\", 1)\n";
-    let err = vm_run(src).expect_err("vm 应拒绝 http server");
-    assert!(err.contains("仅 interp 后端支持"), "{err}");
+fn http_server_constructs_on_vm() {
+    // Server 构造与路由注册在 vm 可用；端到端服务循环见 tests/http.rs
+    let src = "\
+fn main():
+    let s = Server(\":8000\", 1)
+    s.get(\"/x\", helper)
+
+fn helper() -> Result[String, String]:
+    return Ok(\"ok\")
+";
+    let (out, _) = vm_run(src).expect("vm 应支持 http server");
+    assert!(matches!(out, RunOutcome::Done(_)));
 }
 
 // ── http client（docs/标准库_v1.md §4.4）：有界阻塞调用，vm 复用 interp

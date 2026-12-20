@@ -157,3 +157,37 @@ fn tok(kind: Tk, text: &str, line: usize, col: usize) -> Token {
         col,
     }
 }
+
+#[test]
+fn generic_angle_bracket_reports_actual_token() {
+    // 2026-12-19（解析定位精度）：尖括号误写定位到实际 '<' 列并附期望 token '[' 与提示
+    let src =
+        "struct Entity:\n    name: String\n\nfn main():\n    let mut victims: List<Entity> = []\n";
+    let e = parse(src).unwrap_err();
+    assert_eq!(e.code, "D0006");
+    assert_eq!(
+        (e.line, e.col),
+        (5, 26),
+        "应指向实际 '<' 列：{}:{}",
+        e.line,
+        e.col
+    );
+    assert!(e.msg.contains("实际是 '<'"), "{}", e.msg);
+    assert!(e.msg.contains("此处应为 '['"), "{}", e.msg);
+    assert!(e.msg.contains("方括号"), "{}", e.msg);
+}
+
+#[test]
+fn generic_angle_bracket_close_reports_hint() {
+    // 词法括号平衡前提下的 '>' 误写（如 List[Int>]）：解析期定位到 '>' 并提示应写 ']'
+    let src = "fn f(xs: List[Int>]) -> Int:\n    return 1\n";
+    let e = parse(src).unwrap_err();
+    assert_eq!(e.code, "D0006");
+    assert!(e.msg.contains("实际是 '>'"), "{}", e.msg);
+    assert!(e.msg.contains("此处应为 ']'"), "{}", e.msg);
+}
+
+#[test]
+fn mut_param_parses() {
+    assert_ok("fn f(mut xs: List[Int]):\n    xs[0] = 1\n");
+}

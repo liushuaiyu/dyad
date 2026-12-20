@@ -212,7 +212,7 @@ pub fn hint_for(code: &str) -> &'static str {
         "D0119" => "本地模块文件名与内建前缀同名，`use x` 会优先按外部依赖解析：把文件改名（如 httpd.dyad），或写显式相对导入 `use ./x` 强制本地优先（fmt 会保留 `./`）",
         "D0120" => "在入口（或可达模块）中 use 该模块；若只想单独检查该文件，用 `dyad check <file>`（项目模式尊重传入路径）",
         "D0121" => "写入 Map 键 / List 下标需要可变根绑定：把声明改为 `let mut x = ...`",
-        "D0122" => "空 Map 字面量 `{}` 的值类型无法推断：写 `let m: Map[String, V] = {}`，或作为带 Map 类型的实参/返回值",
+        "D0122" => "空 Map 字面量 `{}` 的键/值类型无法推断：写 `let m: Map[K, V] = {}`（K 为 String/Int/Bool/Float），或作为带 Map 类型的实参/返回值",
         _ => "详见 docs/语法规格_EBNF_v0.1.md",
     }
 }

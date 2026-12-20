@@ -4,7 +4,7 @@
 # 阈值规则：正例最小相似度与负例最大相似度分离时取中点；不分离时取 negative_max（从严）。
 # 阈值实测后回填 embedder.default_calibration() 与衍生需求 §3.9（2026-12-09 实测）。
 ## calibrate — 校准报告（辅助入口，架构设计 §2）
-use embedder.{new_placeholder, embed, cosine}
+use embedder.{new_placeholder, new_hash_fnv, embed, cosine}
 
 use error.{MemoryError}
 
@@ -86,6 +86,35 @@ pub fn run_calibration(dim: Int) -> Result[CalibrateReport, MemoryError]:
                 t = 0.95
             return Ok(CalibrateReport(dim: dim, pair_count: pair_count, positive_min: positive_min, negative_max: negative_max, bins: bins, threshold: t))
 
+## hash-v1 受控语料校准（T-DM4-04）：同语料同口径，实测建议阈值回填
+pub fn run_calibration_hash(dim: Int) -> Result[CalibrateReport, MemoryError]:
+    match new_hash_fnv(dim):
+        case Err(e) => return Err(e)
+        case Ok(e):
+            let mut pair_count = 0
+            let mut positive_min = 1.0
+            let mut negative_max = 0.0
+            let mut bins: List[Int] = []
+            for j in 0..10:
+                bins.push(0)
+            for (a, b, related) in corpus():
+                let s = cosine(embed(e, a), embed(e, b))
+                pair_count = pair_count + 1
+                let k = bin_index(s)
+                bins[k] = bins[k] + 1
+                if related:
+                    if s < positive_min:
+                        positive_min = s
+                else:
+                    if s > negative_max:
+                        negative_max = s
+            let mut t = (positive_min + negative_max) / 2.0
+            if t <= 0.0:
+                t = 0.05
+            if t >= 1.0:
+                t = 0.95
+            return Ok(CalibrateReport(dim: dim, pair_count: pair_count, positive_min: positive_min, negative_max: negative_max, bins: bins, threshold: t))
+
 ## TC-30 入口：输出校准报告（相似度分布 + 建议阈值）
 fn main():
     match run_calibration(64):
@@ -102,6 +131,20 @@ fn main():
             log.info("suggested_threshold={t}")
         case Err(e):
             log.error("calibrate failed: {e}")
+    match run_calibration_hash(64):
+        case Ok(r):
+            let d = r.dim
+            let pc = r.pair_count
+            let pmin = r.positive_min
+            let nmax = r.negative_max
+            let t = r.threshold
+            let bs = r.bins
+            log.info("calibrate hash-v1 dim={d} pairs={pc}")
+            log.info("positive_min={pmin} negative_max={nmax}")
+            log.info("bins(0.1 width)={bs}")
+            log.info("suggested_threshold={t}")
+        case Err(e):
+            log.error("calibrate hash failed: {e}")
 
 fn expect_report(dim: Int) -> CalibrateReport:
     match run_calibration(dim):
@@ -128,6 +171,20 @@ fn test_tc30_calibration_deterministic():
     assert_eq(total, 10)
     assert(r1.threshold > 0.0)
     assert(r1.threshold < 1.0)
+
+fn test_hash_calibration_deterministic():
+    match run_calibration_hash(64):
+        case Ok(r1):
+            match run_calibration_hash(64):
+                case Ok(r2):
+                    assert_eq(r1.pair_count, 10)
+                    assert_eq(r1.positive_min, r2.positive_min)
+                    assert_eq(r1.negative_max, r2.negative_max)
+                    assert_eq(r1.threshold, r2.threshold)
+                    assert(r1.threshold > 0.0)
+                    assert(r1.threshold < 1.0)
+                case Err(_) => assert(false)
+        case Err(_) => assert(false)
 
 fn test_calibration_dim_cap_propagates():
     # dim 超 128 → 初始化失败透传（与 embedder.new_placeholder 同口径）

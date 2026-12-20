@@ -1,1 +1,1397 @@
-# mcp — 形态三入口（stdio JSON-RPC 适配层），T-DM4-01 填充；只解析+入队，不访问内核状态
+# mcp — 形态三入口（stdio 换行分隔 JSON-RPC 2.0 适配层），T-DM4-01
+# 原则：只做协议解析 / 参数装配 / 入队 / 错误映射，不直接访问内核状态（架构 §1）
+# stdout 只写协议消息（println）；日志一律走 log.warn/log.error（stderr）
+# 工具名映射沿用 Engram 03 §5：20 个工具；库形态专属 4 函数不暴露
+#   （set_token_counter / reindex_embeddings / reindex_pending / reindex_submit）
+# 全局治理（consolidate/decay/reindex_status）在 MCP stdio 本机信任边界下直接可用
+
+use error.{MemoryError}
+
+use api.{MemoryId, MemoryLayer, Role, RetrievalQuery, RetrievalHit, Context, Episode, EpisodeFilter, Fact, TraceResult, ReindexReport, Experience, ExperienceDraft, TaskTrace, TraceStep, FactDraft, RelationDraft, Relation, MemorySystemConfig, RewriteReceipt, RewriteChannel, MigrationStatus}
+
+use engine.{MemorySystem, MemoryRequest, MemoryResponse, ms_new, ms_enqueue, ms_loop_once, recall, commit_turn, conflict_history, trace, rollback, rollback_experience, consolidate, decay, reindex_status, submit_fact_drafts, submit_relation_drafts, query_cold_archive, distill_experience, upsert_entity, upsert_relation, delete_relation}
+
+use embedder.{Embedder, new_placeholder, embed}
+
+## 形态状态：内核 + 请求队列（单线程顺序处理，同 HTTP 形态）
+pub struct McpState:
+    ms: MemorySystem
+    queue: Channel[MemoryRequest]
+
+pub fn mcp_state(ms: MemorySystem) -> McpState:
+    let q = Channel[MemoryRequest](ms.config.event_queue_capacity)
+    return McpState(ms: ms, queue: q)
+
+## ── JSON 值提取辅助（V 单变量规则：每次重解析/按 raw 文本再解析）────────
+## get_raw 返回键对应值的 JSON 原文（对象/数组/标量均可）；缺键/非对象 → None
+pub fn mcp_get_raw(text: String, key: String) -> Option[String]:
+    let t = text.trim()
+    if not t.starts_with("{{"):
+        return None
+    match json.parse(t):
+        case Ok(m):
+            match m.get(key):
+                case Some(v) => return Some(json.stringify(v))
+                case None() => return None
+        case Err(_) => return None
+
+pub fn mcp_get_str(text: String, key: String) -> Option[String]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if not raw.starts_with("\""):
+                return None
+            match json.parse(raw):
+                case Ok(v) => return Some(v)
+                case Err(_) => return None
+
+fn mcp_is_number_raw(raw: String) -> Bool:
+    if raw.len() == 0:
+        return false
+    let cps = raw.codepoints()
+    let c0 = cps[0]
+    if c0 == 45:
+        return cps.len() > 1
+    if c0 >= 48 and c0 <= 57:
+        return true
+    return false
+
+pub fn mcp_get_int(text: String, key: String) -> Option[Int]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if not mcp_is_number_raw(raw):
+                return None
+            if raw.contains(".") or raw.contains("e") or raw.contains("E"):
+                return None
+            match json.parse(raw):
+                case Ok(v) => return Some(v)
+                case Err(_) => return None
+
+pub fn mcp_get_float(text: String, key: String) -> Option[Float]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if not mcp_is_number_raw(raw):
+                return None
+            match json.parse(raw):
+                case Ok(v) => return Some(v + 0.0)
+                case Err(_) => return None
+
+fn mcp_get_bool(text: String, key: String) -> Option[Bool]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if raw == "true":
+                return Some(true)
+            if raw == "false":
+                return Some(false)
+            return None
+
+fn mcp_get_floats(text: String, key: String) -> Option[List[Float]]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if not raw.starts_with("["):
+                return None
+            match json.parse(raw):
+                case Err(_) => return None
+                case Ok(xs):
+                    let mut out: List[Float] = []
+                    for x in xs:
+                        out.push(x + 0.0)
+                    return Some(out)
+
+fn mcp_get_strs(text: String, key: String) -> Option[List[String]]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if not raw.starts_with("["):
+                return None
+            match json.parse(raw):
+                case Err(_) => return None
+                case Ok(xs):
+                    let mut out: List[String] = []
+                    for x in xs:
+                        out.push(x)
+                    return Some(out)
+
+fn mcp_get_ints(text: String, key: String) -> Option[List[Int]]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if not raw.starts_with("["):
+                return None
+            match json.parse(raw):
+                case Err(_) => return None
+                case Ok(xs):
+                    let mut out: List[Int] = []
+                    for x in xs:
+                        out.push(x)
+                    return Some(out)
+
+## ── MemoryId / 层 / 角色解析 ─────────────────────────────────────────
+
+fn mcp_parse_id_text(s: String) -> Option[MemoryId]:
+    let parts = s.split(":")
+    if parts.len() != 3:
+        return None
+    let mut vals: List[Int] = []
+    for p in parts:
+        let pt = p.trim()
+        match pt.parse_int():
+            case Ok(v):
+                if v < 0:
+                    return None
+                vals.push(v)
+            case Err(_):
+                return None
+    if vals.len() != 3:
+        return None
+    return Some(MemoryId(prefix: vals[0], layer: vals[1], seq: vals[2]))
+
+## id 参数接受两种形态：字符串 "prefix:layer:seq" 或对象 {"prefix","layer","seq"}
+fn mcp_parse_id_raw(raw: String) -> Option[MemoryId]:
+    let t = raw.trim()
+    if t.starts_with("\""):
+        match json.parse(t):
+            case Ok(s) => return mcp_parse_id_text(s)
+            case Err(_) => return None
+    let p = mcp_get_int(t, "prefix")
+    let l = mcp_get_int(t, "layer")
+    let s = mcp_get_int(t, "seq")
+    match p:
+        case None() => return None
+        case Some(pv):
+            match l:
+                case None() => return None
+                case Some(lv):
+                    match s:
+                        case None() => return None
+                        case Some(sv):
+                            if pv < 0 or lv < 0 or sv < 0:
+                                return None
+                            return Some(MemoryId(prefix: pv, layer: lv, seq: sv))
+
+fn mcp_get_ids(text: String, key: String) -> Option[List[MemoryId]]:
+    match mcp_get_raw(text, key):
+        case None() => return None
+        case Some(raw):
+            if not raw.starts_with("["):
+                return None
+            match json.parse(raw):
+                case Err(_) => return None
+                case Ok(xs):
+                    let mut out: List[MemoryId] = []
+                    for item in xs:
+                        match mcp_parse_id_raw(json.stringify(item)):
+                            case Some(mid):
+                                out.push(mid)
+                            case None() => return None
+                    return Some(out)
+
+fn mcp_parse_layer(s: String) -> Option[MemoryLayer]:
+    if s == "Working":
+        return Some(MemoryLayer.Working())
+    if s == "Episodic":
+        return Some(MemoryLayer.Episodic())
+    if s == "Semantic":
+        return Some(MemoryLayer.Semantic())
+    if s == "Graph":
+        return Some(MemoryLayer.Graph())
+    if s == "Experience":
+        return Some(MemoryLayer.Experience())
+    return None
+
+fn mcp_parse_role(s: String) -> Option[Role]:
+    if s == "User":
+        return Some(Role.User())
+    if s == "Assistant":
+        return Some(Role.Assistant())
+    return None
+
+## ── 参数读取（required / optional）────────────────────────────────────
+
+fn mcp_req_str(text: String, key: String) -> Result[String, String]:
+    match mcp_get_str(text, key):
+        case Some(v) => return Ok(v)
+        case None() => return Err("missing or invalid string argument: {key}")
+
+fn mcp_req_int(text: String, key: String) -> Result[Int, String]:
+    match mcp_get_int(text, key):
+        case Some(v) => return Ok(v)
+        case None() => return Err("missing or invalid integer argument: {key}")
+
+fn mcp_req_float(text: String, key: String) -> Result[Float, String]:
+    match mcp_get_float(text, key):
+        case Some(v) => return Ok(v)
+        case None() => return Err("missing or invalid number argument: {key}")
+
+fn mcp_req_bool(text: String, key: String) -> Result[Bool, String]:
+    match mcp_get_bool(text, key):
+        case Some(v) => return Ok(v)
+        case None() => return Err("missing or invalid boolean argument: {key}")
+
+fn mcp_req_floats(text: String, key: String) -> Result[List[Float], String]:
+    match mcp_get_floats(text, key):
+        case Some(xs) => return Ok(xs)
+        case None() => return Err("missing or invalid number array argument: {key}")
+
+fn mcp_req_ints(text: String, key: String) -> Result[List[Int], String]:
+    match mcp_get_ints(text, key):
+        case Some(xs) => return Ok(xs)
+        case None() => return Err("missing or invalid integer array argument: {key}")
+
+fn mcp_req_id(text: String, key: String) -> Result[MemoryId, String]:
+    match mcp_get_raw(text, key):
+        case None() => return Err("missing argument: {key}")
+        case Some(raw):
+            match mcp_parse_id_raw(raw):
+                case Some(mid) => return Ok(mid)
+                case None() => return Err("invalid memory id argument: {key}")
+
+fn mcp_req_obj_raw(text: String, key: String) -> Result[String, String]:
+    match mcp_get_raw(text, key):
+        case None() => return Err("missing argument: {key}")
+        case Some(raw):
+            if raw == "null":
+                return Err("missing argument: {key}")
+            if not raw.starts_with("{{"):
+                return Err("argument must be an object: {key}")
+            return Ok(raw)
+
+fn mcp_opt_int(text: String, key: String) -> Int?:
+    return mcp_get_int(text, key)
+
+fn mcp_opt_bool(text: String, key: String, dflt: Bool) -> Bool:
+    match mcp_get_bool(text, key):
+        case Some(v) => return v
+        case None() => return dflt
+
+fn mcp_opt_ints(text: String, key: String) -> List[Int]:
+    match mcp_get_ints(text, key):
+        case Some(xs) => return xs
+        case None():
+            let mut empty: List[Int] = []
+            return empty
+
+fn mcp_opt_ids(text: String, key: String) -> List[MemoryId]:
+    match mcp_get_ids(text, key):
+        case Some(xs) => return xs
+        case None():
+            let mut empty: List[MemoryId] = []
+            return empty
+
+fn mcp_opt_raw(text: String, key: String, dflt: String) -> String:
+    match mcp_get_raw(text, key):
+        case None() => return dflt
+        case Some(raw):
+            if raw == "null":
+                return dflt
+            return raw
+
+## 对象数组 → 各元素 JSON 原文列表（用于 drafts / steps）
+fn mcp_parse_obj_array(text: String, key: String) -> Result[List[String], String]:
+    match mcp_get_raw(text, key):
+        case None() => return Err("missing argument: {key}")
+        case Some(raw):
+            if not raw.starts_with("["):
+                return Err("argument must be an array: {key}")
+            match json.parse(raw):
+                case Err(_) => return Err("argument must be an array: {key}")
+                case Ok(xs):
+                    let mut out: List[String] = []
+                    for item in xs:
+                        out.push(json.stringify(item))
+                    return Ok(out)
+
+## ── JSON 序列化（struct/enum 无法直接 json.stringify，手工逐字段编码）──
+
+fn mcp_id_json(x: MemoryId) -> String:
+    let p = x.prefix
+    let l = x.layer
+    let s = x.seq
+    return "{{\"prefix\": {p}, \"layer\": {l}, \"seq\": {s}}}"
+
+fn mcp_ids_json(xs: List[MemoryId]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + mcp_id_json(x)
+        first = false
+    return out + "]"
+
+fn mcp_floats_json(xs: List[Float]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + json.stringify(x + 0.0)
+        first = false
+    return out + "]"
+
+fn mcp_strs_json(xs: List[String]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + json.stringify(x)
+        first = false
+    return out + "]"
+
+fn mcp_layer_name(x: MemoryLayer) -> String:
+    return match x:
+        case Working() => "Working"
+        case Episodic() => "Episodic"
+        case Semantic() => "Semantic"
+        case Graph() => "Graph"
+        case Experience() => "Experience"
+
+fn mcp_role_name(x: Role) -> String:
+    return match x:
+        case User() => "User"
+        case Assistant() => "Assistant"
+
+fn mcp_channel_name(x: RewriteChannel) -> String:
+    return match x:
+        case Reinforcement() => "Reinforcement"
+        case Assimilation() => "Assimilation"
+        case Abstraction() => "Abstraction"
+        case Anchored() => "Anchored"
+
+fn mcp_status_name(x: MigrationStatus) -> String:
+    return match x:
+        case Idle() => "Idle"
+        case Running() => "Running"
+        case Succeeded() => "Succeeded"
+        case RolledBack() => "RolledBack"
+
+fn mcp_hit_json(h: RetrievalHit) -> String:
+    let idj = mcp_id_json(h.id)
+    let lj = json.stringify(mcp_layer_name(h.layer))
+    let sj = json.stringify(h.score + 0.0)
+    let cj = json.stringify(h.content)
+    let mut srj = "null"
+    match h.source_ref:
+        case Some(x):
+            srj = mcp_id_json(x)
+        case None():
+            assert(true)
+    let ej = mcp_floats_json(h.embedding)
+    let icj = json.stringify(h.is_critical)
+    let rt = h.recall_token
+    return "{{\"id\": {idj}, \"layer\": {lj}, \"score\": {sj}, \"content\": {cj}, \"source_ref\": {srj}, \"embedding\": {ej}, \"is_critical\": {icj}, \"recall_token\": {rt}}}"
+
+fn mcp_hits_json(xs: List[RetrievalHit]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + mcp_hit_json(x)
+        first = false
+    return out + "]"
+
+fn mcp_gk_json(ks: List[(String, String, String)]) -> String:
+    let mut out = "["
+    let mut first = true
+    for (a, b, c) in ks:
+        if not first:
+            out = out + ", "
+        let aj = json.stringify(a)
+        let bj = json.stringify(b)
+        let cj = json.stringify(c)
+        out = out + "[{aj}, {bj}, {cj}]"
+        first = false
+    return out + "]"
+
+fn mcp_episode_json(e: Episode) -> String:
+    let idj = mcp_id_json(e.id)
+    let uj = json.stringify(e.user_id)
+    let sid = e.session_id
+    let rj = json.stringify(mcp_role_name(e.role))
+    let cj = json.stringify(e.content)
+    let ca = e.created_at
+    let wj = json.stringify(e.weight + 0.0)
+    let la = e.last_access
+    let ac = e.access_count
+    let ab = json.stringify(e.abstraction + 0.0)
+    let an = json.stringify(e.anchored)
+    let gk = mcp_gk_json(e.grounded_keys)
+    let er = e.embedding_ref
+    return "{{\"id\": {idj}, \"user_id\": {uj}, \"session_id\": {sid}, \"role\": {rj}, \"content\": {cj}, \"created_at\": {ca}, \"weight\": {wj}, \"last_access\": {la}, \"access_count\": {ac}, \"abstraction\": {ab}, \"anchored\": {an}, \"grounded_keys\": {gk}, \"embedding_ref\": {er}}}"
+
+fn mcp_episodes_json(xs: List[Episode]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + mcp_episode_json(x)
+        first = false
+    return out + "]"
+
+fn mcp_fact_json(f: Fact) -> String:
+    let idj = mcp_id_json(f.id)
+    let sj = json.stringify(f.subject)
+    let pj = json.stringify(f.predicate)
+    let oj = json.stringify(f.object)
+    let cj = json.stringify(f.confidence + 0.0)
+    let ej = mcp_floats_json(f.embedding)
+    let crj = json.stringify(f.critical)
+    let abj = json.stringify(f.abstraction + 0.0)
+    let sej = mcp_ids_json(f.source_episodes)
+    let ca = f.created_at
+    let la = f.last_access
+    let ac = f.access_count
+    let anj = json.stringify(f.anchored)
+    let wj = json.stringify(f.weight + 0.0)
+    return "{{\"id\": {idj}, \"subject\": {sj}, \"predicate\": {pj}, \"object\": {oj}, \"confidence\": {cj}, \"embedding\": {ej}, \"critical\": {crj}, \"abstraction\": {abj}, \"source_episodes\": {sej}, \"created_at\": {ca}, \"last_access\": {la}, \"access_count\": {ac}, \"anchored\": {anj}, \"weight\": {wj}}}"
+
+fn mcp_facts_json(xs: List[Fact]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + mcp_fact_json(x)
+        first = false
+    return out + "]"
+
+fn mcp_receipt_json(r: RewriteReceipt) -> String:
+    let idj = mcp_id_json(r.memory_id)
+    let v = r.version
+    let chj = json.stringify(mcp_channel_name(r.channel))
+    let dbj = json.stringify(r.drift_before + 0.0)
+    let daj = json.stringify(r.drift_after + 0.0)
+    let chh = r.context_hash
+    let ts = r.timestamp
+    return "{{\"memory_id\": {idj}, \"version\": {v}, \"channel\": {chj}, \"drift_before\": {dbj}, \"drift_after\": {daj}, \"context_hash\": {chh}, \"timestamp\": {ts}}}"
+
+fn mcp_trace_json(t: TraceResult) -> String:
+    let mut out = "["
+    let mut first = true
+    for r in t.receipts:
+        if not first:
+            out = out + ", "
+        out = out + mcp_receipt_json(r)
+        first = false
+    let arr = out + "]"
+    let ac = t.archived_count
+    let old = t.oldest_available_version
+    return "{{\"receipts\": {arr}, \"archived_count\": {ac}, \"oldest_available_version\": {old}}}"
+
+fn mcp_report_json(r: ReindexReport) -> String:
+    let p = r.processed
+    let f = r.failed
+    let tot = r.total
+    let rj = json.stringify(r.running)
+    let od = r.old_dim
+    let nd = r.new_dim
+    let sj = json.stringify(mcp_status_name(r.status))
+    return "{{\"processed\": {p}, \"failed\": {f}, \"total\": {tot}, \"running\": {rj}, \"old_dim\": {od}, \"new_dim\": {nd}, \"status\": {sj}}}"
+
+fn mcp_step_json(s: TraceStep) -> String:
+    let sid = s.step_id
+    let oj = json.stringify(s.op)
+    let aj = json.stringify(s.args_digest)
+    let kj = json.stringify(s.is_key)
+    return "{{\"step_id\": {sid}, \"op\": {oj}, \"args_digest\": {aj}, \"is_key\": {kj}}}"
+
+fn mcp_steps_json(xs: List[TraceStep]) -> String:
+    let mut out = "["
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + mcp_step_json(x)
+        first = false
+    return out + "]"
+
+fn mcp_draft_json(d: ExperienceDraft) -> String:
+    let stj = mcp_id_json(d.source_trace)
+    let stp = mcp_steps_json(d.steps)
+    let emb = mcp_floats_json(d.embedding)
+    let sf = mcp_ids_json(d.source_fact_ids)
+    let cw = mcp_ids_json(d.conflicts_with)
+    let gj = json.stringify(d.guidance)
+    return "{{\"source_trace\": {stj}, \"steps\": {stp}, \"embedding\": {emb}, \"source_fact_ids\": {sf}, \"conflicts_with\": {cw}, \"guidance\": {gj}}}"
+
+fn mcp_experience_json(e: Experience) -> String:
+    let idj = mcp_id_json(e.id)
+    let dj = mcp_draft_json(e.draft)
+    let wj = json.stringify(e.weight + 0.0)
+    let abj = json.stringify(e.abstraction + 0.0)
+    let vj = json.stringify(e.value + 0.0)
+    let ac = e.access_count
+    let rc = e.reuse_count
+    let la = e.last_access
+    let anj = json.stringify(e.anchored)
+    let ver = e.version
+    let mut supj = "null"
+    match e.superseded_by:
+        case Some(x):
+            supj = mcp_id_json(x)
+        case None():
+            assert(true)
+    return "{{\"id\": {idj}, \"draft\": {dj}, \"weight\": {wj}, \"abstraction\": {abj}, \"value\": {vj}, \"access_count\": {ac}, \"reuse_count\": {rc}, \"last_access\": {la}, \"anchored\": {anj}, \"version\": {ver}, \"superseded_by\": {supj}}}"
+
+## ── 工具参数 → 公共类型装配 ──────────────────────────────────────────
+
+fn mcp_parse_query(args: String) -> Result[RetrievalQuery, String]:
+    let text = mcp_req_str(args, "text")?
+    let embedding = mcp_req_floats(args, "embedding")?
+    let user_id = mcp_req_str(args, "user_id")?
+    if user_id.len() < 1 or user_id.len() > 256:
+        return Err("user_id length must be 1..=256")
+    let top_k = mcp_req_int(args, "top_k")?
+    if top_k < 1 or top_k > 100:
+        return Err("top_k must be 1..=100")
+    let min_similarity = mcp_req_float(args, "min_similarity")?
+    let session_id = mcp_opt_int(args, "session_id")
+    let mut layers: List[MemoryLayer] = []
+    match mcp_get_raw(args, "layers"):
+        case None() => assert(true)
+        case Some(raw):
+            if raw != "null":
+                if not raw.starts_with("["):
+                    return Err("layers must be an array of strings")
+                match json.parse(raw):
+                    case Err(_) => return Err("layers must be an array of strings")
+                    case Ok(xs):
+                        for x in xs:
+                            match mcp_parse_layer(x):
+                                case Some(l):
+                                    layers.push(l)
+                                case None() => return Err("invalid layer: {x}")
+    return Ok(RetrievalQuery(text: text, embedding: embedding, user_id: user_id, session_id: session_id, top_k: top_k, min_similarity: min_similarity, layers: layers))
+
+fn mcp_parse_ctx(args: String) -> Result[Context, String]:
+    let user_id = mcp_req_str(args, "user_id")?
+    if user_id.len() < 1 or user_id.len() > 256:
+        return Err("user_id length must be 1..=256")
+    let session_id = mcp_req_int(args, "session_id")?
+    let now = mcp_req_int(args, "now")?
+    let query_text = mcp_req_str(args, "query_text")?
+    let query_embedding = mcp_req_floats(args, "query_embedding")?
+    let recall_tokens = mcp_req_ints(args, "recall_tokens")?
+    let consumed = mcp_opt_ids(args, "consumed")
+    let reply_text = mcp_req_str(args, "reply_text")?
+    let reply_embedding = mcp_req_floats(args, "reply_embedding")?
+    return Ok(Context(user_id: user_id, session_id: session_id, now: now, query_text: query_text, query_embedding: query_embedding, recall_tokens: recall_tokens, consumed: consumed, reply_text: reply_text, reply_embedding: reply_embedding))
+
+fn mcp_parse_episode_filter(args: String) -> Result[EpisodeFilter, String]:
+    let user_id = mcp_req_str(args, "user_id")?
+    if user_id.len() < 1 or user_id.len() > 256:
+        return Err("user_id length must be 1..=256")
+    let session_id = mcp_opt_int(args, "session_id")
+    let from_ms = mcp_opt_int(args, "from_ms")
+    let to_ms = mcp_opt_int(args, "to_ms")
+    let mut role: Role? = None
+    match mcp_get_raw(args, "role"):
+        case None() => assert(true)
+        case Some(raw):
+            if raw != "null":
+                match mcp_get_str(args, "role"):
+                    case None() => return Err("role must be User or Assistant")
+                    case Some(rs):
+                        match mcp_parse_role(rs):
+                            case Some(r):
+                                role = Some(r)
+                            case None() => return Err("role must be User or Assistant")
+    let limit = mcp_req_int(args, "limit")?
+    if limit < 1 or limit > 1000:
+        return Err("limit must be 1..=1000")
+    return Ok(EpisodeFilter(user_id: user_id, session_id: session_id, from_ms: from_ms, to_ms: to_ms, role: role, limit: limit))
+
+fn mcp_parse_fact_draft(raw: String) -> Result[FactDraft, String]:
+    let user_id = mcp_req_str(raw, "user_id")?
+    if user_id.len() < 1 or user_id.len() > 256:
+        return Err("user_id length must be 1..=256")
+    let subject = mcp_req_str(raw, "subject")?
+    let predicate = mcp_req_str(raw, "predicate")?
+    let object = mcp_req_str(raw, "object")?
+    let embedding = mcp_req_floats(raw, "embedding")?
+    let confidence = mcp_req_float(raw, "confidence")?
+    if confidence < 0.0 or confidence > 1.0:
+        return Err("confidence must be in [0, 1]")
+    let critical = mcp_opt_bool(raw, "critical", false)
+    let source_episodes = mcp_opt_ids(raw, "source_episodes")
+    return Ok(FactDraft(user_id: user_id, subject: subject, predicate: predicate, object: object, embedding: embedding, confidence: confidence, critical: critical, source_episodes: source_episodes))
+
+fn mcp_parse_relation_draft(raw: String) -> Result[RelationDraft, String]:
+    let user_id = mcp_req_str(raw, "user_id")?
+    if user_id.len() < 1 or user_id.len() > 256:
+        return Err("user_id length must be 1..=256")
+    let from_name = mcp_req_str(raw, "from_name")?
+    let to_name = mcp_req_str(raw, "to_name")?
+    let from_embedding = mcp_req_floats(raw, "from_embedding")?
+    let to_embedding = mcp_req_floats(raw, "to_embedding")?
+    let predicate = mcp_req_str(raw, "predicate")?
+    let strength = mcp_req_float(raw, "strength")?
+    let source_fact_ids = mcp_opt_ids(raw, "source_fact_ids")
+    return Ok(RelationDraft(user_id: user_id, from_name: from_name, to_name: to_name, from_embedding: from_embedding, to_embedding: to_embedding, predicate: predicate, strength: strength, source_fact_ids: source_fact_ids))
+
+fn mcp_parse_trace_step(raw: String) -> Result[TraceStep, String]:
+    let step_id = mcp_req_int(raw, "step_id")?
+    let op = mcp_req_str(raw, "op")?
+    let args_digest = mcp_req_str(raw, "args_digest")?
+    let is_key = mcp_req_bool(raw, "is_key")?
+    return Ok(TraceStep(step_id: step_id, op: op, args_digest: args_digest, is_key: is_key))
+
+fn mcp_parse_steps_raw(args: String, key: String) -> Result[List[TraceStep], String]:
+    let raws = mcp_parse_obj_array(args, key)?
+    let mut out: List[TraceStep] = []
+    for raw in raws:
+        match mcp_parse_trace_step(raw):
+            case Err(e) => return Err(e)
+            case Ok(s):
+                out.push(s)
+    return Ok(out)
+
+fn mcp_parse_task_trace(raw: String) -> Result[TaskTrace, String]:
+    let id = mcp_req_id(raw, "id")?
+    let user_id = mcp_req_str(raw, "user_id")?
+    if user_id.len() < 1 or user_id.len() > 256:
+        return Err("user_id length must be 1..=256")
+    let embedding = mcp_req_floats(raw, "embedding")?
+    let steps = mcp_parse_steps_raw(raw, "steps")?
+    let success = mcp_req_bool(raw, "success")?
+    let reuse_count = mcp_req_int(raw, "reuse_count")?
+    let created_at = mcp_req_int(raw, "created_at")?
+    return Ok(TaskTrace(id: id, user_id: user_id, embedding: embedding, steps: steps, success: success, reuse_count: reuse_count, created_at: created_at))
+
+fn mcp_parse_experience_draft(raw: String) -> Result[ExperienceDraft, String]:
+    let source_trace = mcp_req_id(raw, "source_trace")?
+    let steps = mcp_parse_steps_raw(raw, "steps")?
+    let embedding = mcp_req_floats(raw, "embedding")?
+    let source_fact_ids = mcp_opt_ids(raw, "source_fact_ids")
+    let conflicts_with = mcp_opt_ids(raw, "conflicts_with")
+    let guidance = mcp_req_str(raw, "guidance")?
+    return Ok(ExperienceDraft(source_trace: source_trace, steps: steps, embedding: embedding, source_fact_ids: source_fact_ids, conflicts_with: conflicts_with, guidance: guidance))
+
+## ── 错误映射 / 结果包装 ──────────────────────────────────────────────
+
+fn mcp_error_json(kind: String, msg: String) -> String:
+    let kj = json.stringify(kind)
+    let mj = json.stringify(msg)
+    return "{{\"error\": {{\"type\": {kj}, \"message\": {mj}}}}}"
+
+fn mcp_err_text(e: MemoryError) -> String:
+    return match e:
+        case InvalidQuery(m) => mcp_error_json("InvalidQuery", m)
+        case EmbedderMismatch(expected: old, actual: new) => mcp_error_json("EmbedderMismatch", "expected {old}, actual {new}")
+        case CapacityExceeded() => mcp_error_json("CapacityExceeded", "capacity exceeded")
+        case Storage(m) => mcp_error_json("Storage", m)
+        case CorruptedRecord(line) => mcp_error_json("CorruptedRecord", "corrupted record at line {line}")
+
+fn mcp_tool_ok(payload: String) -> String:
+    let pj = json.stringify(payload)
+    return "{{\"content\": [{{\"type\": \"text\", \"text\": {pj}}}], \"isError\": false}}"
+
+fn mcp_tool_err(err_text: String) -> String:
+    let pj = json.stringify(err_text)
+    return "{{\"content\": [{{\"type\": \"text\", \"text\": {pj}}}], \"isError\": true}}"
+
+fn mcp_ok_json() -> String:
+    return "{{\"ok\": true}}"
+
+fn mcp_count_json(n: Int) -> String:
+    return "{{\"count\": {n}}}"
+
+## ── 事件循环投递（与 HTTP 形态同构：入队 + 单次滴答 + 随行 Channel 回投）──
+
+fn mcp_dispatch_recall(st: McpState, q: RetrievalQuery) -> Result[List[RetrievalHit], String]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.Recall(q, reply)):
+        return Err(mcp_error_json("Busy", "event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    match reply.recv():
+        case Ok(MemoryResponse.Hits(r)):
+            return match r:
+                case Ok(v) => Ok(v)
+                case Err(e) => Err(mcp_err_text(e))
+        case Ok(_) => return Err(mcp_error_json("Internal", "unexpected reply variant"))
+        case Err(_) => return Err(mcp_error_json("Internal", "event loop did not reply"))
+
+fn mcp_dispatch_turn(st: McpState, ctx: Context) -> Result[MemoryId, String]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.CommitTurn(ctx, reply)):
+        return Err(mcp_error_json("Busy", "event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    match reply.recv():
+        case Ok(MemoryResponse.Id(r)):
+            return match r:
+                case Ok(v) => Ok(v)
+                case Err(e) => Err(mcp_err_text(e))
+        case Ok(_) => return Err(mcp_error_json("Internal", "unexpected reply variant"))
+        case Err(_) => return Err(mcp_error_json("Internal", "event loop did not reply"))
+
+fn mcp_dispatch_episodes(st: McpState, filter: EpisodeFilter) -> Result[List[Episode], String]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.QueryEpisodes(filter, reply)):
+        return Err(mcp_error_json("Busy", "event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    match reply.recv():
+        case Ok(MemoryResponse.Episodes(r)):
+            return match r:
+                case Ok(v) => Ok(v)
+                case Err(e) => Err(mcp_err_text(e))
+        case Ok(_) => return Err(mcp_error_json("Internal", "unexpected reply variant"))
+        case Err(_) => return Err(mcp_error_json("Internal", "event loop did not reply"))
+
+fn mcp_unit_reply(reply: Channel[MemoryResponse]) -> Result[Unit, String]:
+    match reply.recv():
+        case Ok(MemoryResponse.Unit(r)):
+            return match r:
+                case Ok(_) => Ok(())
+                case Err(e) => Err(mcp_err_text(e))
+        case Ok(_) => return Err(mcp_error_json("Internal", "unexpected reply variant"))
+        case Err(_) => return Err(mcp_error_json("Internal", "event loop did not reply"))
+
+fn mcp_dispatch_end_session(st: McpState, uid: String, sid: Int) -> Result[Unit, String]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.EndSession(uid, sid, reply)):
+        return Err(mcp_error_json("Busy", "event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    return mcp_unit_reply(reply)
+
+fn mcp_dispatch_pin(st: McpState, uid: String, mid: MemoryId, pinned: Bool) -> Result[Unit, String]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.Pin(uid, mid, pinned, reply)):
+        return Err(mcp_error_json("Busy", "event queue full"))
+    ms_loop_once(st.ms, st.queue)
+    return mcp_unit_reply(reply)
+
+## clear_user 经 ClearTask 跨 tick 分片推进（4 tick = 4 阶段），完成后回投
+fn mcp_dispatch_clear(st: McpState, uid: String) -> Result[Unit, String]:
+    let reply = Channel[MemoryResponse](1)
+    if not ms_enqueue(st.ms, st.queue, MemoryRequest.ClearUser(uid, reply)):
+        return Err(mcp_error_json("Busy", "event queue full"))
+    let mut ticks = 0
+    while ticks < 4:
+        ms_loop_once(st.ms, st.queue)
+        ticks = ticks + 1
+    return mcp_unit_reply(reply)
+
+## ── 工具处理器（每个工具：参数装配 → 门面调用 → content 包装）──────────
+
+fn mcp_call_recall(st: McpState, args: String) -> Result[String, String]:
+    let q = mcp_parse_query(args)?
+    match mcp_dispatch_recall(st, q):
+        case Ok(hits) => return Ok(mcp_tool_ok(mcp_hits_json(hits)))
+        case Err(et) => return Ok(mcp_tool_err(et))
+
+fn mcp_call_commit_turn(st: McpState, args: String) -> Result[String, String]:
+    let ctx = mcp_parse_ctx(args)?
+    match mcp_dispatch_turn(st, ctx):
+        case Ok(mid) => return Ok(mcp_tool_ok(mcp_id_json(mid)))
+        case Err(et) => return Ok(mcp_tool_err(et))
+
+fn mcp_call_submit_facts(st: McpState, args: String) -> Result[String, String]:
+    let raws = mcp_parse_obj_array(args, "drafts")?
+    let mut drafts: List[FactDraft] = []
+    for raw in raws:
+        let d = mcp_parse_fact_draft(raw)?
+        drafts.push(d)
+    match submit_fact_drafts(st.ms, drafts):
+        case Ok(n) => return Ok(mcp_tool_ok(mcp_count_json(n)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_submit_relations(st: McpState, args: String) -> Result[String, String]:
+    let raws = mcp_parse_obj_array(args, "drafts")?
+    let mut drafts: List[RelationDraft] = []
+    for raw in raws:
+        let d = mcp_parse_relation_draft(raw)?
+        drafts.push(d)
+    match submit_relation_drafts(st.ms, drafts):
+        case Ok(n) => return Ok(mcp_tool_ok(mcp_count_json(n)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_query_episodes(st: McpState, args: String) -> Result[String, String]:
+    let filter = mcp_parse_episode_filter(args)?
+    match mcp_dispatch_episodes(st, filter):
+        case Ok(xs) => return Ok(mcp_tool_ok(mcp_episodes_json(xs)))
+        case Err(et) => return Ok(mcp_tool_err(et))
+
+fn mcp_call_query_cold_archive(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let since_ms = mcp_req_int(args, "since_ms")?
+    let limit = mcp_req_int(args, "limit")?
+    match query_cold_archive(st.ms, uid, since_ms, limit):
+        case Ok(xs) => return Ok(mcp_tool_ok(mcp_episodes_json(xs)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_conflict_history(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let subject = mcp_req_str(args, "subject")?
+    let predicate = mcp_req_str(args, "predicate")?
+    match conflict_history(st.ms, uid, subject, predicate):
+        case Ok(fs) => return Ok(mcp_tool_ok(mcp_facts_json(fs)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_trace(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let mid = mcp_req_id(args, "id")?
+    match trace(st.ms, uid, mid):
+        case Ok(tr) => return Ok(mcp_tool_ok(mcp_trace_json(tr)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_pin(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let mid = mcp_req_id(args, "id")?
+    let pinned = mcp_req_bool(args, "pinned")?
+    match mcp_dispatch_pin(st, uid, mid, pinned):
+        case Ok(_) => return Ok(mcp_tool_ok(mcp_ok_json()))
+        case Err(et) => return Ok(mcp_tool_err(et))
+
+fn mcp_call_rollback(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let mid = mcp_req_id(args, "id")?
+    let version = mcp_req_int(args, "version")?
+    match rollback(st.ms, uid, mid, version):
+        case Ok(_) => return Ok(mcp_tool_ok(mcp_ok_json()))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_rollback_experience(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let mid = mcp_req_id(args, "id")?
+    let version = mcp_req_int(args, "version")?
+    match rollback_experience(st.ms, uid, mid, version):
+        case Ok(_) => return Ok(mcp_tool_ok(mcp_ok_json()))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_consolidate(st: McpState, args: String) -> Result[String, String]:
+    match consolidate(st.ms):
+        case Ok(n) => return Ok(mcp_tool_ok(mcp_count_json(n)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_decay(st: McpState, args: String) -> Result[String, String]:
+    let now = mcp_req_int(args, "now")?
+    match decay(st.ms, now):
+        case Ok(n) => return Ok(mcp_tool_ok(mcp_count_json(n)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_clear_user(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    match mcp_dispatch_clear(st, uid):
+        case Ok(_) => return Ok(mcp_tool_ok(mcp_ok_json()))
+        case Err(et) => return Ok(mcp_tool_err(et))
+
+fn mcp_call_end_session(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let sid = mcp_req_int(args, "session_id")?
+    match mcp_dispatch_end_session(st, uid, sid):
+        case Ok(_) => return Ok(mcp_tool_ok(mcp_ok_json()))
+        case Err(et) => return Ok(mcp_tool_err(et))
+
+fn mcp_call_distill(st: McpState, args: String) -> Result[String, String]:
+    let trace_raw = mcp_req_obj_raw(args, "trace")?
+    let draft_raw = mcp_req_obj_raw(args, "draft")?
+    let tr = mcp_parse_task_trace(trace_raw)?
+    let dr = mcp_parse_experience_draft(draft_raw)?
+    match distill_experience(st.ms, tr, dr):
+        case Ok(Some(exp)):
+            let ej = mcp_experience_json(exp)
+            return Ok(mcp_tool_ok("{{\"experience\": " + ej + "}}"))
+        case Ok(None()) => return Ok(mcp_tool_ok("{{\"experience\": null}}"))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_reindex_status(st: McpState, args: String) -> Result[String, String]:
+    let rep = reindex_status(st.ms)
+    return Ok(mcp_tool_ok(mcp_report_json(rep)))
+
+fn mcp_call_upsert_entity(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let name = mcp_req_str(args, "name")?
+    let entity_type = mcp_req_str(args, "entity_type")?
+    let embedding = mcp_req_floats(args, "embedding")?
+    match upsert_entity(st.ms, uid, name, entity_type, embedding):
+        case Ok(mid) => return Ok(mcp_tool_ok(mcp_id_json(mid)))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_upsert_relation(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let rel_raw = mcp_req_obj_raw(args, "rel")?
+    let from = mcp_req_id(rel_raw, "from")?
+    let to = mcp_req_id(rel_raw, "to")?
+    let predicate = mcp_req_str(rel_raw, "predicate")?
+    let strength = mcp_req_float(rel_raw, "strength")?
+    match upsert_relation(st.ms, uid, Relation(from: from, to: to, predicate: predicate, strength: strength)):
+        case Ok(_) => return Ok(mcp_tool_ok(mcp_ok_json()))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+fn mcp_call_delete_relation(st: McpState, args: String) -> Result[String, String]:
+    let uid = mcp_req_str(args, "user_id")?
+    let from = mcp_req_id(args, "from")?
+    let to = mcp_req_id(args, "to")?
+    let predicate = mcp_req_str(args, "predicate")?
+    match delete_relation(st.ms, uid, from, to, predicate):
+        case Ok(_) => return Ok(mcp_tool_ok(mcp_ok_json()))
+        case Err(er) => return Ok(mcp_tool_err(mcp_err_text(er)))
+
+## 工具名分发：Ok = 完整 result 对象 JSON；Err = 协议级错误消息（→ -32602）
+fn mcp_call_tool(st: McpState, name: String, args: String) -> Result[String, String]:
+    if name == "engram_recall":
+        return mcp_call_recall(st, args)
+    if name == "engram_commit_turn":
+        return mcp_call_commit_turn(st, args)
+    if name == "engram_submit_facts":
+        return mcp_call_submit_facts(st, args)
+    if name == "engram_submit_relations":
+        return mcp_call_submit_relations(st, args)
+    if name == "engram_query_episodes":
+        return mcp_call_query_episodes(st, args)
+    if name == "engram_query_cold_archive":
+        return mcp_call_query_cold_archive(st, args)
+    if name == "engram_conflict_history":
+        return mcp_call_conflict_history(st, args)
+    if name == "engram_trace":
+        return mcp_call_trace(st, args)
+    if name == "engram_pin":
+        return mcp_call_pin(st, args)
+    if name == "engram_rollback":
+        return mcp_call_rollback(st, args)
+    if name == "engram_rollback_experience":
+        return mcp_call_rollback_experience(st, args)
+    if name == "engram_consolidate":
+        return mcp_call_consolidate(st, args)
+    if name == "engram_decay":
+        return mcp_call_decay(st, args)
+    if name == "engram_clear_user":
+        return mcp_call_clear_user(st, args)
+    if name == "engram_end_session":
+        return mcp_call_end_session(st, args)
+    if name == "engram_distill_experience":
+        return mcp_call_distill(st, args)
+    if name == "engram_reindex_status":
+        return mcp_call_reindex_status(st, args)
+    if name == "engram_upsert_entity":
+        return mcp_call_upsert_entity(st, args)
+    if name == "engram_upsert_relation":
+        return mcp_call_upsert_relation(st, args)
+    if name == "engram_delete_relation":
+        return mcp_call_delete_relation(st, args)
+    return Err("unknown tool: {name}")
+
+## ── tools/list 定义（inputSchema 生成辅助）────────────────────────────
+
+fn mcp_prop(name: String, ty: String, desc: String) -> String:
+    let nj = json.stringify(name)
+    let tj = json.stringify(ty)
+    let dj = json.stringify(desc)
+    return "{nj}: {{\"type\": {tj}, \"description\": {dj}}}"
+
+fn mcp_prop_arr(name: String, item_ty: String, desc: String) -> String:
+    let nj = json.stringify(name)
+    let ij = json.stringify(item_ty)
+    let dj = json.stringify(desc)
+    return "{nj}: {{\"type\": \"array\", \"items\": {{\"type\": {ij}}}, \"description\": {dj}}}"
+
+fn mcp_join(xs: List[String]) -> String:
+    let mut out = ""
+    let mut first = true
+    for x in xs:
+        if not first:
+            out = out + ", "
+        out = out + x
+        first = false
+    return out
+
+fn mcp_tool_def(name: String, desc: String, props: List[String], req: List[String]) -> String:
+    let pj = mcp_join(props)
+    let rj = mcp_strs_json(req)
+    let nj = json.stringify(name)
+    let dj = json.stringify(desc)
+    return "{{\"name\": {nj}, \"description\": {dj}, \"inputSchema\": {{\"type\": \"object\", \"properties\": {{ {pj} }}, \"required\": {rj}}}}}"
+
+fn mcp_tools_list_json() -> String:
+    let mut defs: List[String] = []
+    defs.push(mcp_tool_def("engram_recall", "召回记忆（L1~L5 融合 Top-K，返回命中与召回凭据 token）", [mcp_prop("text", "string", "查询文本"), mcp_prop_arr("embedding", "number", "查询向量（dim 与嵌入器一致）"), mcp_prop("user_id", "string", "用户身份"), mcp_prop("top_k", "integer", "Top-K（1..=100）"), mcp_prop("min_similarity", "number", "最低相似度"), mcp_prop("session_id", "integer", "会话 id（可选）"), mcp_prop_arr("layers", "string", "层过滤：Working/Episodic/Semantic/Graph/Experience（空=全部）")], ["text", "embedding", "user_id", "top_k", "min_similarity"]))
+    defs.push(mcp_tool_def("engram_commit_turn", "提交一轮对话（凭据校验链 + 双 Episode + L1 + RTR 消费改写）", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("session_id", "integer", "会话 id"), mcp_prop("now", "integer", "Unix 毫秒"), mcp_prop("query_text", "string", "用户输入原文"), mcp_prop_arr("query_embedding", "number", "查询向量"), mcp_prop_arr("recall_tokens", "integer", "召回凭据 token 列表"), mcp_prop_arr("consumed", "object", "消费的记忆 id 列表（p:l:s 或对象）"), mcp_prop("reply_text", "string", "回复原文"), mcp_prop_arr("reply_embedding", "number", "回复向量")], ["user_id", "session_id", "now", "query_text", "query_embedding", "recall_tokens", "reply_text", "reply_embedding"]))
+    defs.push(mcp_tool_def("engram_submit_facts", "提交结构化事实草稿（巩固提交时写入）", [mcp_prop_arr("drafts", "object", "FactDraft 列表")], ["drafts"]))
+    defs.push(mcp_tool_def("engram_submit_relations", "提交关系草稿（实体合并 + 去重累边）", [mcp_prop_arr("drafts", "object", "RelationDraft 列表")], ["drafts"]))
+    defs.push(mcp_tool_def("engram_query_episodes", "按过滤条件查询情景记忆", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("session_id", "integer", "会话 id（可选）"), mcp_prop("from_ms", "integer", "时间下界（可选）"), mcp_prop("to_ms", "integer", "时间上界（可选）"), mcp_prop("role", "string", "User/Assistant（可选）"), mcp_prop("limit", "integer", "上限（1..=1000）")], ["user_id", "limit"]))
+    defs.push(mcp_tool_def("engram_query_cold_archive", "查询 L2 冷归档", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("since_ms", "integer", "时间下界"), mcp_prop("limit", "integer", "上限（1..=1000）")], ["user_id", "since_ms", "limit"]))
+    defs.push(mcp_tool_def("engram_conflict_history", "查询同键事实冲突历史", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("subject", "string", "主语"), mcp_prop("predicate", "string", "谓词")], ["user_id", "subject", "predicate"]))
+    defs.push(mcp_tool_def("engram_trace", "查询记忆改写版本链与窗口元数据", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("id", "string", "记忆 id（prefix:layer:seq）")], ["user_id", "id"]))
+    defs.push(mcp_tool_def("engram_pin", "设置/取消 L1 条目固定", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("id", "string", "记忆 id"), mcp_prop("pinned", "boolean", "是否固定")], ["user_id", "id", "pinned"]))
+    defs.push(mcp_tool_def("engram_rollback", "回滚记忆到指定版本快照", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("id", "string", "记忆 id"), mcp_prop("version", "integer", "目标版本")], ["user_id", "id", "version"]))
+    defs.push(mcp_tool_def("engram_rollback_experience", "回滚经验到指定版本快照", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("id", "string", "经验 id"), mcp_prop("version", "integer", "目标版本")], ["user_id", "id", "version"]))
+    defs.push(mcp_tool_def("engram_consolidate", "全局治理：L3 容量清理 + L4 孤儿节点回收", [], []))
+    defs.push(mcp_tool_def("engram_decay", "全局治理：L2/L3/经验半衰期衰减一轮", [mcp_prop("now", "integer", "当前时间（Unix 毫秒）")], ["now"]))
+    defs.push(mcp_tool_def("engram_clear_user", "清除用户全部记忆（墓碑→compaction→P3 复扫→审计）", [mcp_prop("user_id", "string", "用户身份")], ["user_id"]))
+    defs.push(mcp_tool_def("engram_end_session", "结束会话（清空 L1 含 pin 与该会话凭据）", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("session_id", "integer", "会话 id")], ["user_id", "session_id"]))
+    defs.push(mcp_tool_def("engram_distill_experience", "经验沉淀蒸馏（校验→V→保真→矛盾判定→入库）", [mcp_prop("trace", "object", "TaskTrace 对象"), mcp_prop("draft", "object", "ExperienceDraft 对象")], ["trace", "draft"]))
+    defs.push(mcp_tool_def("engram_reindex_status", "查询嵌入维度迁移状态", [], []))
+    defs.push(mcp_tool_def("engram_upsert_entity", "图谱实体显式纠错（规范名合并）", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("name", "string", "实体名"), mcp_prop("entity_type", "string", "实体类型"), mcp_prop_arr("embedding", "number", "实体嵌入")], ["user_id", "name", "entity_type", "embedding"]))
+    defs.push(mcp_tool_def("engram_upsert_relation", "图谱关系显式纠错（两端须已存在且同属主）", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("rel", "object", "Relation 对象（from/to/predicate/strength）")], ["user_id", "rel"]))
+    defs.push(mcp_tool_def("engram_delete_relation", "图谱关系删除", [mcp_prop("user_id", "string", "用户身份"), mcp_prop("from", "string", "起点实体 id"), mcp_prop("to", "string", "终点实体 id"), mcp_prop("predicate", "string", "谓词")], ["user_id", "from", "to", "predicate"]))
+    let body = mcp_join(defs)
+    return "{{\"tools\": [" + body + "]}}"
+
+## ── JSON-RPC 2.0 协议层 ──────────────────────────────────────────────
+
+fn mcp_resp_result(id_raw: String, result_json: String) -> String:
+    return "{{\"jsonrpc\": \"2.0\", \"id\": {id_raw}, \"result\": {result_json}}}"
+
+fn mcp_resp_error(id_raw: String, code: Int, message: String) -> String:
+    let mj = json.stringify(message)
+    return "{{\"jsonrpc\": \"2.0\", \"id\": {id_raw}, \"error\": {{\"code\": {code}, \"message\": {mj}}}}}"
+
+fn mcp_json_valid(text: String) -> Bool:
+    match json.parse(text):
+        case Ok(_) => return true
+        case Err(_) => return false
+
+fn mcp_init_result_json() -> String:
+    return "{{\"protocolVersion\": \"2024-11-05\", \"capabilities\": {{\"tools\": {{\"listChanged\": false}}}}, \"serverInfo\": {{\"name\": \"engram\", \"version\": \"0.1.0\"}}}}"
+
+fn mcp_handle_tools_call(st: McpState, id_raw: String, line: String) -> String:
+    match mcp_get_raw(line, "params"):
+        case None():
+            return mcp_resp_error(id_raw, -32602, "invalid params: missing params")
+        case Some(praw):
+            if praw == "null":
+                return mcp_resp_error(id_raw, -32602, "invalid params: missing params")
+            match mcp_get_str(praw, "name"):
+                case None():
+                    return mcp_resp_error(id_raw, -32602, "invalid params: missing tool name")
+                case Some(tname):
+                    let args = mcp_opt_raw(praw, "arguments", "{{}}")
+                    match mcp_call_tool(st, tname, args):
+                        case Ok(res_obj) => return mcp_resp_result(id_raw, res_obj)
+                        case Err(msg) => return mcp_resp_error(id_raw, -32602, msg)
+
+## 处理一行输入：Some(响应行) / None(通知或空行，不输出)
+pub fn mcp_handle_line(st: McpState, line: String) -> Option[String]:
+    let trimmed = line.trim()
+    if trimmed.len() == 0:
+        return None
+    if not trimmed.starts_with("{{"):
+        return Some(mcp_resp_error("null", -32600, "invalid request: JSON object expected"))
+    if not mcp_json_valid(trimmed):
+        return Some(mcp_resp_error("null", -32700, "parse error"))
+    let id_raw = mcp_get_raw(trimmed, "id")
+    let method = mcp_get_str(trimmed, "method")
+    match id_raw:
+        case None():
+            # JSON-RPC 通知（无 id）：不产生响应行
+            return None
+        case Some(idj):
+            match method:
+                case None():
+                    return Some(mcp_resp_error(idj, -32600, "invalid request: missing method"))
+                case Some(m):
+                    if m == "initialize":
+                        return Some(mcp_resp_result(idj, mcp_init_result_json()))
+                    if m == "ping":
+                        return Some(mcp_resp_result(idj, "{{}}"))
+                    if m == "tools/list":
+                        return Some(mcp_resp_result(idj, mcp_tools_list_json()))
+                    if m == "tools/call":
+                        return Some(mcp_handle_tools_call(st, idj, trimmed))
+                    return Some(mcp_resp_error(idj, -32601, "method not found: {m}"))
+
+## stdio 主循环：逐行读 stdin，响应写 stdout（仅协议消息）
+pub fn mcp_serve(st: McpState):
+    while true:
+        match io.stdin_line():
+            case None():
+                break
+            case Some(line):
+                match mcp_handle_line(st, line):
+                    case Some(resp):
+                        println(resp)
+                    case None():
+                        assert(true)
+
+## ── 测试（T-DM4-01 / TC-17）──────────────────────────────────────────
+
+fn mcp_test_fixture(tag: String) -> McpState?:
+    let dir = "/tmp/engram_mcp_{tag}"
+    let _ = fs.remove_all(dir)
+    match new_placeholder(64):
+        case Err(_) => return None
+        case Ok(e):
+            let cfg = MemorySystemConfig(data_dir: dir, max_memory_mb: 512, enable_rtr: true, enable_distillation: true, event_queue_capacity: 8)
+            match ms_new(cfg, e):
+                case Ok(ms) => return Some(mcp_state(ms))
+                case Err(_) => return None
+
+fn mcp_test_handle(st: McpState, line: String) -> String:
+    match mcp_handle_line(st, line):
+        case Some(r) => return r
+        case None() => return ""
+
+fn mcp_test_call_line(id: Int, tool: String, args: String) -> String:
+    let tj = json.stringify(tool)
+    return "{{\"jsonrpc\": \"2.0\", \"id\": {id}, \"method\": \"tools/call\", \"params\": {{\"name\": {tj}, \"arguments\": {args}}}}}"
+
+fn mcp_test_result_text(resp: String) -> String:
+    match mcp_get_raw(resp, "result"):
+        case None() => return ""
+        case Some(res):
+            match mcp_get_raw(res, "content"):
+                case None() => return ""
+                case Some(craw):
+                    match json.parse(craw):
+                        case Err(_) => return ""
+                        case Ok(xs):
+                            for item in xs:
+                                let raw = json.stringify(item)
+                                match mcp_get_str(raw, "text"):
+                                    case Some(t) => return t
+                                    case None() => assert(true)
+                            return ""
+
+fn mcp_test_is_error(resp: String) -> Bool:
+    match mcp_get_raw(resp, "result"):
+        case None() => return false
+        case Some(res):
+            match mcp_get_bool(res, "isError"):
+                case Some(b) => return b
+                case None() => return false
+
+fn mcp_test_error_code(resp: String) -> Int:
+    match mcp_get_raw(resp, "error"):
+        case None() => return 0
+        case Some(eraw):
+            match mcp_get_int(eraw, "code"):
+                case Some(c) => return c
+                case None() => return 0
+
+fn mcp_test_has(xs: List[String], target: String) -> Bool:
+    for x in xs:
+        if x == target:
+            return true
+    return false
+
+fn mcp_test_tool_names(resp: String) -> List[String]:
+    let mut names: List[String] = []
+    match mcp_get_raw(resp, "result"):
+        case None() => assert(true)
+        case Some(res):
+            match mcp_get_raw(res, "tools"):
+                case None() => assert(true)
+                case Some(traw):
+                    match json.parse(traw):
+                        case Err(_) => assert(true)
+                        case Ok(xs):
+                            for item in xs:
+                                let raw = json.stringify(item)
+                                match mcp_get_str(raw, "name"):
+                                    case Some(n):
+                                        names.push(n)
+                                    case None() => assert(true)
+    return names
+
+fn mcp_test_array_len(text: String) -> Int:
+    match json.parse(text):
+        case Err(_) => return -1
+        case Ok(xs):
+            let mut n = 0
+            for x in xs:
+                n = n + 1
+            return n
+
+fn mcp_test_first_hit_token(text: String) -> Int:
+    match json.parse(text):
+        case Err(_) => return -1
+        case Ok(xs):
+            for item in xs:
+                let raw = json.stringify(item)
+                match mcp_get_int(raw, "recall_token"):
+                    case Some(t) => return t
+                    case None() => assert(true)
+            return -1
+
+fn mcp_test_first_hit_id_raw(text: String) -> String:
+    match json.parse(text):
+        case Err(_) => return "null"
+        case Ok(xs):
+            for item in xs:
+                let raw = json.stringify(item)
+                match mcp_get_raw(raw, "id"):
+                    case Some(idr) => return idr
+                    case None() => assert(true)
+            return "null"
+
+fn mcp_test_vec_all(v: Float, dim: Int) -> String:
+    let mut out = "["
+    let mut i = 0
+    let vj = json.stringify(v + 0.0)
+    while i < dim:
+        if i > 0:
+            out = out + ", "
+        out = out + vj
+        i = i + 1
+    return out + "]"
+
+fn mcp_test_last_token(ms: MemorySystem) -> Int:
+    let n = ms.receipts.len()
+    if n == 0:
+        return -1
+    return ms.receipts[n - 1].receipt.token
+
+## 直接驱动内核播种 3 轮（0 / 1h / 2h），供 MCP commit_turn 成功路径用例使用
+fn mcp_test_seed_episodes(ms: MemorySystem, e: Embedder) -> Bool:
+    let texts = ["deploy alpha", "storage beta", "retry gamma"]
+    let replies = ["answer one", "answer two", "answer three"]
+    let mut i = 0
+    while i < 3:
+        let t = texts[i]
+        let q = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 10, min_similarity: 0.0, layers: [MemoryLayer.Episodic()])
+        let _ = recall(ms, q)
+        let tok = mcp_test_last_token(ms)
+        let now = i * 3600000
+        let ctx = Context(user_id: "alice", session_id: 1, now: now, query_text: t, query_embedding: embed(e, t), recall_tokens: [tok], consumed: [], reply_text: replies[i], reply_embedding: embed(e, replies[i]))
+        let _ = commit_turn(ms, ctx)
+        i = i + 1
+    return true
+
+fn test_tc17_mcp_protocol_initialize_and_tools_list():
+    # TC-17：initialize / 通知 / tools/list（20 工具、排除库形态专属 4 函数）/ 错误码 / stdout 纯协议
+    match mcp_test_fixture("proto"):
+        case None() => assert(false)
+        case Some(st):
+            let init = mcp_test_handle(st, "{{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\", \"params\": {{}}}}")
+            assert(init.starts_with("{{"))
+            assert(not init.contains("\n"))
+            assert_eq(mcp_get_str(init, "jsonrpc"), Some("2.0"))
+            assert_eq(mcp_get_raw(init, "id"), Some("1"))
+            match mcp_get_raw(init, "result"):
+                case Some(res):
+                    assert_eq(mcp_get_str(res, "protocolVersion"), Some("2024-11-05"))
+                    match mcp_get_raw(res, "serverInfo"):
+                        case Some(si) => assert_eq(mcp_get_str(si, "name"), Some("engram"))
+                        case None() => assert(false)
+                case None() => assert(false)
+            # 通知（无 id）不产生响应
+            match mcp_handle_line(st, "{{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}}"):
+                case None() => assert(true)
+                case Some(_) => assert(false)
+            # 空行忽略
+            match mcp_handle_line(st, "   "):
+                case None() => assert(true)
+                case Some(_) => assert(false)
+            # ping
+            let ping = mcp_test_handle(st, "{{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"ping\"}}")
+            assert_eq(mcp_get_raw(ping, "result"), Some("{{}}"))
+            # tools/list：20 个工具全量 + 排除库形态专属 4 函数
+            let tl = mcp_test_handle(st, "{{\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"tools/list\"}}")
+            let names = mcp_test_tool_names(tl)
+            assert_eq(names.len(), 20)
+            assert(mcp_test_has(names, "engram_recall"))
+            assert(mcp_test_has(names, "engram_commit_turn"))
+            assert(mcp_test_has(names, "engram_submit_facts"))
+            assert(mcp_test_has(names, "engram_submit_relations"))
+            assert(mcp_test_has(names, "engram_query_episodes"))
+            assert(mcp_test_has(names, "engram_query_cold_archive"))
+            assert(mcp_test_has(names, "engram_conflict_history"))
+            assert(mcp_test_has(names, "engram_trace"))
+            assert(mcp_test_has(names, "engram_pin"))
+            assert(mcp_test_has(names, "engram_rollback"))
+            assert(mcp_test_has(names, "engram_rollback_experience"))
+            assert(mcp_test_has(names, "engram_consolidate"))
+            assert(mcp_test_has(names, "engram_decay"))
+            assert(mcp_test_has(names, "engram_clear_user"))
+            assert(mcp_test_has(names, "engram_end_session"))
+            assert(mcp_test_has(names, "engram_distill_experience"))
+            assert(mcp_test_has(names, "engram_reindex_status"))
+            assert(mcp_test_has(names, "engram_upsert_entity"))
+            assert(mcp_test_has(names, "engram_upsert_relation"))
+            assert(mcp_test_has(names, "engram_delete_relation"))
+            assert(not mcp_test_has(names, "engram_set_token_counter"))
+            assert(not mcp_test_has(names, "engram_reindex_embeddings"))
+            assert(not mcp_test_has(names, "engram_reindex_pending"))
+            assert(not mcp_test_has(names, "engram_reindex_submit"))
+            # 协议错误码：未知方法 -32601 / 解析错误 -32700 / 非对象 -32600 / 未知工具 -32602
+            let unk = mcp_test_handle(st, "{{\"jsonrpc\": \"2.0\", \"id\": 4, \"method\": \"nope\"}}")
+            assert_eq(mcp_test_error_code(unk), -32601)
+            let bad = mcp_test_handle(st, "{{broken")
+            assert_eq(mcp_test_error_code(bad), -32700)
+            let nonobj = mcp_test_handle(st, "[1, 2]")
+            assert_eq(mcp_test_error_code(nonobj), -32600)
+            let libonly = mcp_test_handle(st, mcp_test_call_line(5, "engram_reindex_embeddings", "{{}}"))
+            assert_eq(mcp_test_error_code(libonly), -32602)
+
+fn test_tc17_mcp_tools_call_and_global_governance():
+    # TC-17：tools/call 往返；全局治理直接可用（无需令牌）；工具错误 isError；参数缺失 -32602
+    match mcp_test_fixture("calls"):
+        case None() => assert(false)
+        case Some(st):
+            let emb = mcp_test_vec_all(0.125, 64)
+            let recall_args = "{{\"text\": \"hello\", \"embedding\": {emb}, \"user_id\": \"alice\", \"top_k\": 5, \"min_similarity\": 0.0}}"
+            let r1 = mcp_test_handle(st, mcp_test_call_line(10, "engram_recall", recall_args))
+            assert(not mcp_test_is_error(r1))
+            assert_eq(mcp_test_result_text(r1), "[]")
+            # 全局治理直接可用（MCP stdio 本机信任边界）
+            let c1 = mcp_test_handle(st, mcp_test_call_line(11, "engram_consolidate", "{{}}"))
+            assert(not mcp_test_is_error(c1))
+            assert_eq(mcp_get_int(mcp_test_result_text(c1), "count"), Some(0))
+            let d1 = mcp_test_handle(st, mcp_test_call_line(12, "engram_decay", "{{\"now\": 1000}}"))
+            assert(not mcp_test_is_error(d1))
+            assert_eq(mcp_get_int(mcp_test_result_text(d1), "count"), Some(0))
+            let rs = mcp_test_handle(st, mcp_test_call_line(13, "engram_reindex_status", "{{}}"))
+            assert(not mcp_test_is_error(rs))
+            assert_eq(mcp_get_str(mcp_test_result_text(rs), "status"), Some("Idle"))
+            # 过滤查询 / 会话结束 / 空草稿批
+            let qe = mcp_test_handle(st, mcp_test_call_line(14, "engram_query_episodes", "{{\"user_id\": \"alice\", \"limit\": 10}}"))
+            assert_eq(mcp_test_result_text(qe), "[]")
+            let es = mcp_test_handle(st, mcp_test_call_line(15, "engram_end_session", "{{\"user_id\": \"alice\", \"session_id\": 1}}"))
+            assert_eq(mcp_get_bool(mcp_test_result_text(es), "ok"), Some(true))
+            let sf = mcp_test_handle(st, mcp_test_call_line(16, "engram_submit_facts", "{{\"drafts\": []}}"))
+            assert_eq(mcp_get_int(mcp_test_result_text(sf), "count"), Some(0))
+            # 门面业务错误 → result.isError=true + error.type=InvalidQuery
+            let tr = mcp_test_handle(st, mcp_test_call_line(17, "engram_trace", "{{\"user_id\": \"alice\", \"id\": \"0:2:1\"}}"))
+            assert(mcp_test_is_error(tr))
+            match mcp_get_raw(mcp_test_result_text(tr), "error"):
+                case Some(er) => assert_eq(mcp_get_str(er, "type"), Some("InvalidQuery"))
+                case None() => assert(false)
+            # 参数缺失 → 协议级 -32602
+            let miss = mcp_test_handle(st, mcp_test_call_line(18, "engram_recall", "{{\"text\": \"hi\"}}"))
+            assert_eq(mcp_test_error_code(miss), -32602)
+
+fn test_tc17_mcp_recall_commit_roundtrip():
+    # TC-17：MCP 工具全链往返（submit_facts → recall → commit_turn → query_episodes）
+    match mcp_test_fixture("round"):
+        case None() => assert(false)
+        case Some(st):
+            let ms = st.ms
+            let e = ms.embedder
+            assert(mcp_test_seed_episodes(ms, e))
+            # 1) engram_submit_facts：3 条跨 2h Episode 为证据 → Fact 落库
+            let femb = mcp_floats_json(embed(e, "deployusesdyad"))
+            let drafts = "[{{\"user_id\": \"alice\", \"subject\": \"deploy\", \"predicate\": \"uses\", \"object\": \"dyad\", \"embedding\": {femb}, \"confidence\": 0.9, \"critical\": false, \"source_episodes\": [{{\"prefix\": 0, \"layer\": 2, \"seq\": 0}}, {{\"prefix\": 0, \"layer\": 2, \"seq\": 2}}, {{\"prefix\": 0, \"layer\": 2, \"seq\": 4}}]}}]"
+            let sf = mcp_test_handle(st, mcp_test_call_line(20, "engram_submit_facts", "{{\"drafts\": {drafts}}}"))
+            assert(not mcp_test_is_error(sf))
+            assert_eq(mcp_get_int(mcp_test_result_text(sf), "count"), Some(1))
+            # 2) engram_recall（Semantic 层）：命中 Fact 并取得召回凭据 token
+            let qemb = mcp_floats_json(embed(e, "deployusesdyad"))
+            let rargs = "{{\"text\": \"deploy uses dyad\", \"embedding\": {qemb}, \"user_id\": \"alice\", \"session_id\": 1, \"top_k\": 5, \"min_similarity\": 0.0, \"layers\": [\"Semantic\"]}}"
+            let rc = mcp_test_handle(st, mcp_test_call_line(21, "engram_recall", rargs))
+            assert(not mcp_test_is_error(rc))
+            let rtext = mcp_test_result_text(rc)
+            assert_eq(mcp_test_array_len(rtext), 1)
+            let tok = mcp_test_first_hit_token(rtext)
+            let hit_id_raw = mcp_test_first_hit_id_raw(rtext)
+            assert(tok >= 0)
+            # 3) engram_commit_turn：凭据校验链通过 → 双 Episode 写入（返回 Assistant id）
+            let cemb = mcp_floats_json(embed(e, "deployusesdyad"))
+            let c_reply_emb = mcp_floats_json(embed(e, "ok reply"))
+            let cargs = "{{\"user_id\": \"alice\", \"session_id\": 1, \"now\": 9000000, \"query_text\": \"deploy uses dyad\", \"query_embedding\": {cemb}, \"recall_tokens\": [{tok}], \"consumed\": [{hit_id_raw}], \"reply_text\": \"ok reply\", \"reply_embedding\": {c_reply_emb}}}"
+            let ct = mcp_test_handle(st, mcp_test_call_line(22, "engram_commit_turn", cargs))
+            assert(not mcp_test_is_error(ct))
+            let ctext = mcp_test_result_text(ct)
+            assert_eq(mcp_get_int(ctext, "layer"), Some(2))
+            match mcp_get_int(ctext, "seq"):
+                case Some(sv) => assert(sv >= 6)
+                case None() => assert(false)
+            # 4) engram_query_episodes：原 6 条 + 新 2 条 = 8 条
+            let qe = mcp_test_handle(st, mcp_test_call_line(23, "engram_query_episodes", "{{\"user_id\": \"alice\", \"limit\": 50}}"))
+            assert_eq(mcp_test_array_len(mcp_test_result_text(qe)), 8)

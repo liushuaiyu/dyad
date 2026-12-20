@@ -90,6 +90,51 @@ fn flatten_items(prog: &dyad_syntax::Program) -> Vec<dyad_syntax::ast::Item> {
         .collect()
 }
 
+/// 依赖包多文件支持（T-DM4-02）：沿包内本地 use 递归收集全部可达源文件的顶层声明名，
+/// 供 `use <pkg>.<item>` 的 E_USE_ITEM 预校验（真实可见性由 modules 的 pub/D0115 判定）。
+/// 返回 (全部声明名, 包内是否存在本地 use 模块)。
+fn collect_pkg_decls(
+    root: &Path,
+    file: &Path,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<String>,
+) -> Result<bool, String> {
+    let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    if !seen.insert(canon) {
+        return Ok(false);
+    }
+    let src = std::fs::read_to_string(file)
+        .map_err(|e| format!("E_MISSING: 读取依赖包源文件 {} 失败：{e}", file.display()))?;
+    let prog = parse_src(&src, &format!("依赖包文件 {}", file.display()), file)?;
+    for n in decl_names(&prog) {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    let mut has_local = false;
+    for it in &prog.items {
+        if let dyad_syntax::ast::Item::Use(u) = it {
+            if u.is_py || u.path.is_empty() {
+                continue;
+            }
+            if crate::modules::is_builtin_prefix(&u.path[0]) {
+                continue;
+            }
+            has_local = true;
+            let mut p = file.parent().unwrap_or(root).to_path_buf();
+            for seg in &u.path {
+                p.push(seg);
+            }
+            p.set_extension("dyad");
+            if p.is_file() {
+                let sub = collect_pkg_decls(root, &p, seen, out)?;
+                has_local = has_local || sub;
+            }
+        }
+    }
+    Ok(has_local)
+}
+
 pub fn load_project(manifest_dir: &Path) -> Result<Project, String> {
     load_project_with_main(manifest_dir, None)
 }
@@ -106,7 +151,8 @@ pub fn load_project_with_main(
     let mut dep_items: Vec<dyad_syntax::ast::Item> = Vec::new();
     let mut seen: HashMap<String, String> = HashMap::new(); // 声明名 → 来源包
     let mut pkg_decls: HashMap<String, Vec<String>> = HashMap::new();
-    // C12：函数体内孤儿 doc 注释（依赖包 + 主程序合并，fmt 旁路复原用）
+    let mut pkg_has_local = false; // 任一依赖包入口含本地模块 use → 走模块化路径
+                                   // C12：函数体内孤儿 doc 注释（依赖包 + 主程序合并，fmt 旁路复原用）
     let mut dep_orphan_docs: Vec<(usize, usize, String)> = Vec::new();
     for pkg in &pkgs {
         let entry_path = pkg.root.join(&pkg.entry);
@@ -118,7 +164,11 @@ pub fn load_project_with_main(
             )
         })?;
         let mut prog = parse_src(&src, &format!("依赖包 {}", pkg.name), &entry_path)?;
-        let names = decl_names(&prog);
+        // 多文件包：递归收集包内全部可达声明（入口 + 本地 use 模块）
+        let mut names: Vec<String> = Vec::new();
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let local = collect_pkg_decls(&pkg.root, &entry_path, &mut seen_files, &mut names)?;
+        pkg_has_local = pkg_has_local || local;
         for n in &names {
             if let Some(prev) = seen.get(n) {
                 return Err(format!(
@@ -146,10 +196,10 @@ pub fn load_project_with_main(
         .unwrap_or("main")
         .to_string();
     let main_prog = parse_src(&main_src, &main_stem, &main_path)?;
-    let has_local = main_prog
-        .items
-        .iter()
-        .any(|it| matches!(it, dyad_syntax::ast::Item::Use(u) if crate::modules::is_local_use(u)));
+    let has_local = pkg_has_local
+        || main_prog.items.iter().any(
+            |it| matches!(it, dyad_syntax::ast::Item::Use(u) if crate::modules::is_local_use(u)),
+        );
 
     // use 条目校验（仅主程序；`py` 走 FFI，内建前缀跳过）：
     // 包依赖保持既有 E_USE_ITEM 语义；本地文件模块（模块系统 v0）交由解析器
@@ -475,9 +525,81 @@ fn copy_dir_filtered(src: &Path, dest: &Path, exclude: &[&str]) -> Result<usize,
     Ok(copied)
 }
 
-/// `dyad publish [dir]`（docs/包管理_v0.md §4 收口）：校验 → 全量检查 →
-/// 拷入本地 registry `<name>/<version>/`（不允许覆盖）→ 写哈希 sidecar `<version>.sha256`
-pub fn cmd_publish(dir_arg: &str) -> Result<(), String> {
+/// 从源文本剥掉顶层 `fn test_*`（含紧邻的 `##` 文档注释）：`dyad publish --strip-tests`
+/// 用。Dyad 顶层项从列 0 开始，函数体缩进；因此遇到下一个列 0 非空行即测试函数结束。
+/// 仅做语法形状剥离（不解析 AST），保持其余文本原样（含空行/注释/字符串）。
+pub fn strip_test_fns(src: &str) -> String {
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let is_test_fn = |line: &str| {
+        let l = line.trim_end_matches(['\r', '\n']);
+        let rest = l.strip_prefix("pub ").unwrap_or(l);
+        rest.strip_prefix("fn test_")
+            .map(|after| {
+                after
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    };
+    let is_top_level = |line: &str| {
+        let l = line.trim_end_matches(['\r', '\n']);
+        !l.is_empty() && !l.starts_with([' ', '\t'])
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        if is_top_level(lines[i]) && is_test_fn(lines[i]) {
+            // 回退移除紧邻的文档注释（属于该测试函数）
+            while matches!(out.last(), Some(l) if l.starts_with("##")) {
+                out.pop();
+            }
+            i += 1;
+            // 跳过缩进函数体与空行，直到下一个顶层行
+            while i < lines.len() {
+                let l = lines[i].trim_end_matches(['\r', '\n']);
+                if l.trim().is_empty() || l.starts_with([' ', '\t']) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    out.concat()
+}
+
+/// 递归剥离目录下全部 `.dyad` 文件的顶层 `fn test_*`，返回被改写的文件数
+fn strip_tests_in_dir(dir: &Path) -> Result<usize, String> {
+    let mut changed = 0usize;
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("E_PUBLISH: 读取 {} 失败：{e}", dir.display()))?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            changed += strip_tests_in_dir(&p)?;
+        } else if p.extension().and_then(|s| s.to_str()) == Some("dyad") {
+            let src = std::fs::read_to_string(&p)
+                .map_err(|e| format!("E_PUBLISH: 读取 {} 失败：{e}", p.display()))?;
+            let stripped = strip_test_fns(&src);
+            if stripped != src {
+                std::fs::write(&p, stripped)
+                    .map_err(|e| format!("E_PUBLISH: 写 {} 失败：{e}", p.display()))?;
+                changed += 1;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// `dyad publish [dir] [--strip-tests]`（docs/包管理_v0.md §4 收口）：校验 → 全量检查 →
+/// 拷入本地 registry `<name>/<version>/`（不允许覆盖）→ 写哈希 sidecar `<version>.sha256`。
+/// `--strip-tests`：发布副本剥掉顶层 `fn test_*`（测试与发布产物分离，T-DM4-02）。
+pub fn cmd_publish(dir_arg: &str, strip_tests: bool) -> Result<(), String> {
     let mdir = find_manifest_dir(Path::new(dir_arg))
         .ok_or("E_PUBLISH: 未找到 dyad.toml（dyad publish [dir]）")?;
     let manifest = dyad_pkg::manifest::load_manifest(&mdir)?;
@@ -547,12 +669,22 @@ pub fn cmd_publish(dir_arg: &str) -> Result<(), String> {
     }
     std::fs::create_dir_all(&pkg_root)
         .map_err(|e| format!("E_PUBLISH: 创建 {} 失败：{e}", pkg_root.display()))?;
-    let hash = dyad_pkg::hash::dir_hash(&mdir, &[".git", "dyad.lock"])?;
     let n_files = copy_dir_filtered(&mdir, &dest, &[".git", "dyad.lock"])?;
+    let mut stripped_files = 0usize;
+    if strip_tests {
+        stripped_files = strip_tests_in_dir(&dest)?;
+    }
+    // 哈希针对发布副本（含 --strip-tests 后的内容），消费方校验口径一致
+    let hash = dyad_pkg::hash::dir_hash(&dest, &[".git", "dyad.lock"])?;
     std::fs::write(pkg_root.join(format!("{ver}.sha256")), &hash)
         .map_err(|e| format!("E_PUBLISH: 写哈希 sidecar 失败：{e}"))?;
+    let strip_note = if strip_tests {
+        format!("，已剥离测试（{stripped_files} 个文件）")
+    } else {
+        String::new()
+    };
     println!(
-        "已发布 {}@{ver} → {}（{n_files} 个文件，sha256:{hash}）；\n依赖方：dyad add {}@\"{}\"",
+        "已发布 {}@{ver} → {}（{n_files} 个文件{strip_note}，sha256:{hash}）；\n依赖方：dyad add {}@\"{}\"",
         manifest.name,
         dest.display(),
         manifest.name,

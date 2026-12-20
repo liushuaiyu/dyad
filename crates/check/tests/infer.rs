@@ -1376,6 +1376,36 @@ fn map_empty_without_context_d0122() {
 }
 
 #[test]
+fn map_empty_non_string_key_annotation_ok() {
+    // RFC-0015：注解 Map[Int, Bool] 参与空 Map 键/值推断
+    let (diags, b, _) = check_src("fn f():\n    let mut m: Map[Int, Bool] = {}\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.m"], "Map[Int, Bool]");
+}
+
+#[test]
+fn map_non_string_key_literal_infer() {
+    let (diags, b, _) = check_src("fn f():\n    let m = {1: \"a\", 2: \"b\"}\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.m"], "Map[Int, String]");
+    let (diags2, b2, _) = check_src("fn f():\n    let m = {true: 1, false: 0}\n");
+    assert!(diags2.is_empty(), "{diags2:?}");
+    assert_eq!(b2["f.m"], "Map[Bool, Int]");
+}
+
+#[test]
+fn map_hetero_keys_d0101() {
+    let (diags, _, _) = check_src("fn f():\n    let m = {1: \"a\", \"b\": \"c\"}\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
+}
+
+#[test]
+fn map_invalid_key_type_d0101() {
+    let (diags, _, _) = check_src("fn f():\n    let m: Map[List[Int], Int] = {}\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
+}
+
+#[test]
 fn map_hetero_values_d0101() {
     let (diags, _, _) = check_src("fn f():\n    let m = {\"a\": 1, \"b\": \"x\"}\n");
     assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
@@ -1391,4 +1421,44 @@ fn map_key_assign_immutable_d0121() {
 fn map_key_assign_mut_ok() {
     let (diags, _, _) = check_src("fn f():\n    let mut m = {\"a\": 1}\n    m[\"b\"] = 2\n");
     assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn json_value_api_checks() {
+    // 2026-12-19（DM3/DM4 缺口 P1）：JsonValue 类型注解、访问器与内建枚举模式匹配
+    let src = "fn f(j: JsonValue) -> Int:\n    let k = json.kind(j)\n    let n = json.size(j)\n    match j:\n        case JsonValue.Null => ()\n        case JsonValue.Bool(_) => ()\n        case JsonValue.Int(_) => ()\n        case JsonValue.Float(_) => ()\n        case JsonValue.Str(_) => ()\n        case JsonValue.Array(_) => ()\n        case JsonValue.Object(_) => ()\n    return n\n";
+    let (diags, b, _) = check_src(src);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(b["f.n"], "Int");
+}
+
+#[test]
+fn json_value_wrong_arg_d0101() {
+    let (diags, _, _) =
+        check_src("fn f(m: Map[String, String]) -> String:\n    return json.kind(m)\n");
+    assert!(diags.iter().any(|d| d == "D0101"), "{diags:?}");
+}
+
+// ── D0121：mut 参数标注放宽（2026-12-19）────────────────────
+
+#[test]
+fn mut_param_index_assign_ok() {
+    let (diags, _, _) = check_src(
+        "struct Ep:\n    vectors: List[List[Float]]\n\nfn push_one(mut ep: Ep, i: Int):\n    ep.vectors[i] = [1.0]\n",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn non_mut_param_index_assign_d0121() {
+    let (diags, _, _) = check_src(
+        "struct Ep:\n    vectors: List[List[Float]]\n\nfn push_one(ep: Ep, i: Int):\n    ep.vectors[i] = [1.0]\n",
+    );
+    assert_eq!(diags, vec!["D0121"], "{diags:?}");
+}
+
+#[test]
+fn mut_param_captured_by_closure_d0107() {
+    let (diags, _, _) = check_src("fn f(mut x: Int):\n    let g = fn() { x + 1 }\n");
+    assert_eq!(diags, vec!["D0107"], "{diags:?}");
 }

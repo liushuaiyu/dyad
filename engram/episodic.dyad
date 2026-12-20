@@ -34,6 +34,7 @@ pub struct EpisodicLog:
     ns_path: String
     seg_path: String
     cold_path: String          # 冷归档段（惰性建段：首次归档时创建）
+    vec_path: String           # 向量段（T-DM3-05：初始嵌入 vec_init + RewriteDelta）
     meta: SegmentMeta          # 段头指纹（当前嵌入器 id/dim/calibration）
     table: Map[String, Int]
     episodes: List[Episode]
@@ -72,7 +73,7 @@ fn vec_csv(v: List[Float]) -> String:
 
 ## 打开/恢复 L2：ns 表与段存在则恢复，否则建段（段头指纹来自当前嵌入器）。
 ## 主段墓碑行跳过（T-DM2-04 轮转/淘汰删除语义，两遍扫描）；冷段存在则恢复 archived。
-pub fn ep_open(ns_path: String, seg_path: String, cold_path: String, e: Embedder) -> Result[EpisodicLog, MemoryError]:
+pub fn ep_open(ns_path: String, seg_path: String, cold_path: String, vec_path: String, e: Embedder) -> Result[EpisodicLog, MemoryError]:
     let mut table: Map[String, Int] = {}
     if fs.exists(ns_path):
         match ns_load(ns_path):
@@ -178,7 +179,126 @@ pub fn ep_open(ns_path: String, seg_path: String, cold_path: String, e: Embedder
         match create_segment(seg_path, SegmentMeta(format: 1, embedder_id: id(e), embedder_dim: dim(e), calibration: calibrate(e), max_seq: 0)):
             case Ok(_) => assert(true)
             case Err(er) => return Err(er)
-    return Ok(EpisodicLog(ns_path: ns_path, seg_path: seg_path, cold_path: cold_path, meta: SegmentMeta(format: 1, embedder_id: id(e), embedder_dim: dim(e), calibration: calibrate(e), max_seq: next_seq - 1), table: table, episodes: episodes, vectors: vectors, archived: archived, next_ref: next_ref, next_seq: next_seq, last_now: last_now, session_cap: 10000, global_cap: 50000))
+    # T-DM3-05：向量段回放（vec_init + rewrite_delta），按最新 ref 覆盖条目 embedding_ref
+    if vec_path != "" and fs.exists(vec_path):
+        let latest_ref: Map[String, Int] = {}
+        match read_segment(vec_path):
+            case Err(er) => return Err(er)
+            case Ok((_vmeta, vrecs, _vbad)):
+                for vrec in vrecs:
+                    let body = json.stringify(vrec)
+                    let kind = json_str(body, "kind", "")
+                    if kind == "vec_init" or kind == "rewrite_delta":
+                        let vlayer = json_int(body, "layer", 0)
+                        if vlayer == 2:
+                            let r = json_int(body, "ref", 0)
+                            let v = parse_vec(json_str(body, "emb_csv", ""))
+                            let mut found = false
+                            let mut vi = 0
+                            while vi < vectors.len():
+                                let pair = vectors[vi]
+                                if pair.0 == r:
+                                    vectors[vi] = (r, v)
+                                    found = true
+                                    break
+                                vi = vi + 1
+                            if not found:
+                                vectors.push((r, v))
+                            if r >= next_ref:
+                                next_ref = r + 1
+                            let vp = json_int(body, "prefix", 0)
+                            let vs = json_int(body, "seq", 0)
+                            let vk = "{vp}:{vs}"
+                            let _ = latest_ref.remove(vk)
+                            let _ = latest_ref.insert(vk, r)
+        for epx in episodes:
+            let ek = "{epx.id.prefix}:{epx.id.seq}"
+            match latest_ref.get(ek):
+                case Some(r):
+                    epx.embedding_ref = r
+                case None():
+                    assert(true)
+    return Ok(EpisodicLog(ns_path: ns_path, seg_path: seg_path, cold_path: cold_path, vec_path: vec_path, meta: SegmentMeta(format: 1, embedder_id: id(e), embedder_dim: dim(e), calibration: calibrate(e), max_seq: next_seq - 1), table: table, episodes: episodes, vectors: vectors, archived: archived, next_ref: next_ref, next_seq: next_seq, last_now: last_now, session_cap: 10000, global_cap: 50000))
+
+## 向量段记录（T-DM3-05）：惰性建段 + 追加行；kind = vec_init / rewrite_delta
+fn vec_ensure(ep: EpisodicLog) -> Result[Unit, MemoryError]:
+    if ep.vec_path == "":
+        return Ok(())
+    if not fs.exists(ep.vec_path):
+        return create_segment(ep.vec_path, SegmentMeta(format: 1, embedder_id: ep.meta.embedder_id, embedder_dim: ep.meta.embedder_dim, calibration: ep.meta.calibration, max_seq: 0))
+    return Ok(())
+
+fn vec_row(kind: String, user_id: String, id: MemoryId, version: Int, ref: Int, vec: List[Float]) -> Result[Map[String, V], MemoryError]:
+    let kj = json.stringify(kind)
+    let uj = json.stringify(user_id)
+    let ej = json.stringify(vec_csv(vec))
+    let p = id.prefix
+    let l = id.layer
+    let s = id.seq
+    let v = version
+    let r = ref
+    match json.parse("{{\"kind\": {kj}, \"user_id\": {uj}, \"prefix\": {p}, \"layer\": {l}, \"seq\": {s}, \"version\": {v}, \"ref\": {r}, \"emb_csv\": {ej}}}"):
+        case Err(reason) => return Err(MemoryError.Storage("vec record build failed: {reason}"))
+        case Ok(rec) => return Ok(rec)
+
+## 追加 RewriteDelta 向量段行（T-DM3-05；RTR 提交事务内调用）
+pub fn vec_append_delta(ep: EpisodicLog, user_id: String, id: MemoryId, version: Int, ref: Int, vec: List[Float]) -> Result[Unit, MemoryError]:
+    if ep.vec_path == "":
+        return Ok(())
+    match vec_ensure(ep):
+        case Err(e) => return Err(e)
+        case Ok(_) => assert(true)
+    match vec_row("rewrite_delta", user_id, id, version, ref, vec):
+        case Err(e) => return Err(e)
+        case Ok(rec) => return append_record(ep.vec_path, rec)
+
+## 事务提交阶段写入新 Episode（T-DM3-05）：记录行 + 尾 meta + 向量段 vec_init
+pub fn ep_persist_new(ep: EpisodicLog, e: Episode, vec: List[Float]) -> Result[Unit, MemoryError]:
+    match episode_record(e, vec):
+        case Err(er) => return Err(er)
+        case Ok(rec):
+            match append_record(ep.seg_path, rec):
+                case Err(er) => return Err(er)
+                case Ok(_):
+                    match append_meta(ep.seg_path, SegmentMeta(format: 1, embedder_id: ep.meta.embedder_id, embedder_dim: ep.meta.embedder_dim, calibration: ep.meta.calibration, max_seq: e.id.seq)):
+                        case Err(er) => return Err(er)
+                        case Ok(_):
+                            if ep.vec_path == "":
+                                return Ok(())
+                            match vec_ensure(ep):
+                                case Err(er) => return Err(er)
+                                case Ok(_) => assert(true)
+                            match vec_row("vec_init", e.user_id, e.id, 0, e.embedding_ref, vec):
+                                case Err(er) => return Err(er)
+                                case Ok(vrec) => return append_record(ep.vec_path, vrec)
+
+## 事务提交阶段写入改写后的 Episode（T-DM3-05）：墓碑 + 重写行 + 尾 meta + RewriteDelta
+pub fn ep_persist_rewrite(ep: EpisodicLog, e: Episode, vec: List[Float], version: Int, ref: Int) -> Result[Unit, MemoryError]:
+    match append_tombstone(ep.seg_path, e.id):
+        case Err(er) => return Err(er)
+        case Ok(_):
+            match episode_record(e, vec):
+                case Err(er) => return Err(er)
+                case Ok(rec):
+                    match append_record(ep.seg_path, rec):
+                        case Err(er) => return Err(er)
+                        case Ok(_):
+                            match append_meta(ep.seg_path, SegmentMeta(format: 1, embedder_id: ep.meta.embedder_id, embedder_dim: ep.meta.embedder_dim, calibration: ep.meta.calibration, max_seq: ep.next_seq - 1)):
+                                case Err(er) => return Err(er)
+                                case Ok(_):
+                                    return vec_append_delta(ep, e.user_id, e.id, version, ref, vec)
+
+## 事务前校验（T-DM3-05）：与 ep_commit_turn 同一校验链，纯判定零副作用
+pub fn ep_stage_validate(ep: EpisodicLog, ctx: Context) -> Result[Unit, MemoryError]:
+    if ctx.query_embedding.len() == 0:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: missing query embedding (embedding is required, INV-3)"))
+    if ctx.reply_embedding.len() == 0:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: missing reply embedding (embedding is required, INV-3)"))
+    if ctx.query_embedding.len() != ep.meta.embedder_dim or ctx.reply_embedding.len() != ep.meta.embedder_dim:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: embedding dim {ctx.query_embedding.len()}/{ctx.reply_embedding.len()} != embedder dim {ep.meta.embedder_dim}"))
+    if ctx.now < ep.last_now:
+        return Err(MemoryError.InvalidQuery("user {ctx.user_id}: clock moved backwards (now {ctx.now} < last write {ep.last_now})"))
+    return Ok(())
 
 ## 追加单条 Episode（User/Assistant 双轮共用）：
 ## ns_ensure 取 prefix → seq 续号 → 记录行（含完整字段与 emb_json）+ 尾 _meta（max_seq）
@@ -209,6 +329,16 @@ fn ep_append(ep: EpisodicLog, user_id: String, session_id: Int, role_str: String
                                     if role_str == "Assistant":
                                         role = Role.Assistant()
                                     let eid = MemoryId(prefix: prefix, layer: 2, seq: seq)
+                                    if ep.vec_path != "":
+                                        match vec_ensure(ep):
+                                            case Err(e2) => return Err(e2)
+                                            case Ok(_) => assert(true)
+                                        match vec_row("vec_init", user_id, eid, 0, r, embedding):
+                                            case Err(e2) => return Err(e2)
+                                            case Ok(vrec):
+                                                match append_record(ep.vec_path, vrec):
+                                                    case Err(e2) => return Err(e2)
+                                                    case Ok(_) => assert(true)
                                     ep.episodes.push(Episode(
                                         id: eid,
                                         user_id: user_id,
@@ -290,6 +420,18 @@ pub fn ep_vector(ep: EpisodicLog, ref_id: Int) -> List[Float]?:
         if r == ref_id:
             return Some(v)
     return None
+
+## RTR 写回当前表示（T-DM3-03）：按 embedding_ref 替换向量（调用方传深拷贝）
+pub fn ep_set_vector(ep: EpisodicLog, ref_id: Int, v: List[Float]) -> Bool:
+    let mut log = ep
+    let mut i = 0
+    while i < log.vectors.len():
+        let pair = log.vectors[i]
+        if pair.0 == ref_id:
+            log.vectors[i] = (ref_id, v)
+            return true
+        i = i + 1
+    return false
 
 ## ── L2 轮转与冷归档（T-DM2-04；FR-L2-02）────────────────────────────
 
@@ -612,6 +754,10 @@ pub fn ep_clear_compact(ep: EpisodicLog, user_id: String) -> Result[Unit, Memory
         match compact_segment_drop_user(ep.cold_path, user_id):
             case Err(er) => return Err(er)
             case Ok(_) => assert(true)
+    if ep.vec_path != "" and fs.exists(ep.vec_path):
+        match compact_segment_drop_user(ep.vec_path, user_id):
+            case Err(er) => return Err(er)
+            case Ok(_) => assert(true)
     return Ok(())
 
 ## ── T-DM2-05 衰减测试 ────────────────────────────────────────────────
@@ -677,11 +823,11 @@ fn vec4(a: Float, b: Float, c: Float, d: Float) -> List[Float]:
     return v
 
 fn expect_open(dir: String, e: Embedder) -> EpisodicLog:
-    match ep_open("{dir}/ns.jsonl", "{dir}/episodes.jsonl", "{dir}/episodes-cold.jsonl", e):
+    match ep_open("{dir}/ns.jsonl", "{dir}/episodes.jsonl", "{dir}/episodes-cold.jsonl", "{dir}/vec.jsonl", e):
         case Ok(ep) => return ep
         case Err(_) => assert(false)
     # 兜底不可达（上行 assert(false) 已 Panic），仅为类型完备
-    return EpisodicLog(ns_path: "", seg_path: "", cold_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), table: {}, episodes: [], vectors: [], archived: [], next_ref: 0, next_seq: 0, last_now: 0, session_cap: 10000, global_cap: 50000)
+    return EpisodicLog(ns_path: "", seg_path: "", cold_path: "", vec_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), table: {}, episodes: [], vectors: [], archived: [], next_ref: 0, next_seq: 0, last_now: 0, session_cap: 10000, global_cap: 50000)
 
 fn expect_ctx(user_id: String, now: Int) -> Context:
     return Context(user_id: user_id, session_id: 7, now: now, query_text: "如何部署服务", query_embedding: vec4(0.1, 0.2, 0.3, 0.4), recall_tokens: [], consumed: [], reply_text: "先构建再运行测试", reply_embedding: vec4(0.5, 0.6, 0.7, 0.8))

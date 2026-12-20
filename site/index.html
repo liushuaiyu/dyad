@@ -53,7 +53,7 @@
 
 <section class="wrap">
   <h2>五分钟上手</h2>
-  <pre><span class="c">$ git clone &lt;repo-url&gt; dyad &amp;&amp; cd dyad</span>
+  <pre><span class="c">$ git clone https://github.com/liushuaiyu/dyad.git dyad &amp;&amp; cd dyad</span>
 <span class="c">$ cargo install --path crates/cli</span>
 <span class="c">$ dyad new hello_app &amp;&amp; dyad run hello_app</span>
 [info] hello from dyad</pre>
@@ -80,27 +80,27 @@
 <section class="wrap">
   <h2>可跑示例</h2>
   <table>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/tree/master/examples/tutorial_api">tutorial_api/</a></td><td>FastAPI 等价 HTTP 服务：路由 / 路径参数 / query / JSON body / state 注入（curl 13 场景实测）</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/tree/master/examples/tutorial_pytorch">tutorial_pytorch/</a></td><td>真实 PyTorch 推理全链路：torch.load → tokenize → forward（本地离线极小 BERT）</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/examples/demo_api.dyad">demo_api.dyad</a></td><td>HTTP API 形态语言 tour：guard / ? / match / 插值 / defer</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/examples/demo_batch.dyad">demo_batch.dyad</a></td><td>并发批量：spawn 闭包 + join + 容错</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/tree/main/examples/tutorial_api">tutorial_api/</a></td><td>FastAPI 等价 HTTP 服务：路由 / 路径参数 / query / JSON body / state 注入（curl 13 场景实测）</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/tree/main/examples/tutorial_pytorch">tutorial_pytorch/</a></td><td>真实 PyTorch 推理全链路：torch.load → tokenize → forward（本地离线极小 BERT）</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/examples/demo_api.dyad">demo_api.dyad</a></td><td>HTTP API 形态语言 tour：guard / ? / match / 插值 / defer</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/examples/demo_batch.dyad">demo_batch.dyad</a></td><td>并发批量：spawn 闭包 + join + 容错</td></tr>
   </table>
 </section>
 
 <section class="wrap">
   <h2>文档</h2>
   <table>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/语言教程_v0.md">语言教程 v0</a></td><td>安装 → REPL → 语言 tour → PyO3 FFI（PyTorch 手把手）→ HTTP API → 并发</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/语法规格_EBNF_v0.1.md">语法规格 EBNF</a></td><td>词法、产生式、优先级、语义约束、不支持清单</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/标准库_v1.md">标准库 v1</a></td><td>std.* 签名（契约源 crates/syntax/std.dyi）</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/诊断码表.md">诊断码表</a></td><td>D0001~D0113 逐码含义 + 修复建议（AI 修复回路依据）</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/接口文件_dyi_v0.md">接口文件 dyi v0</a></td><td>Python FFI 类型契约规格</td></tr>
-    <tr><td><a href="https://github.com/&lt;org&gt;/dyad/blob/master/CONTRIBUTING.md">CONTRIBUTING</a></td><td>贡献流程 + <a href="https://github.com/&lt;org&gt;/dyad/blob/master/docs/good_first_issues.md">good first issues</a></td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/docs/语言教程_v0.md">语言教程 v0</a></td><td>安装 → REPL → 语言 tour → PyO3 FFI（PyTorch 手把手）→ HTTP API → 并发</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/docs/语法规格_EBNF_v0.1.md">语法规格 EBNF</a></td><td>词法、产生式、优先级、语义约束、不支持清单</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/docs/标准库_v1.md">标准库 v1</a></td><td>std.* 签名（契约源 crates/syntax/std.dyi）</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/docs/诊断码表.md">诊断码表</a></td><td>D0001~D0122 逐码含义 + 修复建议（AI 修复回路依据）</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/docs/接口文件_dyi_v0.md">接口文件 dyi v0</a></td><td>Python FFI 类型契约规格</td></tr>
+    <tr><td><a href="https://github.com/liushuaiyu/dyad/blob/main/CONTRIBUTING.md">CONTRIBUTING</a></td><td>贡献流程 + <a href="https://github.com/liushuaiyu/dyad/blob/main/docs/good_first_issues.md">good first issues</a></td></tr>
   </table>
 </section>
 
 <footer class="wrap">
-  <p>Dyad v0 —— Phase 4 教程与度量阶段。已知边界诚实记录在案（<a href="https://github.com/&lt;org&gt;/dyad/blob/master/待办清单.md">待办清单</a>），记录在案的 v0 限制，不是未声明的坑。</p>
+  <p>Dyad v0 —— Phase 4 教程与度量阶段。已知边界诚实记录在案（<a href="https://github.com/liushuaiyu/dyad/blob/main/待办清单.md">待办清单</a>），记录在案的 v0 限制，不是未声明的坑。</p>
   <p class="warn">Playground（浏览器内运行）尚未提供：当前 wasm 产物依赖 wasmtime 宿主，浏览器 JS 宿主在挂账评估中（RFC-0005 附录 D）——不上线占位假交互。</p>
 </footer>
 

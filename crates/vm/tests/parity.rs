@@ -98,6 +98,106 @@ fn interpolation_and_escape() {
     assert_eq!(logs, vec!["[info] n=3, quote=\"x\""]);
 }
 
+// ── regex / 字符串扫描原语（T-DM4-03）──
+
+#[test]
+fn regex_primitives_parity() {
+    let src = r#"fn main():
+    let m1 = regex.is_match("[0-9]{{6,}}", "id 123456 ok")
+    let m2 = regex.is_match("[0-9]{{6,}}", "id 12345 ok")
+    log.info("{m1} {m2}")
+    match regex.find("[0-9]{{6,}}", "id 123456 ok 789012"):
+        case Some(v) => log.info("find={v}")
+        case None() => log.info("none")
+    let xs = regex.find_all("[0-9]{{4,}}", "a 12345 b 999 c 789012 d")
+    log.info("n={xs.len()} first={xs[0]} second={xs[1]}")
+    let lz = regex.find("a.*?b", "a1b2b")
+    log.info("lazy={lz}")
+    let alt = regex.is_match("cat|dog", "hotdog")
+    log.info("alt={alt}")
+    let cls = regex.find_all("[^,]+", "a,b,c")
+    log.info("class={cls.len()}")
+    let anc = regex.is_match("^abc$", "abc")
+    log.info("anchor={anc}")
+"#;
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(
+        logs,
+        vec![
+            "[info] true false",
+            "[info] find=123456",
+            "[info] n=2 first=12345 second=789012",
+            "[info] lazy=Some(a1b)",
+            "[info] alt=true",
+            "[info] class=3",
+            "[info] anchor=true",
+        ]
+    );
+}
+
+#[test]
+fn regex_invalid_pattern_parity() {
+    let msg = parity_panic("fn main():\n    let _ = regex.is_match(\"[\", \"x\")\n");
+    assert!(msg.contains("regex 语法错误"), "{msg}");
+}
+
+// ── Bytes 字节序列 + CRC32/varint/位域原语（RFC-0017）──
+
+#[test]
+fn bytes_primitives_parity() {
+    let src = r#"fn main():
+    let b = Bytes([0, 1, 127, 128, 255])
+    log.info("{b.len()} {b.get(3)}")
+    b.set(1, 200)
+    b.push(7)
+    log.info("{b.to_list()}")
+    let s = b.slice(1, 3)
+    log.info("{s}")
+    let ascii = Bytes([49, 50, 51, 52, 53, 54, 55, 56, 57])
+    log.info("crc={bytes.crc32(ascii)}")
+    let v = bytes.varint_encode(300)
+    log.info("enc={v}")
+    match bytes.varint_decode(v, 0):
+        case Ok(pair) => log.info("dec={pair}")
+        case Err(e) => log.info("err={e}")
+    let bits = Bytes([0, 0, 0, 0])
+    bytes.set_bits(bits, 3, 10, 677)
+    log.info("bits={bytes.get_bits(bits, 3, 10)}")
+    match bytes.varint_decode(Bytes([128]), 0):
+        case Ok(_) => log.info("ok")
+        case Err(_) => log.info("trunc")
+"#;
+    let (out, logs) = parity(src);
+    assert!(matches!(out, Out::Done(_)));
+    assert_eq!(
+        logs,
+        vec![
+            "[info] 5 128",
+            "[info] [0, 200, 127, 128, 255, 7]",
+            "[info] Bytes([200, 127])",
+            "[info] crc=3421780262",
+            "[info] enc=Bytes([172, 2])",
+            "[info] dec=(300, 2)",
+            "[info] bits=677",
+            "[info] trunc",
+        ]
+    );
+}
+
+#[test]
+fn bytes_error_parity() {
+    let msg = parity_panic("fn main():\n    let _ = Bytes([256])\n");
+    assert!(msg.contains("Bytes 元素须在 0..=255"), "{msg}");
+    let msg = parity_panic("fn main():\n    let b = Bytes([1, 2])\n    b.get(5)\n");
+    assert!(msg.contains("Bytes 下标越界"), "{msg}");
+    let msg = parity_panic("fn main():\n    let _ = bytes.varint_encode(-1)\n");
+    assert!(msg.contains("非负 Int"), "{msg}");
+    let msg =
+        parity_panic("fn main():\n    let b = Bytes([1])\n    let _ = bytes.get_bits(b, 0, 9)\n");
+    assert!(msg.contains("字节位域越界"), "{msg}");
+}
+
 // ── match 各模式 ──
 
 #[test]
@@ -624,11 +724,7 @@ fn main() -> Result[String, String]:
     );
     assert_eq!(
         logs,
-        vec![
-            "[info] [1, 2, 3]",
-            "[info] [10, 20]",
-            "[info] [1, 2]",
-        ]
+        vec!["[info] [1, 2, 3]", "[info] [10, 20]", "[info] [1, 2]",]
     );
 }
 
@@ -706,11 +802,7 @@ fn string_parse_int_slice_chr_parity() {
     );
     assert_eq!(
         logs,
-        vec![
-            "[info] -42",
-            "[info] bad-err",
-            "[info] true true ell 中",
-        ]
+        vec!["[info] -42", "[info] bad-err", "[info] true true ell 中",]
     );
 }
 
@@ -2139,4 +2231,385 @@ fn main() -> Int:
     // 重复键后写覆盖：{\"a\": 1, \"a\": 2} 最终为 2，再被 m[\"a\"] = 10 覆盖
     assert!(matches!(&out, Out::Done(s) if s == "22"), "{out:?}");
     assert_eq!(logs, vec!["[info] 10-5-7"]);
+}
+
+// ── 2026-12-19 DM3/DM4 语言缺口第一批：json.stringify 增强 / deep_clone / time.sleep / math.dot·cosine / fs.walk ──
+
+#[test]
+fn json_stringify_struct_enum_float_parity() {
+    // 整值 Float 保留小数点；struct → 对象（字段升序）；enum → 带标签对象
+    let src = r#"struct P:
+    x: Int
+    y: Float
+
+enum E:
+    A
+    B(v: Int)
+
+fn main() -> String:
+    let p = P(x: 1, y: 1.0)
+    let e = E.B(v: 3)
+    return json.stringify([p, 2.0, e])
+"#;
+    let (out, _) = parity(src);
+    assert!(
+        matches!(&out, Out::Done(s) if s == "[{\"x\":1,\"y\":1.0},2.0,{\"$enum\":\"E\",\"$variant\":\"B\",\"payload\":[3]}]"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn deep_clone_parity() {
+    let src = r#"struct P:
+    xs: List[Int]
+
+fn main() -> String:
+    let mut xs = [1, 2]
+    let m = {"a": xs}
+    let p = P(xs: xs)
+    let cm = deep_clone(m)
+    let cp = deep_clone(p)
+    xs.push(3)
+    assert_eq(cm, {"a": [1, 2]})
+    assert_eq(m["a"], [1, 2, 3])
+    p.xs.push(4)
+    assert_eq(cp, P(xs: [1, 2]))
+    assert_eq(p.xs, [1, 2, 3, 4])
+    return "cloned"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "cloned"), "{out:?}");
+}
+
+#[test]
+fn time_sleep_parity() {
+    let src = r#"fn main() -> String:
+    let t0 = time.mono_us()
+    time.sleep(2ms)
+    let t1 = time.mono_us()
+    if t1 - t0 < 1000:
+        return "too-fast"
+    return "slept"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "slept"), "{out:?}");
+
+    let msg = parity_panic("fn main():\n    time.sleep(5)\n");
+    assert!(msg.contains("time.sleep 参数应为 Duration"), "{msg}");
+}
+
+#[test]
+fn math_dot_cosine_parity() {
+    let src = r#"fn main() -> String:
+    let a = [1.0, 2.0, 3.0]
+    let b = [4.0, 5.0, 6.0]
+    assert(math.abs(math.dot(a, b) - 32.0) < 0.000000001)
+    assert(math.abs(math.cosine(a, b) - 0.9746318461970762) < 0.000000001)
+    assert(math.abs(math.cosine([0.0, 0.0, 0.0], b)) < 0.000000001)
+    return "vec"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "vec"), "{out:?}");
+
+    let msg = parity_panic("fn main():\n    math.dot([1.0], [1.0, 2.0])\n");
+    assert!(msg.contains("维度不一致"), "{msg}");
+}
+
+#[test]
+fn bitwise_and_wrapping_parity() {
+    // RFC-0013：& | ^ << >> 64 位二补数 + Int 算术环绕
+    let src = r#"fn main() -> String:
+    assert_eq(6 & 3, 2)
+    assert_eq(6 | 3, 7)
+    assert_eq(6 ^ 3, 5)
+    assert_eq(1 << 10, 1024)
+    assert_eq(-8 >> 1, -4)
+    # 优先级：| < ^ < & < << < + < *
+    assert_eq(1 | 2 ^ 3 & 7, 1)
+    assert_eq(1 << 2 + 1, 8)
+    assert_eq(1 + 2 * 3, 7)
+    # 环绕语义（RFC-0013 定案）
+    let max = 9223372036854775807
+    let min = max + 1
+    assert_eq(min, -max - 1)
+    assert_eq(min - 1, max)
+    assert_eq(max * 2, -2)
+    return "bits"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "bits"), "{out:?}");
+
+    let msg = parity_panic("fn main():\n    let x = 1 << 64\n");
+    assert!(msg.contains("移位位数越界"), "{msg}");
+}
+
+#[test]
+fn map_non_string_key_parity() {
+    // RFC-0015：非字符串键（Int/Bool/Float）+ 空 Map 注解推断 + 计算键
+    let src = r#"fn main() -> String:
+    let mut m: Map[Int, String] = {}
+    assert_eq(m.size(), 0)
+    assert_eq(m.insert(2, "b"), true)
+    assert_eq(m.insert(1, "a"), true)
+    assert_eq(m.insert(2, "c"), false)
+    assert_eq(m[1], "a")
+    assert_eq(m[2], "c")
+    let g3 = match m.get(3):
+        case None() => true
+        case Some(_) => false
+    assert(g3)
+    let g1 = match m.get(1):
+        case Some(v) => v == "a"
+        case None() => false
+    assert(g1)
+    assert_eq(m.keys(), [1, 2])
+    assert_eq(m.items(), [(1, "a"), (2, "c")])
+    m[3] = "d"
+    assert_eq(m[3], "d")
+    assert_eq(m.remove(2), true)
+    assert_eq(m.remove(2), false)
+    let b: Map[Bool, Int] = {true: 1, false: 0}
+    assert_eq(b[true], 1)
+    assert_eq(b.keys(), [false, true])
+    let f: Map[Float, Int] = {1.5: 1}
+    assert_eq(f[1.5], 1)
+    let s = {1 + 1: "two"}
+    assert_eq(s[2], "two")
+    return "map"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "map"), "{out:?}");
+
+    let msg = parity_panic("fn main():\n    let m: Map[Int, String] = {}\n    let x = m[9]\n");
+    assert!(msg.contains("Map 无键 9"), "{msg}");
+}
+
+#[test]
+fn struct_compact_shape_parity() {
+    // RFC-0016：共享形状驻留 + 紧凑字段数组下的显示/赋值/克隆/JSON 行为
+    let src = r#"struct P:
+    name: String
+    age: Int
+
+fn main() -> String:
+    let a = P(age: 1, name: "x")
+    let b = P(name: "y", age: 2)
+    assert_eq(a, P(name: "x", age: 1))
+    assert(a != b)
+    assert_eq("{a}", "P(age: 1, name: x)")
+    a.age = 3
+    assert_eq(a.age, 3)
+    let c = deep_clone(a)
+    c.age = 9
+    assert_eq(a.age, 3)
+    assert_eq(c.age, 9)
+    assert_eq(json.stringify(a), "{{\"age\":3,\"name\":\"x\"}}")
+    return "ok"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "ok"), "{out:?}");
+}
+
+#[test]
+fn f32_typed_array_axpy_parity() {
+    let src = r#"fn main() -> String:
+    let mut a = Float32Array([1.0, 2.0, 3.0])
+    assert_eq(a.len(), 3)
+    assert_eq(a.get(1), 2.0)
+    a.set(1, 4.0)
+    a.push(5.0)
+    let b = Float32Array([10.0, 20.0, 30.0, 40.0])
+    a.axpy(b, 0.5)
+    assert_eq(a.to_list(), [6.0, 14.0, 18.0, 25.0])
+    assert(math.abs(math.dot_f32(a, b) - 1880.0) < 0.001)
+    let c = Float32Array([0.0, 0.0, 0.0, 0.0])
+    assert_eq(math.cosine_f32(a, c), 0.0)
+    assert(math.abs(math.cosine_f32(a, a) - 1.0) < 0.000001)
+    assert_eq(math.axpy([1.0, 2.0], [10.0, 20.0], 2.0), [12.0, 24.0])
+    assert(math.abs(math.f32(0.1) - 0.10000000149011612) < 0.0000000001)
+    return "f32"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "f32"), "{out:?}");
+
+    let msg = parity_panic("fn main():\n    let a = Float32Array([1.0])\n    a.get(3)\n");
+    assert!(msg.contains("Float32Array 下标越界"), "{msg}");
+}
+
+#[test]
+fn fs_walk_parity() {
+    let dir = std::env::temp_dir().join(format!("dyad-fs-walk-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
+    let dir_s = dir.to_string_lossy().to_string();
+    let src = format!(
+        "fn main() -> String:\n    match fs.walk(\"{dir_s}\"):\n        case Ok(xs):\n            let mut out = \"\"\n            for x in xs:\n                out = out + x + \";\"\n            return out\n        case Err(e):\n            return \"ERR:\" + e\n"
+    );
+    let (out, _) = parity(&src);
+    let expected = format!("{dir_s}/a.txt;{dir_s}/sub/b.txt;");
+    assert!(matches!(&out, Out::Done(s) if *s == expected), "{out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let miss = format!("fn main() -> String:\n    match fs.walk(\"{dir_s}/nope\"):\n        case Ok(_) => return \"ok\"\n        case Err(e) => return e\n");
+    let (out, _) = parity(&miss);
+    assert!(
+        matches!(&out, Out::Done(s) if s.starts_with("fs.walk 失败")),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn catch_panic_parity() {
+    // 2026-12-19（DM3/DM4 缺口 P1）：must 违规 / 断言失败可捕获为 Err，进程不退出
+    let src = r#"struct Item:
+    n: Int must range(1..=10)
+
+fn main() -> String:
+    let ok = catch_panic(fn() { Item(n: 5).n })
+    let bad = catch_panic(fn() { Item(n: 99).n })
+    let a = catch_panic(fn() { assert(false) })
+    let okv = match ok:
+        case Ok(v) => v
+        case Err(_) => 0
+    assert_eq(okv, 5)
+    let must_msg = match bad:
+        case Ok(_) => "bad-ok"
+        case Err(msg) => msg
+    if not must_msg.contains("must 校验失败"):
+        return "wrong-must:" + must_msg
+    let assert_msg = match a:
+        case Ok(_) => "bad-assert"
+        case Err(msg) => msg
+    if assert_msg != "断言失败":
+        return "wrong-assert:" + assert_msg
+    return "isolated"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "isolated"), "{out:?}");
+}
+
+#[test]
+fn json_value_parity() {
+    // 2026-12-19（DM3/DM4 缺口 P1）：JsonValue 统一值模型（解析/模式匹配/访问器/构造/序列化）
+    let src = r#"fn type_name(v: JsonValue) -> String:
+    return match v:
+        case JsonValue.Null => "null"
+        case JsonValue.Bool(_) => "bool"
+        case JsonValue.Int(_) => "int"
+        case JsonValue.Float(_) => "float"
+        case JsonValue.Str(_) => "string"
+        case JsonValue.Array(_) => "array"
+        case JsonValue.Object(_) => "object"
+
+fn get_str(v: JsonValue, k: String) -> String:
+    match json.get(v, k):
+        case Some(x):
+            return match json.as_str(x):
+                case Some(s) => s
+                case None() => "<not-str>"
+        case None():
+            return "<missing>"
+
+fn get_int(v: JsonValue, k: String) -> Int:
+    match json.get(v, k):
+        case Some(x):
+            return match json.as_int(x):
+                case Some(n) => n
+                case None() => -1
+        case None():
+            return -2
+
+fn get_float(v: JsonValue, k: String) -> Float:
+    match json.get(v, k):
+        case Some(x):
+            return match json.as_float(x):
+                case Some(f) => f
+                case None() => -1.0
+        case None():
+            return -2.0
+
+fn get_bool(v: JsonValue, k: String) -> Bool:
+    match json.get(v, k):
+        case Some(x):
+            return match json.as_bool(x):
+                case Some(b) => b
+                case None() => false
+        case None():
+            return false
+
+fn main() -> String:
+    let jv = match json.parse_value("{{\"name\":\"Ada\",\"age\":36,\"score\":0.5,\"ok\":true,\"tags\":[\"a\",1],\"nil\":null}}"):
+        case Ok(v) => v
+        case Err(e) => return "parse:" + e
+    assert_eq(type_name(jv), "object")
+    assert_eq(json.kind(jv), "object")
+    assert_eq(get_str(jv, "name"), "Ada")
+    assert_eq(get_int(jv, "age"), 36)
+    assert_eq(get_float(jv, "score"), 0.5)
+    assert_eq(get_float(jv, "age"), 36.0)
+    assert_eq(get_bool(jv, "ok"), true)
+    assert(json.has(jv, "nil"))
+    let nilv = match json.get(jv, "nil"):
+        case Some(x) => x
+        case None() => JsonValue.Null
+    assert(json.is_null(nilv))
+    assert_eq(type_name(nilv), "null")
+    assert_eq(json.size(jv), 6)
+    assert_eq(json.keys(jv), ["age", "name", "nil", "ok", "score", "tags"])
+    let tags = match json.get(jv, "tags"):
+        case Some(x) => x
+        case None() => JsonValue.Null
+    assert_eq(json.kind(tags), "array")
+    let arr = match json.as_array(tags):
+        case Some(a) => a
+        case None() => []
+    assert_eq(arr.len(), 2)
+    assert_eq(type_name(arr[0]), "string")
+    assert_eq(type_name(arr[1]), "int")
+    let first = match json.at(tags, 0):
+        case Some(x) => x
+        case None() => JsonValue.Null
+    assert_eq(json.kind(first), "string")
+    let back = json.stringify(jv)
+    assert_eq(back, "{{\"age\":36,\"name\":\"Ada\",\"nil\":null,\"ok\":true,\"score\":0.5,\"tags\":[\"a\",1]}}")
+    let manual = JsonValue.Object({"x": JsonValue.Int(1), "y": JsonValue.Array([JsonValue.Str("z"), JsonValue.Null])})
+    assert_eq(json.stringify(manual), "{{\"x\":1,\"y\":[\"z\",null]}}")
+    let bad = match json.parse_value("[1,"):
+        case Ok(_) => "ok?"
+        case Err(_) => "err"
+    assert_eq(bad, "err")
+    return "jv-ok"
+"#;
+    let (out, _) = parity(src);
+    assert!(matches!(&out, Out::Done(s) if s == "jv-ok"), "{out:?}");
+}
+
+#[test]
+fn mut_param_container_write_parity() {
+    // 2026-12-19（D0121）：mut 参数允许键/下标写入，引用语义反映到调用方
+    let src = r#"struct Ep:
+    vectors: List[List[Float]]
+
+fn push_one(mut ep: Ep, i: Int):
+    ep.vectors[i] = [9.0]
+
+fn bump(mut xs: List[Int]):
+    xs[0] = 7
+
+fn main() -> String:
+    let e = Ep(vectors: [[0.0], [0.0]])
+    push_one(e, 1)
+    assert_eq(e.vectors[1], [9.0])
+    let xs = [1, 2]
+    bump(xs)
+    assert_eq(xs, [7, 2])
+    return "mut-param-ok"
+"#;
+    let (out, _) = parity(src);
+    assert!(
+        matches!(&out, Out::Done(s) if s == "mut-param-ok"),
+        "{out:?}"
+    );
 }

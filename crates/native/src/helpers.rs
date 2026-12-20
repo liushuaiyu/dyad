@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dyad_compiler::CompiledProgram;
-use dyad_interp::{apply_binop, display, tags, Flow, Value, VmClosureVal};
+use dyad_interp::{apply_binop, display, tags, Flow, MapKey, Value, VmClosureVal};
 use dyad_syntax::ast::BinOp;
 use dyad_vm::{BoundCall, MethodOut, Vm};
 
@@ -958,7 +958,7 @@ pub unsafe extern "C" fn h_make_map(rt: *mut Rt, fb: *mut Value, sp: i64, tid: i
     let base = sp - keys.len() as i64 * VSZ;
     let mut m = std::collections::BTreeMap::new();
     for (k, v) in keys.into_iter().zip(values) {
-        m.insert(k, v);
+        m.insert(MapKey::Str(k), v);
     }
     write_slot(fb, base, Value::Map(Rc::new(RefCell::new(m))));
     base + VSZ
@@ -1305,7 +1305,7 @@ pub unsafe extern "C" fn h_get_field(rt: *mut Rt, fb: *mut Value, sp: i64, name_
     let recv = read_v(fb, sp - VSZ);
     let n = const_str_i(rt, name_c);
     let out = match &recv {
-        Value::Struct(_, fields) => match fields.borrow().get(&n).cloned() {
+        Value::Struct(inst) => match inst.borrow().get_cloned(&n) {
             Some(v) => Ok(v),
             None => Err(Flow::Panic(format!("无字段 {n}"))),
         },
@@ -1343,13 +1343,19 @@ pub unsafe extern "C" fn h_set_field(rt: *mut Rt, fb: *mut Value, sp: i64, name_
     let value = read_v(fb, sp - 2 * VSZ);
     let n = const_str_i(rt, name_c);
     let out = match recv {
-        Value::Struct(sname, fields) => match (*rt.vm).check_field_musts(&*sname, &n, &value) {
-            Ok(()) => {
-                fields.borrow_mut().insert(n, value);
-                Ok(())
+        Value::Struct(inst) => {
+            let sname = inst.borrow().name().to_string();
+            match (*rt.vm).check_field_musts(&sname, &n, &value) {
+                Ok(()) => {
+                    if inst.borrow_mut().set(&n, value) {
+                        Ok(())
+                    } else {
+                        Err(Flow::Panic(format!("{sname} 无字段 {n}")))
+                    }
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
         other => Err(Flow::Panic(format!(
             "不能对非 struct 值赋字段：{}",
             display(&other)
@@ -1384,9 +1390,12 @@ pub unsafe extern "C" fn h_index_get(rt: *mut Rt, fb: *mut Value, sp: i64) -> i6
                 Ok(items[n as usize].clone())
             }
         }
-        (Value::Map(m), Value::Str(k)) => match m.borrow().get(k).cloned() {
-            Some(v) => Ok(v),
-            None => Err(Flow::Panic(format!("Map 无键 {k}"))),
+        (Value::Map(m), _) => match MapKey::from_value(&i) {
+            Ok(k) => match m.borrow().get(&k).cloned() {
+                Some(v) => Ok(v),
+                None => Err(Flow::Panic(format!("Map 无键 {}", k.display_key()))),
+            },
+            Err(e) => Err(Flow::Panic(e)),
         },
         (Value::PyHandle(_), _) => dyad_interp::py::get_item(&r, &i).map_err(Flow::Panic),
         _ => Err(Flow::Panic(format!(
@@ -1426,10 +1435,13 @@ pub unsafe extern "C" fn h_index_set(rt: *mut Rt, fb: *mut Value, sp: i64) -> i6
                 Ok(())
             }
         }
-        (Value::Map(m), Value::Str(k)) => {
-            m.borrow_mut().insert(k.clone(), value);
-            Ok(())
-        }
+        (Value::Map(m), _) => match MapKey::from_value(&i) {
+            Ok(k) => {
+                m.borrow_mut().insert(k, value);
+                Ok(())
+            }
+            Err(e) => Err(Flow::Panic(e)),
+        },
         _ => Err(Flow::Panic(format!(
             "不支持下标赋值：{}[{}]",
             display(&r),

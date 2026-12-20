@@ -837,11 +837,17 @@ fn json_error_paths() {
         o => panic!("预期 Done，实际 {}", dbg_out(&o)),
     }
 
-    let r = run(
-        "struct P:\n    x: Int\n\nfn main():\n    let t = json.stringify(P(x: 1))\n    return\n",
-    );
-    let msg = r.err().unwrap();
-    assert!(msg.contains("json.stringify 不支持 struct P"), "{msg}");
+    // 2026-12-19（DM3/DM4 缺口 P1）：struct/enum 支持 stringify（带标签对象/字段升序）
+    let src = "struct P:\n    x: Int\n    y: String\n\nenum E:\n    A\n    B(v: Int)\n\nfn main() -> String:\n    let p = P(x: 1, y: \"a\")\n    let e1 = E.A\n    let e2 = E.B(v: 2)\n    return json.stringify([p, e1, e2])\n";
+    let (out, _) = run(src).unwrap();
+    match out {
+        Out::Done(s) => assert_eq!(
+            s,
+            "[{\"x\":1,\"y\":\"a\"},{\"$enum\":\"E\",\"$variant\":\"A\"},{\"$enum\":\"E\",\"$variant\":\"B\",\"payload\":[2]}]",
+            "{s}"
+        ),
+        o => panic!("预期 Done，实际 {}", dbg_out(&o)),
+    }
 }
 
 // ── or / orelse 拆分（决策 #4） ─────────────────────────────

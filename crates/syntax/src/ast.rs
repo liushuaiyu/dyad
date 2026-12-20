@@ -185,6 +185,8 @@ pub struct FnDef {
 #[derive(Debug, Clone)]
 pub struct Param {
     pub self_: bool,
+    /// 2026-12-19（D0121）：`mut` 参数标注——允许函数体内对参数做键/下标写入
+    pub mutable: bool,
     pub name: String,
     pub ty: Type,
     pub default: Option<Expr>,
@@ -377,10 +379,10 @@ pub enum Expr {
         items: Vec<Expr>,
         span: Span,
     },
-    /// Map 字面量（RFC-0009）：键为字符串字面量（已反转义），值为任意表达式。
-    /// 空表 `{}` 需类型上下文推断值类型；重复键保留源序，运行期后写覆盖
+    /// Map 字面量（RFC-0015）：键/值均为任意表达式（键运行期限 String/Int/Bool/Float）。
+    /// 空表 `{}` 需类型上下文推断键/值类型；重复键保留源序，运行期后写覆盖
     Map {
-        entries: Vec<(String, Expr)>,
+        entries: Vec<(Expr, Expr)>,
         span: Span,
     },
     /// 路径：a.b.c（无调用的点链；span 起点为首段 Ident）
@@ -526,6 +528,12 @@ pub enum BinOp {
     Div,
     /// %（C5 批 2026-12-09：取模；Int 截断取余 / Float f64 rem，对齐 Rust）
     Rem,
+    /// 位运算（RFC-0013）：Int 64 位二补数语义
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone)]

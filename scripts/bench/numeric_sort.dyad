@@ -1,0 +1,16 @@
+# 数值基准 C：列表排序（RFC-0018，独立于 Engram §8.1）
+# 3000 元素伪随机序列 × 40 轮 List.sort；由 scripts/bench_numeric_gate.py 运行
+fn lcg_step(x: Int) -> Int:
+    return (x * 1103515245 + 12345) & 2147483647
+
+fn main():
+    let mut acc = 0
+    for round in 0..120:
+        let mut xs: List[Int] = []
+        let mut x = round * 7919 + 1
+        for i in 0..3000:
+            x = lcg_step(x)
+            xs.push(x)
+        xs.sort()
+        acc += xs[0] + xs[2999]
+    log.info("sort checksum {acc}")

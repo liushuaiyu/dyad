@@ -29,6 +29,71 @@ pub struct SemanticStore:
     facts: List[Fact]
     next_seq: Int
     capacity: Int   # FR-L3-04 默认 100,000；治理 90% 清理触发线（测试可覆盖）
+    champs: Map[String, Fact]
+    champs_count: Int
+
+pub fn sem_champ_key(f: Fact) -> String:
+    return "{f.id.prefix}:{f.subject.len()}:{f.subject}|{f.predicate}"
+
+fn champ_better(a: Fact, b: Fact) -> Bool:
+    if a.confidence > b.confidence:
+        return true
+    if a.confidence < b.confidence:
+        return false
+    if a.created_at > b.created_at:
+        return true
+    if a.created_at < b.created_at:
+        return false
+    return a.id.seq > b.id.seq
+
+## 冲突冠军派生缓存（T-DM4-04）：写入时增量维护，召回零重建；直接改 facts 时按 len 失配懒重建
+pub fn sem_rebuild_champs(store: SemanticStore):
+    let mut m: Map[String, Fact] = {}
+    for f in store.facts:
+        let k = sem_champ_key(f)
+        match m.get(k):
+            case Some(b):
+                if champ_better(f, b):
+                    let _ = m.insert(k, f)
+            case None():
+                let _ = m.insert(k, f)
+    store.champs = m
+    store.champs_count = store.facts.len()
+
+pub fn sem_champs(store: SemanticStore) -> Map[String, Fact]:
+    if store.champs_count != store.facts.len():
+        sem_rebuild_champs(store)
+    return store.champs
+
+fn sem_champ_apply(store: SemanticStore, f: Fact):
+    if store.champs_count != store.facts.len():
+        return
+    let k = sem_champ_key(f)
+    let mut take = true
+    match store.champs.get(k):
+        case Some(b):
+            if not champ_better(f, b):
+                take = false
+        case None():
+            assert(true)
+    if take:
+        let _ = store.champs.insert(k, f)
+
+fn sem_champ_apply_new(store: SemanticStore, f: Fact):
+    if store.champs_count == store.facts.len() - 1:
+        let k = sem_champ_key(f)
+        let mut take = true
+        match store.champs.get(k):
+            case Some(b):
+                if not champ_better(f, b):
+                    take = false
+            case None():
+                assert(true)
+        if take:
+            let _ = store.champs.insert(k, f)
+        store.champs_count = store.facts.len()
+    else:
+        store.champs_count = -1
 
 ## ── 持久化编解码 ─────────────────────────────────────────────────────
 
@@ -189,7 +254,9 @@ pub fn sem_open(seg_path: String, e_fingerprint_id: String, e_dim: Int, calibrat
         match create_segment(seg_path, SegmentMeta(format: 1, embedder_id: e_fingerprint_id, embedder_dim: e_dim, calibration: calibration, max_seq: 0)):
             case Ok(_) => assert(true)
             case Err(er) => return Err(er)
-    return Ok(SemanticStore(seg_path: seg_path, meta: SegmentMeta(format: 1, embedder_id: e_fingerprint_id, embedder_dim: e_dim, calibration: calibration, max_seq: next_seq - 1), facts: facts, next_seq: next_seq, capacity: 100000))
+    let store = SemanticStore(seg_path: seg_path, meta: SegmentMeta(format: 1, embedder_id: e_fingerprint_id, embedder_dim: e_dim, calibration: calibration, max_seq: next_seq - 1), facts: facts, next_seq: next_seq, capacity: 100000, champs: {}, champs_count: -1)
+    sem_rebuild_champs(store)
+    return Ok(store)
 
 ## 事实更新持久化（T-DM2-02 更新路径 + T-DM2-05 衰减改写共用）：墓碑旧行 + 同 seq 重写
 ## （MemoryId 稳定）+ 尾 _meta 行刷新
@@ -253,6 +320,7 @@ pub fn sem_cleanup(store: SemanticStore, min_weight: Float, shard: Int) -> Resul
             case Some(_) => assert(true)
             case None() => keep.push(f)
     store.facts = keep
+    store.champs_count = -1
     return Ok(doomed.size())
 
 ## ── T-DM2-06 clear_user 子层（FR-G-03；Fact 无 user_id，归属 = MemoryId.prefix）──
@@ -280,6 +348,7 @@ pub fn sem_clear_user(store: SemanticStore, prefix: Int, shard: Int) -> Result[I
             case Some(_) => assert(true)
             case None() => keep.push(f)
     store.facts = keep
+    store.champs_count = -1
     return Ok(n)
 
 ## 清除阶段二：强制 compaction——facts 段按内存终态重建（仅存活 Fact，保留 next_seq 续号 meta）
@@ -507,6 +576,7 @@ pub fn sem_submit(store: SemanticStore, episodes: List[Episode], table: Map[Stri
                         f.confidence = d.confidence
                     if d.critical:
                         f.critical = true
+                    sem_champ_apply(store, f)
                     match sem_persist_update(store, f, prefix):
                         case Err(er) => return Err(er)
                         case Ok(_) => assert(true)
@@ -567,6 +637,7 @@ fn write_new_fact(store: SemanticStore, episodes: List[Episode], d: FactDraft, u
                         case Err(er) => return Err(er)
                         case Ok(_):
                             store.facts.push(f)
+                            sem_champ_apply_new(store, f)
                             store.next_seq = seq + 1
                             ground_evidence(episodes, union, d.subject, d.predicate, d.object)
                             return Ok(1)
@@ -655,7 +726,7 @@ fn expect_open(dir: String) -> SemanticStore:
     match sem_open("{dir}/facts.jsonl", "placeholder-v1", 4, 0.2335):
         case Ok(s) => return s
         case Err(_) => assert(false)
-    return SemanticStore(seg_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), facts: [], next_seq: 0, capacity: 100000)
+    return SemanticStore(seg_path: "", meta: SegmentMeta(format: 1, embedder_id: "", embedder_dim: 0, calibration: 0.0, max_seq: 0), facts: [], next_seq: 0, capacity: 100000, champs: {}, champs_count: 0)
 
 fn expect_submit(store: SemanticStore, episodes: List[Episode], ns_path: String, table: Map[String, Int], drafts: List[FactDraft]) -> Int:
     match sem_submit(store, episodes, table, ns_path, drafts, 4):

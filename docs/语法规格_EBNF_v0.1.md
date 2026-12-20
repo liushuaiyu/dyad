@@ -119,7 +119,9 @@ impl_target= IDENT [ type_args ]                      (* 固有方法   impl Api
 fn_def     = "pub"? "fn" IDENT [ type_params ] "(" params ")" [ "->" type [ "must" constraint { "," constraint } ] ] block ;
 params     = [ param { "," param } ] [","] ;
 param      = "self"                        (* impl 方法首参，隐式类型 *)
-           | IDENT ":" type [ "must" constraint { "," constraint } ] [ "=" expr ] ;
+           | [ "mut" ] IDENT ":" type [ "must" constraint { "," constraint } ] [ "=" expr ] ;
+           (* 2026-12-19：`mut` 参数标注（如 `fn push_one(mut ep: Ep, i: Int)`）——允许函数体内
+              对参数做键/下标写入（D0121）；未标注参数的键/下标写入仍报 D0121 *)
            (* 参数 must 续接逗号仅按约束形态识别（Ident"(" 或 Ident"."），
               否则 ',' 视为参数分隔符；多约束与下一参数共存时建议换行或单约束 *)
 type_params= "[" IDENT { "," IDENT } "]" ; (* 泛型界（where/must bound）为待定项，v0.1 不解析；
@@ -228,10 +230,14 @@ recv_or_join = channel_value "." ( "recv" | "join" ) "(" ")" ;
 | 2 | `and` | 短路布尔 |
 | 3 | `== != < <= > >=` | 不可链式（`a < b < c` 禁止） |
 | 4 | `.. ..=` | 范围构造（值类型 `Range`） |
-| 5 | `+ -` | |
-| 6 | `* /` | |
-| 7 | 前缀 `-` | |
-| 8 | 后缀 | 调用 / 方法 / 字段 / 索引 / `?` / 泛型方法（见 7.3，同层左结合） |
+| 5 | `\|` | 位或（仅 Int，RFC-0013） |
+| 6 | `^` | 位异或（仅 Int） |
+| 7 | `&` | 位与（仅 Int） |
+| 8 | `<< >>` | 移位（仅 Int；位数 0..=63，越界 Panic） |
+| 9 | `+ -` | Int 溢出 64 位二补数环绕（RFC-0013） |
+| 10 | `* / %` | `*` 环绕；`/ %` 对齐 Rust 截断语义 |
+| 11 | 前缀 `-` / `not` / `!` | |
+| 12 | 后缀 | 调用 / 方法 / 字段 / 索引 / `?` / 泛型方法（见 7.3，同层左结合） |
 
 ### 7.2 产生式
 
@@ -248,7 +254,11 @@ spawn_expr  = "spawn" ( call_tail | closure )
 or_expr     = and_expr { ( "or" | "orelse" ) and_expr } ;   (* 同级左结合；or/orelse 混用合法但两侧类型决定各自合法性 *)
 and_expr    = cmp_expr { "and" cmp_expr } ;
 cmp_expr    = range_expr [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) range_expr ] ;
-range_expr  = add_expr [ ( ".." | "..=" ) add_expr ] ;
+range_expr  = bitor_expr [ ( ".." | "..=" ) bitor_expr ] ;
+bitor_expr  = bitxor_expr { "|" bitxor_expr } ;
+bitxor_expr = bitand_expr { "^" bitand_expr } ;
+bitand_expr = shift_expr { "&" shift_expr } ;
+shift_expr  = add_expr { ( "<<" | ">>" ) add_expr } ;
 add_expr    = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr    = unary { ( "*" | "/" | "%" ) unary } ;
 unary       = "-" unary | "not" unary | "!" unary | postfix ;    (* not/! 同 AST：逻辑非，fmt 规范化为 not（C5 批）*)
@@ -266,9 +276,10 @@ primary     = INT_LIT | FLOAT_LIT | DURATION_LIT | STRING
             | closure | match_expr | spawn_expr ;
 ```
 
-> `map_literal = "{" [ STRING ":" expr { "," STRING ":" expr } [","] ] "}"`（RFC-0009）。
-> 键仅字符串字面量（不支持插值/计算键）；重复键后写覆盖；空表 `{}` 的值类型由
-> 类型上下文（注解/实参/返回类型）推断，无上下文报 D0122。
+> `map_literal = "{" [ expr ":" expr { "," expr ":" expr } [","] ] "}"`（RFC-0009；RFC-0015 放开键表达式）。
+> 键/值均为任意表达式，按源序求值；运行期键仅支持 `String/Int/Bool/Float`（类型检查限制键类型，其它报 D0101）；
+> 重复键后写覆盖。空表 `{}` 的键/值类型均由类型上下文（注解/实参/返回/字段类型）推断，
+> 无上下文报 D0122；`Map[K,V]` 泛型键随接收者/注解推导。
 
 ### 7.3 调用参数（决策 #12 / #26）
 
@@ -326,7 +337,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 
 **永久禁止**（定位声明主张 #3）：宏、装饰器/属性语法、运算符重载、隐式类型转换、隐式控制流、`import *`、一行多语句。
 
-**暂缓未定**（出现即报"尚未支持"编译错误）：~~`while`~~（✅ v0.1.4 C4 批已转正，见 §6 while_stmt）、~~`Map` 字面量~~（✅ RFC-0009 已转正，见 §7.2 map_literal）、`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句——决策 #9 定案：无界泛型为 v0.x 正式答案，界语法等 trait 系统 RFC）、自定义 trait 定义、`not`/位运算、字符串格式化插值 `{x:.2f}`。
+**暂缓未定**（出现即报"尚未支持"编译错误）：~~`while`~~（✅ v0.1.4 C4 批已转正，见 §6 while_stmt）、~~`Map` 字面量~~（✅ RFC-0009 已转正，见 §7.2 map_literal）、~~`not`/位运算~~（✅ C5 批 + RFC-0013 已转正，见 §7.1/§7.2）、`Set` 字面量、尾闭包糖 `f(x) { ... }`、泛型界（where 子句——决策 #9 定案：无界泛型为 v0.x 正式答案，界语法等 trait 系统 RFC；设计提案见 RFC-0019）、自定义 trait 定义（RFC-0019 仅设计提案，未实现）、字符串格式化插值 `{x:.2f}`。
 
 ---
 
@@ -377,3 +388,7 @@ closure_body  = "{" [ { stmt } ] [ expr ] "}" ; (* 花括号仅限表达式位�
 | 17 | 微语法三件套落地（C5 批，2026-12-09）：①§1.3 补入保留字 `not`（共 27 个）；§7.2 unary 新增 `"not" unary` 与 `"!" unary` 双形态（同 AST，fmt 规范化为 not；优先级高于比较——`not n >= 3` 即 `(not n) >= 3`，同 Rust `!n`）；操作数应 Bool，运行时非 Bool Panic「无法取非：…」四端逐字一致（parity 锁）。②`%` 运算符：mul_expr 补 `"%"`（与 `*` `/` 同级 6），Int 截断取余 / Float f64 rem 对齐 Rust（-7 % 3 == -1）；新增 Instr::Rem + native srem 快路径 + wasm I64RemS + 慢路径 h_binop op=10。③String.parse_float（标准库，见标准库_v1.md §6） | DM1 实测三缺口（T-DM1-02 商差法取模 / T-DM1-05 正分支取反 / T-DM1-06 逐段 json.parse）一并收口 |
 | 18 | 语言级换行转义落地（C7 批，2026-12-09）：字符串转义表 v0.2 扩展（原 `\" \\ {{ }}`）新增 `\n`（换行）`\t`（制表）`\r`（回车）；lexer 转义校验与 parser unescape_lit 同步（未知转义仍 D0002，hint 文案同步）；fmt 写回对控制字符强制重新转义（字面量禁跨行 D0002——AST 内真实换行原样写回会撕裂源码，fmt 幂等测试锁定）。反转义在 parser 层统一处理，interp/vm/native/wasm 四后端自动一致 | T-DM1-02 销号：换行此前只能走 JSON `"\\n"` 转义夹具（`str.chr(10)` 挂账随之取消）；DM4 MCP 行协议 `\uXXXX` 路径不受影响（`\\` → `\` 旧语义不变） |
 | 19 | 元组下标字段落地（C8 批，2026-12-09）：postfix_op 新增 `"." INT_LIT`（`t.0` / `t.1`；Field.name 存十进制文本）；checker field_access 按 Ty::Tuple 分派 → 元素类型（越界/非数字下标 D0101）；执行端 interp eval / vm GetField / h_get_field 三处各加 Tuple 臂（越界「下标越界：i（元组长度 n）」四端逐字一致 parity 锁；helper 单点覆盖 native+wasm）；fmt 幂等无需改动（Field 渲染按名直出） | T-DM1-03 销号：`List[(A, B)]` 消费此前只能 for-in 解构，按下标取元素的场景（reindex_submit 形态等）现可 `xs[i].1` 直取 |
+| 20 | 位运算与整数环绕语义落地（RFC-0013，2026-12-19）：§7.1/§7.2 新增 `& \| ^ << >>`（优先级 \|5 ^6 &7 移位8，+-9 */%10 一元11 后缀12）；仅 Int，非 Int 报 D0101；Int `+ - *` 统一 64 位二补数环绕；移位位数 0..=63 越界双后端一致 Panic；compiler 降为内部 CallBuiltin `__bit_*`（native/wasm 自动复用）；parity `bitwise_and_wrapping_parity` | HashFNV/LSH 落地前置（差距分析 v2 #8/#9） |
+| 21 | 数值热路径原语落地（RFC-0014，2026-12-19）：`Float32Array` typed array（构造 + len/get/set/push/to_list/axpy）与 `math.f32`/`math.axpy`/`math.dot_f32`/`math.cosine_f32`；新增 core 单段内建 `Float32Array`、std module math 四函数、std class Float32Array 六方法；checker 对 Float32Array 方法使用 def_method_exact（避免自由 Var 接收者误绑定）；parity `f32_typed_array_axpy_parity`；标准库文档 §2/§5.5 同步 | DM4 L2/L3 性能达标 + 数值向量内存减半（差距分析 v2 #11/#12） |
+| 22 | Map 非字符串键与空 Map 注解推断落地（RFC-0015，2026-12-19）：§7.2 `map_literal` 键/值均放开为 `expr`；运行期 `MapKey` 支持 String/Int/Bool/Float（BTreeMap 确定性升序）；空表 `{}` 建键/值双自由变量，注解/实参/返回/字段上下文参与推断；键类型限制四类标量（否则 D0101）；D0122 文案更新；parity `map_non_string_key_parity`、fmt `map_non_string_key_roundtrip` | T-DM2-04 缺口销项：`Map[Int,Bool] = {}` 与非字符串键字面量可用，无需字符串化键 |
+| 23 | Bytes 字节序列与二进制原语落地（RFC-0017，2026-12-19）：新增内建类型 `Bytes`（core 单段构造 `Bytes(List[Int])` + `std class Bytes` 六方法 + `std module bytes` 五函数：crc32/varint_encode/varint_decode/get_bits/set_bits）；无新语法产生式（类型名走既有 `type` 标识符）；`std module regex` 三函数（is_match/find/find_all，最小正则子集，非法模式 Panic）；标准库注册单源化 `crates/syntax/src/std_registry.rs` + parity 测试；`dyad publish --strip-tests` 包发布选项（非语法）。RFC-0018 数值 bench 独立化、RFC-0019 trait/泛型界仅设计提案（未实现） | Engram P1 规格级 RFC 收口：Bytes 落地、数值性能门禁独立、trait 设计留档 |

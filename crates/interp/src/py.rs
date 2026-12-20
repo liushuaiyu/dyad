@@ -20,10 +20,7 @@ pub fn py_error_value(type_name: &str, message: &str) -> Value {
     let mut fields = std::collections::HashMap::new();
     fields.insert("type".to_string(), Value::Str(type_name.to_string()));
     fields.insert("message".to_string(), Value::Str(message.to_string()));
-    Value::struct_val(
-        "PyError",
-        std::rc::Rc::new(std::cell::RefCell::new(fields)),
-    )
+    Value::struct_val("PyError", fields)
 }
 
 /// PyErr → PyError 结构体值（type=异常类名，message=异常文本）
@@ -177,7 +174,8 @@ pub fn to_python(py: Python<'_>, v: &Value) -> Result<Py<PyAny>, String> {
             let d = PyDict::new(py);
             for (k, val) in m.borrow().iter() {
                 let pv = to_python(py, val)?;
-                d.set_item(k, pv).map_err(|e| format!("{e}"))?;
+                let pk = to_python(py, &k.to_value())?;
+                d.set_item(pk, pv).map_err(|e| format!("{e}"))?;
             }
             Ok(d.unbind().into_any())
         }
@@ -229,7 +227,20 @@ pub fn from_value(obj: &Bound<'_, PyAny>) -> Value {
     if let Ok(d) = obj.cast::<PyDict>() {
         let mut m = std::collections::BTreeMap::new();
         for (k, val) in d.iter() {
-            if let Ok(key) = k.extract::<String>() {
+            let key = if k.cast::<PyBool>().is_ok() {
+                Some(crate::value::MapKey::Bool(
+                    k.extract::<bool>().unwrap_or(false),
+                ))
+            } else if k.cast::<PyInt>().is_ok() {
+                k.extract::<i64>().ok().map(crate::value::MapKey::Int)
+            } else if k.cast::<PyFloat>().is_ok() {
+                k.extract::<f64>().ok().map(crate::value::MapKey::Float)
+            } else if k.cast::<PyString>().is_ok() {
+                k.extract::<String>().ok().map(crate::value::MapKey::Str)
+            } else {
+                None
+            };
+            if let Some(key) = key {
                 m.insert(key, from_value(&val));
             }
         }
@@ -252,17 +263,13 @@ pub fn repr_display(v: &Value) -> String {
 
 /// PyError 结构体的插值显示：`{type}: {message}`
 pub fn py_error_display(v: &Value) -> Option<String> {
-    if let Value::Struct(name, fields) = v {
-        if &**name == "PyError" {
-            let t = fields
-                .borrow()
-                .get("type")
-                .map(|x| crate::value::display(x))
-                .unwrap_or_default();
-            let m = fields
-                .borrow()
+    if let Value::Struct(inst) = v {
+        let s = inst.borrow();
+        if s.name() == "PyError" {
+            let t = s.get("type").map(crate::value::display).unwrap_or_default();
+            let m = s
                 .get("message")
-                .map(|x| crate::value::display(x))
+                .map(crate::value::display)
                 .unwrap_or_default();
             return Some(format!("{t}: {m}"));
         }

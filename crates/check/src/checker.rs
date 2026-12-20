@@ -106,9 +106,9 @@ pub struct Checker {
     pub bindings: HashMap<String, TyRef>,
     /// 宽容降级的记录（非诊断）
     pub notes: Vec<String>,
-    /// RFC-0009：空 Map 字面量 `{}` 的待判值类型变量（span, 变量, 所在函数）——
-    /// check_program 收尾时仍未绑定 → 无类型上下文，报 D0122
-    empty_maps: Vec<(dyad_syntax::Span, TyRef, String)>,
+    /// RFC-0015：空 Map 字面量 `{}` 的待判键/值类型变量（span, 键变量, 值变量, 所在函数）——
+    /// check_program 收尾时任一仍未绑定 → 无类型上下文，报 D0122
+    empty_maps: Vec<(dyad_syntax::Span, TyRef, TyRef, String)>,
     /// D0106 去重：原型无 span，声明收集与函数体检查会对同一类型 conv 两次，
     /// 按内层类型显示串去重避免重复报告
     stack_option_seen: std::collections::HashSet<String>,
@@ -224,6 +224,7 @@ impl Checker {
             "Mutex",
             "MutexGuard",
             "TaskStatus",
+            "JsonValue",
             "PyError",
             "Server",
             "Response",
@@ -480,6 +481,17 @@ impl Checker {
         self.def_fn("assert_eq", 1, |_c, v| {
             fn_ty(vec![v[0].clone(), v[0].clone()], tunit())
         });
+        // 2026-12-19（DM3/DM4 缺口 P1）：值深拷贝（泛型恒等返回；运行时递归复制）
+        self.def_fn("deep_clone", 1, |_c, v| {
+            fn_ty(vec![v[0].clone()], v[0].clone())
+        });
+        // 2026-12-19（DM3/DM4 缺口 P1）：请求级 Panic 隔离边界
+        self.def_fn("catch_panic", 1, |_c, v| {
+            fn_ty(
+                vec![fn_ty(vec![], v[0].clone())],
+                named("Result", vec![v[0].clone(), tstring()]),
+            )
+        });
         // range(区间) → 区间（interp 单段内建恒等；for-in 是主要用法）
         self.def_fn("range", 0, |_c, _v| {
             fn_ty(
@@ -564,6 +576,74 @@ impl Checker {
                 named("Result", vec![tunit(), tstring()]),
             )
         });
+        // 2026-12-19（DM3/DM4 缺口 P1）：JsonValue 统一值模型 + 动态访问/遍历 API
+        let tjv = || named("JsonValue", vec![]);
+        self.def_fn("json.parse_value", 0, |_c, _v| {
+            fn_ty(vec![tstring()], named("Result", vec![tjv(), tstring()]))
+        });
+        self.def_fn("json.kind", 0, |_c, _v| fn_ty(vec![tjv()], tstring()));
+        self.def_fn("json.is_null", 0, |_c, _v| fn_ty(vec![tjv()], tbool()));
+        self.def_fn("json.get", 0, |_c, _v| {
+            fn_ty(vec![tjv(), tstring()], named("Option", vec![tjv()]))
+        });
+        self.def_fn("json.at", 0, |_c, _v| {
+            fn_ty(vec![tjv(), tint()], named("Option", vec![tjv()]))
+        });
+        self.def_fn("json.has", 0, |_c, _v| {
+            fn_ty(vec![tjv(), tstring()], tbool())
+        });
+        self.def_fn("json.keys", 0, |_c, _v| {
+            fn_ty(vec![tjv()], named("List", vec![tstring()]))
+        });
+        self.def_fn("json.size", 0, |_c, _v| fn_ty(vec![tjv()], tint()));
+        self.def_fn("json.as_str", 0, |_c, _v| {
+            fn_ty(vec![tjv()], named("Option", vec![tstring()]))
+        });
+        self.def_fn("json.as_int", 0, |_c, _v| {
+            fn_ty(vec![tjv()], named("Option", vec![tint()]))
+        });
+        self.def_fn("json.as_float", 0, |_c, _v| {
+            fn_ty(vec![tjv()], named("Option", vec![tfloat()]))
+        });
+        self.def_fn("json.as_bool", 0, |_c, _v| {
+            fn_ty(vec![tjv()], named("Option", vec![tbool()]))
+        });
+        self.def_fn("json.as_array", 0, |_c, _v| {
+            fn_ty(
+                vec![tjv()],
+                named(
+                    "Option",
+                    vec![named("List", vec![named("JsonValue", vec![])])],
+                ),
+            )
+        });
+        self.def_fn("json.as_object", 0, |_c, _v| {
+            fn_ty(
+                vec![tjv()],
+                named(
+                    "Option",
+                    vec![named("Map", vec![tstring(), named("JsonValue", vec![])])],
+                ),
+            )
+        });
+
+        // 2026-12-19（DM3/DM4 缺口 P2）：递归遍历目录下全部文件
+        self.def_fn("fs.walk", 0, |_c, _v| {
+            fn_ty(
+                vec![tstring()],
+                named("Result", vec![named("List", vec![tstring()]), tstring()]),
+            )
+        });
+        // 2026-12-19（T-DM4-03）：最小正则/字符串扫描原语
+        self.def_fn("regex.is_match", 0, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], tbool())
+        });
+        self.def_fn("regex.find", 0, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], named("Option", vec![tstring()]))
+        });
+        self.def_fn("regex.find_all", 0, |_c, _v| {
+            fn_ty(vec![tstring(), tstring()], named("List", vec![tstring()]))
+        });
         // time 模块（基础内建广度 P0）：mono_ms 为进程内单调毫秒（起点为进程内
         // 首次调用，仅用于差值测量）；unix_ms 为 Unix epoch 毫秒。
         // 时钟值两后端各自读取（时间不可 parity 等值），类型/单调性由 parity 测
@@ -574,6 +654,8 @@ impl Checker {
         // T-DM1-12：微秒分辨率（<1 ms 性能门禁）；语义同毫秒版，仅单位不同
         self.def_fn("time.mono_us", 0, |_c, _v| fn_ty(vec![], tint()));
         self.def_fn("time.unix_us", 0, |_c, _v| fn_ty(vec![], tint()));
+        // 2026-12-19（DM3/DM4 缺口 P1）：阻塞休眠（Duration → Unit）
+        self.def_fn("time.sleep", 0, |_c, _v| fn_ty(vec![tduration()], tunit()));
         // math 模块（P0）：除 pow/min/max 双参外全部 Float→Float；ln x≤0 / sqrt x<0
         // 运行时 Panic（文案两后端逐字一致 → parity 锁）
         for m in [
@@ -594,6 +676,107 @@ impl Checker {
         });
         self.def_fn("math.max", 0, |_c, _v| {
             fn_ty(vec![tfloat(), tfloat()], tfloat())
+        });
+        // 2026-12-19（DM3/DM4 缺口 P1）：Float 向量点积/余弦
+        for m in ["math.dot", "math.cosine"] {
+            self.def_fn(m, 0, |_c, _v| {
+                fn_ty(
+                    vec![named("List", vec![tfloat()]), named("List", vec![tfloat()])],
+                    tfloat(),
+                )
+            });
+        }
+        // 2026-12-19（RFC-0014）：f32/typed array/axpy 数值热路径原语
+        self.def_fn("math.f32", 0, |_c, _v| fn_ty(vec![tfloat()], tfloat()));
+        self.def_fn("math.axpy", 0, |_c, _v| {
+            fn_ty(
+                vec![
+                    named("List", vec![tfloat()]),
+                    named("List", vec![tfloat()]),
+                    tfloat(),
+                ],
+                named("List", vec![tfloat()]),
+            )
+        });
+        for m in ["math.dot_f32", "math.cosine_f32"] {
+            self.def_fn(m, 0, |_c, _v| {
+                fn_ty(
+                    vec![named("Float32Array", vec![]), named("Float32Array", vec![])],
+                    tfloat(),
+                )
+            });
+        }
+        self.def_fn("Float32Array", 0, |_c, _v| {
+            fn_ty(
+                vec![named("List", vec![tfloat()])],
+                named("Float32Array", vec![]),
+            )
+        });
+        self.def_method_exact("Float32Array", "len", 0, true, |_c, _v| {
+            fn_ty(vec![named("Float32Array", vec![])], tint())
+        });
+        self.def_method_exact("Float32Array", "get", 0, true, |_c, _v| {
+            fn_ty(vec![named("Float32Array", vec![]), tint()], tfloat())
+        });
+        self.def_method_exact("Float32Array", "set", 0, true, |_c, _v| {
+            fn_ty(
+                vec![named("Float32Array", vec![]), tint(), tfloat()],
+                tunit(),
+            )
+        });
+        self.def_method_exact("Float32Array", "push", 0, true, |_c, _v| {
+            fn_ty(vec![named("Float32Array", vec![]), tfloat()], tunit())
+        });
+        self.def_method_exact("Float32Array", "to_list", 0, true, |_c, _v| {
+            fn_ty(
+                vec![named("Float32Array", vec![])],
+                named("List", vec![tfloat()]),
+            )
+        });
+        self.def_method_exact("Float32Array", "axpy", 0, true, |_c, _v| {
+            fn_ty(
+                vec![
+                    named("Float32Array", vec![]),
+                    named("Float32Array", vec![]),
+                    tfloat(),
+                ],
+                tunit(),
+            )
+        });
+        // 2026-12-19（RFC-0017）：Bytes 字节序列 + CRC32/varint/位域原语
+        self.def_fn("Bytes", 0, |_c, _v| {
+            fn_ty(vec![named("List", vec![tint()])], named("Bytes", vec![]))
+        });
+        let tb = || named("Bytes", vec![]);
+        self.def_method_exact("Bytes", "len", 0, true, |_c, _v| fn_ty(vec![tb()], tint()));
+        self.def_method_exact("Bytes", "get", 0, true, |_c, _v| {
+            fn_ty(vec![tb(), tint()], tint())
+        });
+        self.def_method_exact("Bytes", "set", 0, true, |_c, _v| {
+            fn_ty(vec![tb(), tint(), tint()], tunit())
+        });
+        self.def_method_exact("Bytes", "push", 0, true, |_c, _v| {
+            fn_ty(vec![tb(), tint()], tunit())
+        });
+        self.def_method_exact("Bytes", "to_list", 0, true, |_c, _v| {
+            fn_ty(vec![tb()], named("List", vec![tint()]))
+        });
+        self.def_method_exact("Bytes", "slice", 0, true, |_c, _v| {
+            fn_ty(vec![tb(), tint(), tint()], tb())
+        });
+        self.def_fn("bytes.crc32", 0, |_c, _v| fn_ty(vec![tb()], tint()));
+        self.def_fn("bytes.varint_encode", 0, |_c, _v| fn_ty(vec![tint()], tb()));
+        self.def_fn("bytes.varint_decode", 0, |_c, _v| {
+            fn_ty(
+                vec![tb(), tint()],
+                named("Result", vec![tuple_ty(vec![tint(), tint()]), tstring()]),
+            )
+        });
+        self.def_fn("bytes.get_bits", 0, |_c, _v| {
+            fn_ty(vec![tb(), tint(), tint()], tint())
+        });
+        self.def_fn("bytes.set_bits", 0, |_c, _v| {
+            fn_ty(vec![tb(), tint(), tint(), tint()], tunit())
         });
         // io 模块（P0）：stdin 一行（去尾部换行）；EOF → None。
         // 输入流进程级共享，不进 parity 等值（CLI e2e 管道测试覆盖）
@@ -647,6 +830,26 @@ impl Checker {
             fn_ty(vec![named("MutexGuard", vec![v[0].clone()])], tunit())
         });
 
+        // 2026-12-19（DM3/DM4 缺口 P1）：JsonValue 内建枚举（统一 JSON 值模型）
+        // 挂入 enums 表：match 穷尽性/变体模式/变体表达式三路复用
+        self.enums.insert(
+            "JsonValue".into(),
+            vec![
+                ("Null".into(), vec![]),
+                ("Bool".into(), vec![tbool()]),
+                ("Int".into(), vec![tint()]),
+                ("Float".into(), vec![tfloat()]),
+                ("Str".into(), vec![tstring()]),
+                (
+                    "Array".into(),
+                    vec![named("List", vec![named("JsonValue", vec![])])],
+                ),
+                (
+                    "Object".into(),
+                    vec![named("Map", vec![tstring(), named("JsonValue", vec![])])],
+                ),
+            ],
+        );
         // 任务树观测（决策 #15，docs/标准库_v1.md §5.3）：TaskStatus 内建枚举
         // （挂入 enums 表：match 穷尽性/变体模式/变体表达式三路复用）
         self.enums.insert(
@@ -896,27 +1099,27 @@ impl Checker {
             )
         });
         // Map 迭代访问器（P0）：底层 BTreeMap，keys/values/items 同为按键升序
-        // （确定性序，契约注明）；v0 仅字符串键，keys 恒 List[String]
-        self.def_method("Map", "keys", 1, true, |_c, v| {
+        // （确定性序，契约注明）；RFC-0015 起泛型键 K 随接收者类型推导
+        self.def_method("Map", "keys", 2, true, |_c, v| {
             fn_ty(
-                vec![named("Map", vec![tstring(), v[0].clone()])],
-                named("List", vec![tstring()]),
-            )
-        });
-        self.def_method("Map", "values", 1, true, |_c, v| {
-            fn_ty(
-                vec![named("Map", vec![tstring(), v[0].clone()])],
+                vec![named("Map", vec![v[0].clone(), v[1].clone()])],
                 named("List", vec![v[0].clone()]),
             )
         });
-        self.def_method("Map", "items", 1, true, |_c, v| {
+        self.def_method("Map", "values", 2, true, |_c, v| {
             fn_ty(
-                vec![named("Map", vec![tstring(), v[0].clone()])],
-                named("List", vec![tuple_ty(vec![tstring(), v[0].clone()])]),
+                vec![named("Map", vec![v[0].clone(), v[1].clone()])],
+                named("List", vec![v[1].clone()]),
             )
         });
-        self.def_method("Map", "size", 1, true, |_c, v| {
-            fn_ty(vec![named("Map", vec![tstring(), v[0].clone()])], tint())
+        self.def_method("Map", "items", 2, true, |_c, v| {
+            fn_ty(
+                vec![named("Map", vec![v[0].clone(), v[1].clone()])],
+                named("List", vec![tuple_ty(vec![v[0].clone(), v[1].clone()])]),
+            )
+        });
+        self.def_method("Map", "size", 2, true, |_c, v| {
+            fn_ty(vec![named("Map", vec![v[0].clone(), v[1].clone()])], tint())
         });
         // Map.insert(k, v) -> Bool（C1 批）：插入或覆盖（引用语义，就地更新），
         // 返回是否新增键（已有键覆盖返回 false）；与 keys/items 同为按键升序确定性
@@ -1008,10 +1211,27 @@ impl Checker {
         t
     }
 
+    fn check_map_key_ty(&mut self, ty: &TyRef) {
+        let r = self.resolve(ty);
+        match &*r {
+            Ty::String | Ty::Int | Ty::Bool | Ty::Float | Ty::Var(_) | Ty::Unknown => {}
+            _ => self.report(
+                "D0101",
+                format!(
+                    "Map 键类型仅支持 String/Int/Bool/Float，得到 {}",
+                    ty_display(&r)
+                ),
+            ),
+        }
+    }
+
     fn conv_type(&mut self, t: &Type) -> TyRef {
         match t {
             Type::Path { path, args } => {
                 let args: Vec<TyRef> = args.iter().map(|a| self.conv_type(a)).collect();
+                if path.len() == 1 && path[0] == "Map" && args.len() == 2 {
+                    self.check_map_key_ty(&args[0]);
+                }
                 if path.len() == 1 && args.is_empty() {
                     // 泛型参数名（决策 #9 无界 / RFC-0008 impl 级）：由内向外查找，
                     // 方法级 type_params 可遮蔽 impl / struct 的类型参数
@@ -1065,10 +1285,13 @@ impl Checker {
                             | "Semaphore"
                             | "Permit"
                             | "Channel"
+                            | "Float32Array"
+                            | "Bytes"
                             | "ChannelClosed"
                             | "Mutex"
                             | "MutexGuard"
                             | "TaskStatus"
+                            | "JsonValue"
                             | "PyError"
                             | "Server"
                             | "Response"
@@ -1358,20 +1581,24 @@ impl Checker {
                 _ => {}
             }
         }
-        // RFC-0009：空 Map 字面量 `{}` 的值类型变量在收尾时仍未绑定
+        // RFC-0015：空 Map 字面量 `{}` 的键/值类型变量在收尾时任一仍未绑定
         // → 缺类型上下文（注解/实参/返回类型），报 D0122 并给出改写建议
-        for (sp, v, fname) in std::mem::take(&mut self.empty_maps) {
-            if matches!(&*self.resolve(&v), Ty::Var(_)) {
+        for (sp, k, v, fname) in std::mem::take(&mut self.empty_maps) {
+            let kr = self.resolve(&k);
+            let vr = self.resolve(&v);
+            if matches!(&*kr, Ty::Var(_)) || matches!(&*vr, Ty::Var(_)) {
                 let saved_span = self.cur_span;
                 let saved_fn = self.cur_fn.clone();
                 self.cur_span = sp;
                 self.cur_fn = fname;
                 self.report(
                     "D0122",
-                    "空 Map 字面量 `{}` 缺少类型上下文：请写 `let m: Map[String, V] = {}`，或作为带 Map 参数的实参/返回值",
+                    "空 Map 字面量 `{}` 缺少类型上下文：请写 `let m: Map[K, V] = {}`（K 为 String/Int/Bool/Float），或作为带 Map 参数的实参/返回值",
                 );
                 self.cur_span = saved_span;
                 self.cur_fn = saved_fn;
+            } else {
+                self.check_map_key_ty(&kr);
             }
         }
     }
@@ -1536,7 +1763,8 @@ impl Checker {
             } else {
                 self.conv_type(&p.ty)
             };
-            self.bind_local(&p.name, ty, false);
+            // 2026-12-19（D0121）：`mut` 参数绑定为可变根，允许键/下标写入
+            self.bind_local(&p.name, ty, p.mutable);
         }
         self.cur_ret = Some(f.ret.as_ref().map_or_else(tunit, |t| self.conv_type(t)));
         self.infer_block(&f.body);
@@ -2471,10 +2699,28 @@ impl Checker {
                 }
             }
             Expr::Map { entries, .. } => {
-                // RFC-0009：键恒 String；值建 fresh 变量并统一（异型值 D0101）。
-                // 空字面量 `{}` 的值类型待上下文绑定，收尾时未绑定 → D0122
+                // RFC-0015：键/值分别推断并统一（异型 D0101）；空字面量键/值均建 fresh 变量，
+                // 待注解/实参/返回值上下文绑定，收尾仍未绑定 → D0122
+                let mut kty: Option<TyRef> = None;
                 let mut vty: Option<TyRef> = None;
-                for (_, ve) in entries {
+                for (ke, ve) in entries {
+                    let kt = self.infer_expr(ke);
+                    kty = Some(match kty {
+                        None => kt,
+                        Some(prev) => {
+                            if self.sub.unify(&prev, &kt).is_err() {
+                                self.report(
+                                    "D0101",
+                                    format!(
+                                        "Map 字面量键类型不一致：{} 与 {}",
+                                        ty_display(&self.resolve(&prev)),
+                                        ty_display(&kt)
+                                    ),
+                                );
+                            }
+                            prev
+                        }
+                    });
                     let t = self.infer_expr(ve);
                     vty = Some(match vty {
                         None => t,
@@ -2493,14 +2739,23 @@ impl Checker {
                         }
                     });
                 }
-                match vty {
-                    Some(v) => named("Map", vec![tstring(), v]),
-                    None => {
-                        let v = self.fresh_var();
-                        self.empty_maps
-                            .push((self.cur_span, v.clone(), self.cur_fn.clone()));
-                        named("Map", vec![tstring(), v])
+                match (kty, vty) {
+                    (Some(k), Some(v)) => {
+                        self.check_map_key_ty(&k);
+                        named("Map", vec![k, v])
                     }
+                    (None, None) => {
+                        let k = self.fresh_var();
+                        let v = self.fresh_var();
+                        self.empty_maps.push((
+                            self.cur_span,
+                            k.clone(),
+                            v.clone(),
+                            self.cur_fn.clone(),
+                        ));
+                        named("Map", vec![k, v])
+                    }
+                    _ => unreachable!(),
                 }
             }
             Expr::Path { segs, .. } => self.infer_path(segs),
@@ -4011,6 +4266,56 @@ impl Checker {
                     );
                 }
                 tbool()
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                let lt = self.infer_expr(lhs);
+                let rt = self.infer_expr(rhs);
+                let ltr = self.resolve(&lt);
+                let rtr = self.resolve(&rt);
+                match (&*ltr, &*rtr) {
+                    (Ty::Int, Ty::Int) => tint(),
+                    (Ty::Var(_) | Ty::Unknown, _) => {
+                        self.sub.unify(&ltr, &tint()).ok();
+                        if !matches!(&*rtr, Ty::Int | Ty::Var(_) | Ty::Unknown) {
+                            self.report(
+                                "D0101",
+                                format!(
+                                    "位运算仅支持 Int，得到 {} 与 {}",
+                                    ty_display(&ltr),
+                                    ty_display(&rtr)
+                                ),
+                            );
+                        } else {
+                            self.sub.unify(&rtr, &tint()).ok();
+                        }
+                        tint()
+                    }
+                    (_, Ty::Var(_) | Ty::Unknown) => {
+                        self.sub.unify(&rtr, &tint()).ok();
+                        if !matches!(&*ltr, Ty::Int) {
+                            self.report(
+                                "D0101",
+                                format!(
+                                    "位运算仅支持 Int，得到 {} 与 {}",
+                                    ty_display(&ltr),
+                                    ty_display(&rtr)
+                                ),
+                            );
+                        }
+                        tint()
+                    }
+                    _ => {
+                        self.report(
+                            "D0101",
+                            format!(
+                                "位运算仅支持 Int，得到 {} 与 {}",
+                                ty_display(&ltr),
+                                ty_display(&rtr)
+                            ),
+                        );
+                        tint()
+                    }
+                }
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                 let lt = self.infer_expr(lhs);

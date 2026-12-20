@@ -10,70 +10,8 @@ use dyad_syntax::Program;
 
 use crate::instr::{CodeObj, CompiledProgram, Const, FromConv, Instr, ParamInfo};
 
-/// 内建单段函数（对齐 interp eval_call_path 单段分支）
-const BUILTIN_SINGLE: [&str; 17] = [
-    "Ok",
-    "Err",
-    "Some",
-    "None",
-    "Failed",
-    "Elapsed",
-    "Cancelled",
-    "Semaphore",
-    "Channel",
-    "ChannelClosed",
-    "Mutex",
-    "range",
-    "zip",
-    "exit",
-    "assert",
-    "assert_eq",
-    "Server",
-];
-
-/// 内建两段路径（log/env/time/math/io/fs/csv/json/http/concurrent，按 segs.len()==2 分派）
-const BUILTIN_TWO: [(&str, &str); 40] = [
-    ("log", "info"),
-    ("log", "warn"),
-    ("log", "error"),
-    ("env", "required"),
-    ("env", "get"),
-    ("time", "mono_ms"),
-    ("time", "unix_ms"),
-    ("time", "mono_us"),
-    ("time", "unix_us"),
-    ("process", "rss_kb"),
-    ("math", "exp"),
-    ("math", "ln"),
-    ("math", "sqrt"),
-    ("math", "pow"),
-    ("math", "abs"),
-    ("math", "min"),
-    ("math", "max"),
-    ("math", "floor"),
-    ("math", "ceil"),
-    ("io", "stdin_line"),
-    ("fs", "glob"),
-    ("fs", "exists"),
-    ("fs", "read"),
-    ("fs", "write"),
-    ("fs", "append"),
-    ("fs", "mkdir"),
-    ("fs", "mkdir_all"),
-    ("fs", "remove"),
-    ("fs", "remove_all"),
-    ("fs", "list"),
-    ("fs", "size"),
-    ("fs", "rename"),
-    ("csv", "read"),
-    ("json", "parse"),
-    ("json", "stringify"),
-    ("http", "get"),
-    ("http", "post"),
-    ("http", "put"),
-    ("http", "delete"),
-    ("concurrent", "dump"),
-];
+/// 内建单段/两段注册表单源化（T-DM3-01）：来自 `dyad_syntax::std_registry`
+use dyad_syntax::std_registry::{is_builtin_single, is_builtin_two};
 
 /// 内建空载荷变体裸引用（对齐 interp lookup 兜底）
 const BARE_VARIANTS: [&str; 3] = ["None", "Elapsed", "Cancelled"];
@@ -92,6 +30,19 @@ pub fn compile(prog: &Program) -> Result<CompiledProgram, String> {
         pending_breaks: Vec::new(),
         py_imports: Vec::new(),
     };
+    // 2026-12-19（DM3/DM4 缺口 P1）：内建 JsonValue 枚举变体构造（对齐 checker enums）
+    cx.enums.insert(
+        "JsonValue".into(),
+        vec![
+            ("Null".into(), 0, vec![]),
+            ("Bool".into(), 1, vec![]),
+            ("Int".into(), 1, vec![]),
+            ("Float".into(), 1, vec![]),
+            ("Str".into(), 1, vec![]),
+            ("Array".into(), 1, vec![]),
+            ("Object".into(), 1, vec![]),
+        ],
+    );
     // pass 1：登记符号表 + 预留 code object 槽位（前向引用）
     let mut pending: Vec<(u32, &FnDef, bool)> = Vec::new();
     for item in &prog.items {
@@ -221,6 +172,8 @@ fn placeholder_obj(f: &FnDef, is_method: bool) -> CodeObj {
             .map(|p| ParamInfo {
                 name: p.name.clone(),
                 musts: p.musts.clone(),
+                ty: Some(p.ty.clone()),
+                default_code: None,
             })
             .collect(),
         n_locals: 0,
@@ -298,9 +251,34 @@ impl Compiler {
         let mut params = Vec::new();
         for p in &f.params {
             fc.slots.alloc(&p.name);
+            let default_code = match &p.default {
+                Some(d) => {
+                    let mut dfc = FnComp::new(false);
+                    self.compile_expr(&mut dfc, d)?;
+                    dfc.emit(Instr::Ret);
+                    self.finish_fn(&mut dfc);
+                    let idx = self.code_objects.len() as u32;
+                    self.code_objects.push(Some(CodeObj {
+                        name: "<default>".into(),
+                        is_method: false,
+                        params: Vec::new(),
+                        n_locals: dfc.slots.next,
+                        code: dfc.code,
+                        captures: Vec::new(),
+                        ret_musts: Vec::new(),
+                        defers: dfc.defers,
+                        names: dfc.slots.names,
+                        err_ty: None,
+                    }));
+                    Some(idx)
+                }
+                None => None,
+            };
             params.push(ParamInfo {
                 name: p.name.clone(),
                 musts: p.musts.clone(),
+                ty: Some(p.ty.clone()),
+                default_code,
             });
         }
         self.compile_block_stmts(&mut fc, &f.body)?;
@@ -376,6 +354,8 @@ impl Compiler {
                 .map(|p| ParamInfo {
                     name: p.clone(),
                     musts: Vec::new(),
+                    ty: None,
+                    default_code: None,
                 })
                 .collect(),
             n_locals: cfc.slots.next,
@@ -861,13 +841,16 @@ impl Compiler {
                 fc.emit(Instr::MakeTuple(items.len() as u16));
             }
             Expr::Map { entries, .. } => {
-                // RFC-0009：键值按源序压栈；键进常量池（重复键后写覆盖）
-                let mut keys = Vec::new();
-                for (k, ve) in entries {
-                    keys.push(self.str_idx(k));
+                // RFC-0015：键/值表达式按源序压栈 → 内部内建 __map_new 配对构造
+                for (ke, ve) in entries {
+                    self.compile_expr(fc, ke)?;
                     self.compile_expr(fc, ve)?;
                 }
-                fc.emit(Instr::MakeMap { keys });
+                let p = self.name_idx("__map_new");
+                fc.emit(Instr::CallBuiltin {
+                    path: p,
+                    argc: (entries.len() * 2) as u16,
+                });
             }
             Expr::Path { segs, .. } => self.compile_path(fc, segs)?,
             Expr::Field { recv, name, .. } => {
@@ -982,6 +965,31 @@ impl Compiler {
                             BinOp::Mul => Instr::Mul,
                             BinOp::Div => Instr::Div,
                             BinOp::Rem => Instr::Rem,
+                            BinOp::BitAnd => {
+                                let p = self.name_idx("__bit_and");
+                                fc.emit(Instr::CallBuiltin { path: p, argc: 2 });
+                                return Ok(());
+                            }
+                            BinOp::BitOr => {
+                                let p = self.name_idx("__bit_or");
+                                fc.emit(Instr::CallBuiltin { path: p, argc: 2 });
+                                return Ok(());
+                            }
+                            BinOp::BitXor => {
+                                let p = self.name_idx("__bit_xor");
+                                fc.emit(Instr::CallBuiltin { path: p, argc: 2 });
+                                return Ok(());
+                            }
+                            BinOp::Shl => {
+                                let p = self.name_idx("__bit_shl");
+                                fc.emit(Instr::CallBuiltin { path: p, argc: 2 });
+                                return Ok(());
+                            }
+                            BinOp::Shr => {
+                                let p = self.name_idx("__bit_shr");
+                                fc.emit(Instr::CallBuiltin { path: p, argc: 2 });
+                                return Ok(());
+                            }
                             BinOp::Or | BinOp::OrElse | BinOp::And => unreachable!(),
                         };
                         fc.emit(instr);
@@ -1233,7 +1241,43 @@ impl Compiler {
     ) -> Result<(), String> {
         if segs.len() == 1 {
             let name = segs[0].clone();
-            if BUILTIN_SINGLE.contains(&name.as_str()) {
+            if is_builtin_single(&name) {
+                // Server(addr:, state:) 命名实参：重排为位置实参（VM/native/wasm 协议只传 argc 个栈值）
+                if name == "Server" && args.iter().any(|a| a.name.is_some()) {
+                    let mut slots: Vec<u16> = Vec::new();
+                    for a in args {
+                        self.compile_expr(fc, &a.value)?;
+                        let s = fc.slots.alloc_anon();
+                        fc.emit(Instr::StoreLocal(s));
+                        slots.push(s);
+                    }
+                    let mut used = vec![false; args.len()];
+                    let mut ordered: Vec<Option<u16>> = Vec::new();
+                    for key in ["addr", "state"] {
+                        if let Some(i) = (0..args.len())
+                            .find(|&i| !used[i] && args[i].name.as_deref() == Some(key))
+                        {
+                            used[i] = true;
+                            ordered.push(Some(slots[i]));
+                        } else if let Some(i) =
+                            (0..args.len()).find(|&i| !used[i] && args[i].name.is_none())
+                        {
+                            used[i] = true;
+                            ordered.push(Some(slots[i]));
+                        } else {
+                            ordered.push(None);
+                        }
+                    }
+                    for s in ordered {
+                        match s {
+                            Some(s) => fc.emit(Instr::PushLocal(s)),
+                            None => fc.emit(Instr::PushUnit),
+                        };
+                    }
+                    let p = self.name_idx("Server");
+                    fc.emit(Instr::CallBuiltin { path: p, argc: 2 });
+                    return Ok(());
+                }
                 // 位置实参按源序；命名实参求值后丢弃（interp 计入 require_args 总数但不进载荷）
                 let mut argc = 0u16;
                 for a in args {
@@ -1301,7 +1345,7 @@ impl Compiler {
         }
         if segs.len() == 2 {
             let (a, b) = (segs[0].as_str(), segs[1].as_str());
-            if BUILTIN_TWO.contains(&(a, b)) {
+            if is_builtin_two(a, b) {
                 let mut argc = 0u16;
                 for x in args {
                     if x.name.is_none() {
@@ -1895,7 +1939,9 @@ fn expr_has_defer(e: &Expr) -> bool {
             .iter()
             .any(|p| matches!(p, StrPart::Interp(x) if expr_has_defer(x))),
         Expr::List { items, .. } | Expr::Tuple { items, .. } => items.iter().any(expr_has_defer),
-        Expr::Map { entries, .. } => entries.iter().any(|(_, v)| expr_has_defer(v)),
+        Expr::Map { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_has_defer(k) || expr_has_defer(v)),
         Expr::Field { recv, .. }
         | Expr::Question { inner: recv, .. }
         | Expr::UnaryNeg { inner: recv, .. }

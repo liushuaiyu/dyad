@@ -1,1 +1,191 @@
-# rtr — 读时改写（三通道/漂移护栏/凭证链/rollback），T-DM3-03 起填充；依赖 api/index（横向白名单，不得绕过 engine 改索引）
+# rtr — 读时改写（三通道/漂移护栏/凭证链/rollback），T-DM3-03 起填充；依赖 api（横向白名单，不得绕过 engine 改索引）
+# 语义要点（SRS §7.4 / FR-RW-01~06）：
+#   ① 入口跳过 Working 层（engine 调用侧判定，不产生凭证）
+#   ② anchored 优先短路：只走通道一（权重强化），表示/抽象度保持不变，凭证通道 Anchored（漂移 0/0）
+#   ③ critical 豁免：只走通道一，凭证通道 Reinforcement（漂移 0/0），不锚定
+#   ④ 三通道：w'=min(1.0,w+0.10) / e'=normalize((1-0.03)e+0.03q) / a'=min(1.0,a+0.02)
+#   ⑤ 漂移护栏 D=1-cos(e',e0)，D>0.15 → e'=e0 深拷贝、anchored=true、通道 Anchored（本次 a' 仍按通道三提交）
+#   ⑥ anchor 快照一律显式深拷贝（契约 §2.2 引用语义条款），禁止直接引用赋值
+use api.{MemoryId, MemoryLayer, RewritePolicy, RewriteChannel, RewriteReceipt, Episode, Fact, Entity}
+
+## 默认策略（表7-1）
+pub fn default_policy() -> RewritePolicy:
+    return RewritePolicy(reinforce_step: 0.10, assimilation_rate: 0.03, abstraction_rate: 0.02, max_drift: 0.15)
+
+## 显式深拷贝（引用语义条款）：任何快照/表示写回都经此构造新列表
+pub fn rtr_snapshot(v: List[Float]) -> List[Float]:
+    let mut out: List[Float] = []
+    for x in v:
+        out.push(x)
+    return out
+
+fn rtr_dot(a: List[Float], b: List[Float]) -> Float:
+    let mut s = 0.0
+    let mut i = 0
+    while i < a.len() and i < b.len():
+        s = s + a[i] * b[i]
+        i = i + 1
+    return s
+
+fn rtr_norm(v: List[Float]) -> Float:
+    return math.sqrt(rtr_dot(v, v))
+
+## 余弦相似度（一般形态，不假定归一化；零向量 → 0.0；同维度前提由调用方保证）
+pub fn rtr_cosine(a: List[Float], b: List[Float]) -> Float:
+    let na = rtr_norm(a)
+    let nb = rtr_norm(b)
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return rtr_dot(a, b) / (na * nb)
+
+## L2 归一化（零向量原样深拷贝返回，避免除零）
+pub fn rtr_normalize(v: List[Float]) -> List[Float]:
+    let n = rtr_norm(v)
+    if n == 0.0:
+        return rtr_snapshot(v)
+    let mut out: List[Float] = []
+    for x in v:
+        out.push(x / n)
+    return out
+
+## 单条可改写记忆的 RTR 状态视图：current/embedding 为当前表示 e，anchor 为不可变原始快照 e0
+pub struct RtrEntry:
+    id: MemoryId
+    layer: MemoryLayer
+    current: List[Float]
+    anchor: List[Float]
+    weight: Float
+    abstraction: Float
+    anchored: Bool
+    critical: Bool
+    version: Int
+
+## 新建状态视图：current 与 anchor 各自深拷贝（修改原向量/current 不影响 anchor）
+pub fn rtr_entry_new(id: MemoryId, layer: MemoryLayer, embedding: List[Float], weight: Float, abstraction: Float, anchored: Bool, critical: Bool) -> RtrEntry:
+    return RtrEntry(
+        id: id,
+        layer: layer,
+        current: rtr_snapshot(embedding),
+        anchor: rtr_snapshot(embedding),
+        weight: weight,
+        abstraction: abstraction,
+        anchored: anchored,
+        critical: critical,
+        version: 0,
+    )
+
+## 续写视图：沿用已记录 anchor 深拷贝 + 当前表示深拷贝 + 既有版本号
+pub fn rtr_entry_with_anchor(id: MemoryId, layer: MemoryLayer, current: List[Float], anchor: List[Float], weight: Float, abstraction: Float, anchored: Bool, critical: Bool, version: Int) -> RtrEntry:
+    return RtrEntry(
+        id: id,
+        layer: layer,
+        current: rtr_snapshot(current),
+        anchor: rtr_snapshot(anchor),
+        weight: weight,
+        abstraction: abstraction,
+        anchored: anchored,
+        critical: critical,
+        version: version,
+    )
+
+pub fn rtr_entry_from_fact(f: Fact) -> RtrEntry:
+    return rtr_entry_new(f.id, MemoryLayer.Semantic(), f.embedding, f.weight, f.abstraction, f.anchored, f.critical)
+
+pub fn rtr_entry_from_entity(e: Entity) -> RtrEntry:
+    return rtr_entry_new(e.id, MemoryLayer.Graph(), e.embedding, e.weight, e.abstraction, e.anchored, false)
+
+pub fn rtr_entry_from_episode(ep: Episode, embedding: List[Float]) -> RtrEntry:
+    return rtr_entry_new(ep.id, MemoryLayer.Episodic(), embedding, ep.weight, ep.abstraction, ep.anchored, false)
+
+## SRS §7.4 改写流程逐条翻译：原地更新 entry，返回不可变凭证
+## 版本号 = 当前最大 version + 1；anchored 优先短路；critical 仅通道一；漂移触顶锚定落盘标记
+pub fn rtr_rewrite(entry: RtrEntry, q: List[Float], ctx_hash: Int, policy: RewritePolicy, now: Int) -> RewriteReceipt:
+    let next_version = entry.version + 1
+    entry.version = next_version
+    # 锚定状态优先：只走通道一，表示与抽象度保持不变
+    if entry.anchored:
+        let mut w = entry.weight + policy.reinforce_step
+        if w > 1.0:
+            w = 1.0
+        entry.weight = w
+        return RewriteReceipt(
+            memory_id: entry.id,
+            version: next_version,
+            channel: RewriteChannel.Anchored(),
+            drift_before: 0.0,
+            drift_after: 0.0,
+            context_hash: ctx_hash,
+            timestamp: now,
+        )
+    # critical 事实豁免：只走通道一，表示/抽象度/anchored 均不变
+    if entry.critical:
+        let mut w = entry.weight + policy.reinforce_step
+        if w > 1.0:
+            w = 1.0
+        entry.weight = w
+        return RewriteReceipt(
+            memory_id: entry.id,
+            version: next_version,
+            channel: RewriteChannel.Reinforcement(),
+            drift_before: 0.0,
+            drift_after: 0.0,
+            context_hash: ctx_hash,
+            timestamp: now,
+        )
+    # 通道一：权重强化（按步长提升，不置满）
+    let mut w = entry.weight + policy.reinforce_step
+    if w > 1.0:
+        w = 1.0
+    entry.weight = w
+    # 通道二：语境同化 e' = normalize((1-α)·e + α·q)
+    let mut mixed: List[Float] = []
+    let mut i = 0
+    while i < entry.current.len():
+        let mut qv = 0.0
+        if i < q.len():
+            qv = q[i]
+        mixed.push((1.0 - policy.assimilation_rate) * entry.current[i] + policy.assimilation_rate * qv)
+        i = i + 1
+    let e_next = rtr_normalize(mixed)
+    # 通道三：抽象度提升 a' = min(1.0, a + β)
+    let mut a_next = entry.abstraction + policy.abstraction_rate
+    if a_next > 1.0:
+        a_next = 1.0
+    entry.abstraction = a_next
+    # 漂移护栏：D = 1 - cos(e', anchor)；触顶以 anchor 深拷贝替换并锁定 anchored
+    let d_before = 1.0 - rtr_cosine(entry.current, entry.anchor)
+    let d_after = 1.0 - rtr_cosine(e_next, entry.anchor)
+    let mut channel = RewriteChannel.Assimilation()
+    if d_after > policy.max_drift:
+        entry.current = rtr_snapshot(entry.anchor)
+        entry.anchored = true
+        channel = RewriteChannel.Anchored()
+    else:
+        entry.current = e_next
+    return RewriteReceipt(
+        memory_id: entry.id,
+        version: next_version,
+        channel: channel,
+        drift_before: d_before,
+        drift_after: d_after,
+        context_hash: ctx_hash,
+        timestamp: now,
+    )
+
+## 状态视图写回各记忆条目（深拷贝，避免共享引用）
+pub fn rtr_write_fact(entry: RtrEntry, f: Fact):
+    f.weight = entry.weight
+    f.abstraction = entry.abstraction
+    f.anchored = entry.anchored
+    f.embedding = rtr_snapshot(entry.current)
+
+pub fn rtr_write_entity(entry: RtrEntry, e: Entity):
+    e.weight = entry.weight
+    e.abstraction = entry.abstraction
+    e.anchored = entry.anchored
+    e.embedding = rtr_snapshot(entry.current)
+
+pub fn rtr_write_episode(entry: RtrEntry, ep: Episode):
+    ep.weight = entry.weight
+    ep.abstraction = entry.abstraction
+    ep.anchored = entry.anchored

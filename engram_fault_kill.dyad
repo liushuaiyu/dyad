@@ -1,0 +1,53 @@
+# 故障注入 F-1/F-6 写入端（T-DM4-04）：写入 N 轮后打印 KILL_READY 并自旋，
+# 由外部 kill -9 模拟进程崩溃（无优雅关闭）。
+# 环境变量：ENGRAM_KILL_DIR（数据目录，默认 /tmp/engram_fault_kill）
+#           ENGRAM_KILL_TURNS（轮数，默认 3）
+# 用法：ENGRAM_KILL_DIR=... ENGRAM_KILL_TURNS=3 dyad run engram_fault_kill.dyad &
+
+use engram.engine.{ms_new, recall, commit_turn}
+use engram.embedder.{new_placeholder, embed}
+use engram.api.{MemorySystemConfig, RetrievalQuery, Context}
+
+fn main():
+    let mut dir = "/tmp/engram_fault_kill"
+    match env.get("ENGRAM_KILL_DIR"):
+        case Some(v):
+            if v.len() > 0:
+                dir = v
+        case None() => assert(true)
+    let mut turns = 3
+    match env.get("ENGRAM_KILL_TURNS"):
+        case Some(v):
+            match v.parse_int():
+                case Ok(n):
+                    if n > 0:
+                        turns = n
+                case Err(_) => assert(true)
+        case None() => assert(true)
+    match new_placeholder(64):
+        case Err(_) => exit(1)
+        case Ok(e):
+            let cfg = MemorySystemConfig(data_dir: dir, max_memory_mb: 512, enable_rtr: true, enable_distillation: true, event_queue_capacity: 16)
+            match ms_new(cfg, e):
+                case Err(_) => exit(1)
+                case Ok(ms):
+                    let mut i = 0
+                    while i < turns:
+                        let t = "turn {i} deploy alpha"
+                        let r = "reply {i}"
+                        let q = RetrievalQuery(text: t, embedding: embed(e, t), user_id: "alice", session_id: Some(1), top_k: 8, min_similarity: 0.0, layers: [])
+                        match recall(ms, q):
+                            case Ok(_) => assert(true)
+                            case Err(_) => exit(1)
+                        let n = ms.receipts.len()
+                        let tok = ms.receipts[n - 1].receipt.token
+                        let ctx = Context(user_id: "alice", session_id: 1, now: 1000 + i, query_text: t, query_embedding: embed(e, t), recall_tokens: [tok], consumed: [], reply_text: r, reply_embedding: embed(e, r))
+                        match commit_turn(ms, ctx):
+                            case Ok(_) => assert(true)
+                            case Err(_) => exit(1)
+                        i = i + 1
+                    println("KILL_READY {turns}")
+                    # 自旋等待外部 kill -9（不写盘、不优雅退出）
+                    let mut z = 0
+                    while true:
+                        z = z + 1

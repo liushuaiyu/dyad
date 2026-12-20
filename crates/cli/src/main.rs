@@ -12,7 +12,8 @@
 //!   dyad repl                       交互式求值（:quit 退出 / :reset 重置 / :help 帮助）
 //!   dyad fmt <file.dyad>            规范化格式并写回（已是规范格式则不动）
 //!   dyad fmt <file.dyad> --check    只检查不写回：未按规范格式则退出 1（CI 用）
-//!   dyad publish [dir]              发布到本地 registry：校验+检查+拷入+哈希 sidecar
+//!   dyad publish [dir] [--strip-tests]  发布到本地 registry：校验+检查+拷入+哈希 sidecar
+//!                                   --strip-tests 发布副本剥掉顶层 fn test_*（测试与产物分离）
 //!
 //! 退出码：0 = 通过 / main 正常返回；1 = 诊断错误或运行失败或未按规范格式；
 //!         main 内 exit(n) → n；2 = 用法错误
@@ -45,7 +46,7 @@ fn main() -> ExitCode {
             );
             eprintln!("  dyad add <pkg>[@req] [--path DIR | --git URL [--tag TAG]]    添加依赖");
             eprintln!(
-                "  dyad publish [dir]                  发布当前包到本地 registry（校验+哈希）"
+                "  dyad publish [dir] [--strip-tests]  发布当前包到本地 registry（校验+哈希；--strip-tests 剥离测试函数）"
             );
             eprintln!("  dyad build [dir] [--target wasm]    解析依赖 + 全量检查（写 dyad.lock）；--target wasm 额外产出 .wasm");
             eprintln!(
@@ -161,12 +162,25 @@ fn run(args: &[String]) -> Result<u8, CliError> {
             .map(|_| 0);
     }
     if filtered.first().copied() == Some("publish") {
-        // dyad publish [dir]：校验 + 检查 + 拷入本地 registry + 哈希 sidecar（docs/包管理_v0.md §4）
-        if filtered.len() > 2 {
-            return Err(CliError::Usage("dyad publish [dir]".into()));
+        // dyad publish [dir] [--strip-tests]：校验 + 检查 + 拷入本地 registry + 哈希 sidecar
+        // （docs/包管理_v0.md §4；--strip-tests 发布副本剥掉顶层 fn test_*）
+        let mut dir: Option<&str> = None;
+        let mut strip_tests = false;
+        for arg in &filtered[1..] {
+            if *arg == "--strip-tests" {
+                strip_tests = true;
+            } else if arg.starts_with("--") {
+                return Err(CliError::Usage(format!(
+                    "dyad publish [dir] [--strip-tests]（未知选项 {arg}）"
+                )));
+            } else if dir.is_none() {
+                dir = Some(arg);
+            } else {
+                return Err(CliError::Usage("dyad publish [dir] [--strip-tests]".into()));
+            }
         }
-        let dir = filtered.get(1).copied().unwrap_or(".");
-        return project::cmd_publish(dir)
+        let dir = dir.unwrap_or(".");
+        return project::cmd_publish(dir, strip_tests)
             .map_err(CliError::Runtime)
             .map(|_| 0);
     }

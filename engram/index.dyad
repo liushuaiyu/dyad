@@ -136,12 +136,192 @@ pub fn index_remove(idx: InvertedIndex, id: MemoryId) -> Bool:
             return true
         case None() => return false
 
+## 深拷贝（T-DM3-05 副本-提交事务模型：索引在副本上更新，提交时整体替换）
+pub fn index_copy(idx: InvertedIndex) -> InvertedIndex:
+    let p: Map[String, List[MemoryId]] = {}
+    for (k, lst) in idx.postings.items():
+        let mut nl: List[MemoryId] = []
+        for x in lst:
+            nl.push(MemoryId(prefix: x.prefix, layer: x.layer, seq: x.seq))
+        let _ = p.insert(k, nl)
+    let d: Map[String, List[String]] = {}
+    for (k, lst) in idx.docs.items():
+        let mut nl: List[String] = []
+        for s in lst:
+            nl.push(s)
+        let _ = d.insert(k, nl)
+    return InvertedIndex(postings: p, docs: d)
+
 ## 全量重建（索引不落盘，重启从段文件恢复的 episodes 重建——验收：全量一致性）
 pub fn index_rebuild(episodes: List[Episode]) -> InvertedIndex:
     let idx = index_new()
     for ep in episodes:
         let _ = index_add(idx, ep.id, ep.content)
     return idx
+
+## ── T-DM4-04：LSH 近邻候选索引（16 带 × 65,536 桶稀疏 Map）────────────
+## 语义：向量按带切片量化 → FNV-1a 混合 → 桶键 "{band}:{bucket}"；
+## 查询合并 16 带桶内候选（去重保序）；近似候选层，允许调用方按需回退精确检索。
+pub struct LshIndex:
+    dim: Int
+    bands: Int
+    band_len: Int
+    buckets: Map[String, List[MemoryId]]
+    docs: Map[String, List[String]]
+
+pub fn lsh_new(dim: Int) -> LshIndex:
+    let mut bands = 16
+    if dim < 16:
+        bands = dim
+    if dim <= 0:
+        bands = 0
+    let mut bl = 1
+    if bands > 0:
+        bl = (dim + bands - 1) / bands
+    return LshIndex(dim: dim, bands: bands, band_len: bl, buckets: {}, docs: {})
+
+fn lsh_fnv_offset() -> Int:
+    return -3750763034362895579
+
+fn lsh_fnv_step(h: Int, q: Int) -> Int:
+    return (h ^ q) * 1099511628211
+
+## 单条向量的全部带键（确定性顺序：band 0..bands-1）
+fn lsh_keys(lsh: LshIndex, vec: List[Float]) -> List[String]:
+    let mut keys: List[String] = []
+    if vec.len() != lsh.dim or lsh.bands == 0:
+        return keys
+    let mut b = 0
+    while b < lsh.bands:
+        let mut h = lsh_fnv_offset()
+        let start = b * lsh.band_len
+        let mut end = start + lsh.band_len
+        if end > vec.len():
+            end = vec.len()
+        let mut i = start
+        while i < end:
+            let q = (math.f32(vec[i]) * 100000.0).to_int()
+            h = lsh_fnv_step(h, q)
+            i = i + 1
+        let bucket = (h & 9223372036854775807) % 65536
+        keys.push("{b}:{bucket}")
+        b = b + 1
+    return keys
+
+## 入索引（幂等：同 id 已存在 → false；维度不匹配 → false 零副作用）
+pub fn lsh_add(lsh: LshIndex, id: MemoryId, vec: List[Float]) -> Bool:
+    if vec.len() != lsh.dim or lsh.bands == 0:
+        return false
+    let idk = index_id_key(id)
+    match lsh.docs.get(idk):
+        case Some(_) => return false
+        case None() => assert(true)
+    let keys = lsh_keys(lsh, vec)
+    let _ = lsh.docs.insert(idk, keys)
+    for k in keys:
+        let mut lst: List[MemoryId] = []
+        match lsh.buckets.get(k):
+            case Some(l):
+                lst = l
+            case None() => assert(true)
+        let _ = lsh.buckets.remove(k)
+        lst.push(MemoryId(prefix: id.prefix, layer: id.layer, seq: id.seq))
+        let _ = lsh.buckets.insert(k, lst)
+    return true
+
+## 出索引：按 id 反查全部带键摘除（未入库 → false 零副作用）
+pub fn lsh_remove(lsh: LshIndex, id: MemoryId) -> Bool:
+    let idk = index_id_key(id)
+    match lsh.docs.get(idk):
+        case Some(keys):
+            for k in keys:
+                match lsh.buckets.get(k):
+                    case Some(l):
+                        let mut kept: List[MemoryId] = []
+                        for x in l:
+                            if x.prefix == id.prefix and x.layer == id.layer and x.seq == id.seq:
+                                assert(true)
+                            else:
+                                kept.push(x)
+                        let _ = lsh.buckets.remove(k)
+                        let _ = lsh.buckets.insert(k, kept)
+                    case None() => assert(true)
+            let _ = lsh.docs.remove(idk)
+            return true
+        case None() => return false
+
+## 更新向量表示：先摘旧桶再插新桶（未入库时等价 add）
+pub fn lsh_update(lsh: LshIndex, id: MemoryId, vec: List[Float]) -> Bool:
+    if vec.len() != lsh.dim or lsh.bands == 0:
+        return false
+    let _ = lsh_remove(lsh, id)
+    return lsh_add(lsh, id, vec)
+
+## 查询候选：按 band 顺序合并桶内 id，按 id 去重保序（确定性，INV-10）
+pub fn lsh_lookup(lsh: LshIndex, vec: List[Float]) -> List[MemoryId]:
+    let mut out: List[MemoryId] = []
+    if vec.len() != lsh.dim or lsh.bands == 0:
+        return out
+    let seen: Map[String, Bool] = {}
+    for k in lsh_keys(lsh, vec):
+        match lsh.buckets.get(k):
+            case Some(lst):
+                for id in lst:
+                    let idk = index_id_key(id)
+                    match seen.get(idk):
+                        case Some(_) => assert(true)
+                        case None():
+                            let _ = seen.insert(idk, true)
+                            out.push(MemoryId(prefix: id.prefix, layer: id.layer, seq: id.seq))
+            case None() => assert(true)
+    return out
+
+## 带上限查询：候选数超过 cap 时返回空表（调用方回退精确扫描，避免退化桶全量物化）
+pub fn lsh_lookup_cap(lsh: LshIndex, vec: List[Float], cap: Int) -> List[MemoryId]:
+    let mut out: List[MemoryId] = []
+    if vec.len() != lsh.dim or lsh.bands == 0:
+        return out
+    let seen: Map[String, Bool] = {}
+    for k in lsh_keys(lsh, vec):
+        match lsh.buckets.get(k):
+            case Some(lst):
+                for id in lst:
+                    let idk = index_id_key(id)
+                    match seen.get(idk):
+                        case Some(_) => assert(true)
+                        case None():
+                            if out.len() >= cap:
+                                return []
+                            let _ = seen.insert(idk, true)
+                            out.push(MemoryId(prefix: id.prefix, layer: id.layer, seq: id.seq))
+            case None() => assert(true)
+    return out
+
+## 深拷贝（副本-提交事务隔离）
+pub fn lsh_copy(lsh: LshIndex) -> LshIndex:
+    let bs: Map[String, List[MemoryId]] = {}
+    for (k, lst) in lsh.buckets.items():
+        let mut nl: List[MemoryId] = []
+        for x in lst:
+            nl.push(MemoryId(prefix: x.prefix, layer: x.layer, seq: x.seq))
+        let _ = bs.insert(k, nl)
+    let ds: Map[String, List[String]] = {}
+    for (k, lst) in lsh.docs.items():
+        let mut nl: List[String] = []
+        for s in lst:
+            nl.push(s)
+        let _ = ds.insert(k, nl)
+    return LshIndex(dim: lsh.dim, bands: lsh.bands, band_len: lsh.band_len, buckets: bs, docs: ds)
+
+## 全量重建（内存态 → LSH；空输入 dim=0 空索引）
+pub fn lsh_rebuild(items: List[(MemoryId, List[Float])]) -> LshIndex:
+    if items.len() == 0:
+        return lsh_new(0)
+    let dim = items[0].1.len()
+    let lsh = lsh_new(dim)
+    for (id, vec) in items:
+        let _ = lsh_add(lsh, id, vec)
+    return lsh
 
 ## ── 测试 ─────────────────────────────────────────────────────────────
 
@@ -265,3 +445,67 @@ fn test_index_remove_and_readd():
     assert(index_remove(idx, mid(0, 2, 0)))
     assert_eq(index_lookup(idx, "部署"), [])
     assert_eq(idx.docs.size(), 0)
+
+fn lsh_vec(seed: Int, dim: Int) -> List[Float]:
+    let mut v: List[Float] = []
+    for i in 0..dim:
+        v.push((seed * 7 + i * 3) * 0.01)
+    return v
+
+fn test_lsh_roundtrip_and_dim_guard():
+    let lsh = lsh_new(8)
+    assert(lsh_add(lsh, mid(0, 2, 0), lsh_vec(1, 8)))
+    assert(lsh_add(lsh, mid(0, 2, 1), lsh_vec(50, 8)))
+    # 同向量查询必命中自身桶（可能伴随碰撞，但目标 id 必在候选中）
+    let hits = lsh_lookup(lsh, lsh_vec(1, 8))
+    let mut found = false
+    for h in hits:
+        if h.prefix == 0 and h.layer == 2 and h.seq == 0:
+            found = true
+    assert(found)
+    # 幂等：同 id 再入 → false
+    assert(not lsh_add(lsh, mid(0, 2, 0), lsh_vec(1, 8)))
+    # 维度不匹配 → false 零副作用
+    assert(not lsh_add(lsh, mid(0, 2, 2), lsh_vec(1, 4)))
+    assert_eq(lsh_lookup(lsh, lsh_vec(1, 4)), [])
+    # 空索引查询
+    assert_eq(lsh_lookup(lsh_new(8), lsh_vec(1, 8)), [])
+
+fn test_lsh_update_remove_and_copy():
+    let lsh = lsh_new(8)
+    let v1 = lsh_vec(1, 8)
+    let v2 = lsh_vec(80, 8)
+    assert(lsh_add(lsh, mid(0, 2, 0), v1))
+    assert(lsh_update(lsh, mid(0, 2, 0), v2))
+    # 旧向量桶不再包含目标 id；新向量查询命中
+    let mut old_has = false
+    for h in lsh_lookup(lsh, v1):
+        if h.seq == 0:
+            old_has = true
+    assert(not old_has)
+    let mut new_has = false
+    for h in lsh_lookup(lsh, v2):
+        if h.seq == 0:
+            new_has = true
+    assert(new_has)
+    # 深拷贝隔离：副本删除不影响原索引
+    let cp = lsh_copy(lsh)
+    assert(lsh_remove(cp, mid(0, 2, 0)))
+    assert(not lsh_remove(cp, mid(0, 2, 0)))
+    let mut orig_has = false
+    for h in lsh_lookup(lsh, v2):
+        if h.seq == 0:
+            orig_has = true
+    assert(orig_has)
+    assert(lsh_remove(lsh, mid(0, 2, 0)))
+
+fn test_lsh_rebuild_matches_incremental():
+    let v0 = lsh_vec(1, 8)
+    let v1 = lsh_vec(50, 8)
+    let inc = lsh_new(8)
+    assert(lsh_add(inc, mid(0, 2, 0), v0))
+    assert(lsh_add(inc, mid(0, 2, 1), v1))
+    let reb = lsh_rebuild([(mid(0, 2, 0), v0), (mid(0, 2, 1), v1)])
+    assert_eq(lsh_lookup(reb, v0), lsh_lookup(inc, v0))
+    assert_eq(lsh_lookup(reb, v1), lsh_lookup(inc, v1))
+    assert_eq(lsh_rebuild([]).bands, 0)

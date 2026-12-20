@@ -1,0 +1,12 @@
+# 数值基准 A：向量点积（RFC-0018，独立于 Engram §8.1）
+# 1024 维 × 150000 轮 math.dot（原生内建，Float 列表）；由 scripts/bench_numeric_gate.py 运行
+fn main():
+    let mut a: List[Float] = []
+    let mut b: List[Float] = []
+    for i in 0..1024:
+        a.push((i - (i / 17) * 17) * 0.5)
+        b.push((i - (i / 11) * 11) * 0.25)
+    let mut acc = 0.0
+    for k in 0..150000:
+        acc += math.dot(a, b)
+    log.info("dot checksum {acc}")

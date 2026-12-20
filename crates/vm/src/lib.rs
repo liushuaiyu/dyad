@@ -14,9 +14,9 @@ use std::rc::Rc;
 
 use dyad_compiler::{CodeObj, CompiledProgram, Const, Instr};
 use dyad_interp::{
-    apply_binop, display, http_client_request, num_cmp, status_code_variant, unwrap_err, value_eq,
-    wildcard_match, ChannelState, Flow, HttpResponseState, MutexHolder, RunOutcome, Value,
-    VmClosureVal,
+    apply_binop, display, http_client_request, make_float32_array, math_axpy, math_dot_cosine_f32,
+    num_cmp, status_code_variant, unwrap_err, value_eq, wildcard_match, ChannelState, Flow,
+    HttpResponseState, HttpServerState, MapKey, MutexHolder, RunOutcome, Value, VmClosureVal,
 };
 use dyad_syntax::ast::{BinOp, Constraint, Expr, StrPart};
 use dyad_syntax::dyi::DyiRegistry;
@@ -100,6 +100,10 @@ pub struct Vm {
     py_modules: HashMap<String, Value>,
     /// FFI：.dyi 注册表（as[T]() 类短名 → 全名解析，决策 #18）
     dyi: Rc<DyiRegistry>,
+    /// http server 实际绑定端口（测试钩子：addr ":0" → OS 分配端口，对齐 interp）
+    pub http_bound_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    /// http server 请求数上限（测试钩子：服务满 N 个请求后返回，生产 run() -> Never）
+    pub http_request_limit: Option<usize>,
 }
 
 impl Vm {
@@ -127,6 +131,8 @@ impl Vm {
             logs: Vec::new(),
             py_modules: HashMap::new(),
             dyi: Rc::new(DyiRegistry::default()),
+            http_bound_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            http_request_limit: None,
         }
     }
 
@@ -144,6 +150,8 @@ impl Vm {
             logs: Vec::new(),
             py_modules: HashMap::new(),
             dyi,
+            http_bound_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            http_request_limit: None,
         }
     }
 
@@ -1382,7 +1390,7 @@ impl Vm {
                 let values = self.pop_n(keys.len());
                 let mut m = std::collections::BTreeMap::new();
                 for (k, v) in keys.iter().zip(values) {
-                    m.insert(self.const_str(*k), v);
+                    m.insert(MapKey::Str(self.const_str(*k)), v);
                 }
                 self.stack.push(Value::Map(Rc::new(RefCell::new(m))));
             }
@@ -1439,8 +1447,7 @@ impl Vm {
                         payload.len()
                     )));
                 }
-                self.stack
-                    .push(Value::enum_variant(ename, vname, payload));
+                self.stack.push(Value::enum_variant(ename, vname, payload));
             }
             Instr::StrBuild { lits, n_interp } => {
                 let parts = self.pop_n(n_interp as usize);
@@ -1457,11 +1464,10 @@ impl Vm {
                 let recv = self.stack.pop().expect("VM 内部错误：栈下溢");
                 let n = self.const_name(name);
                 match &recv {
-                    Value::Struct(_, fields) => {
-                        let v = fields
+                    Value::Struct(inst) => {
+                        let v = inst
                             .borrow()
-                            .get(&n)
-                            .cloned()
+                            .get_cloned(&n)
                             .ok_or_else(|| Flow::Panic(format!("无字段 {n}")))?;
                         self.stack.push(v);
                     }
@@ -1506,9 +1512,12 @@ impl Vm {
                 let value = self.stack.pop().expect("VM 内部错误：栈下溢");
                 let n = self.const_name(name);
                 match recv {
-                    Value::Struct(sname, fields) => {
+                    Value::Struct(inst) => {
+                        let sname = inst.borrow().name().to_string();
                         self.check_field_musts(&sname, &n, &value)?;
-                        fields.borrow_mut().insert(n, value);
+                        if !inst.borrow_mut().set(&n, value) {
+                            return Err(Flow::Panic(format!("{sname} 无字段 {n}")));
+                        }
                     }
                     other => {
                         return Err(Flow::Panic(format!(
@@ -1535,12 +1544,12 @@ impl Vm {
                         let v = items[n as usize].clone();
                         self.stack.push(v);
                     }
-                    (Value::Map(m), Value::Str(k)) => {
-                        let v = m
-                            .borrow()
-                            .get(k)
-                            .cloned()
-                            .ok_or_else(|| Flow::Panic(format!("Map 无键 {k}")))?;
+                    (Value::Map(m), _) => {
+                        let k = MapKey::from_value(&i).map_err(Flow::Panic)?;
+                        let v =
+                            m.borrow().get(&k).cloned().ok_or_else(|| {
+                                Flow::Panic(format!("Map 无键 {}", k.display_key()))
+                            })?;
                         self.stack.push(v);
                     }
                     // FFI：Py 句柄下标（决策 #18）
@@ -1573,8 +1582,9 @@ impl Vm {
                         }
                         items[n as usize] = value;
                     }
-                    (Value::Map(m), Value::Str(k)) => {
-                        m.borrow_mut().insert(k.clone(), value);
+                    (Value::Map(m), _) => {
+                        let k = MapKey::from_value(&i).map_err(Flow::Panic)?;
+                        m.borrow_mut().insert(k, value);
                     }
                     _ => {
                         return Err(Flow::Panic(format!(
@@ -1925,6 +1935,30 @@ impl Vm {
             Ok(())
         };
         match path {
+            "__map_new" => {
+                if args.len() % 2 != 0 {
+                    return Err(Flow::Panic("__map_new 参数数量应为偶数".into()));
+                }
+                let mut m = std::collections::BTreeMap::new();
+                let mut i = 0;
+                while i < args.len() {
+                    let k = MapKey::from_value(&args[i]).map_err(Flow::Panic)?;
+                    m.insert(k, args[i + 1].clone());
+                    i += 2;
+                }
+                Ok(Some(Value::Map(Rc::new(RefCell::new(m)))))
+            }
+            "__bit_and" | "__bit_or" | "__bit_xor" | "__bit_shl" | "__bit_shr" => {
+                need(2, args.len())?;
+                let op = match path {
+                    "__bit_and" => BinOp::BitAnd,
+                    "__bit_or" => BinOp::BitOr,
+                    "__bit_xor" => BinOp::BitXor,
+                    "__bit_shl" => BinOp::Shl,
+                    _ => BinOp::Shr,
+                };
+                Ok(Some(apply_binop(op, &args[0], &args[1])?))
+            }
             "Ok" => {
                 need(1, args.len())?;
                 Ok(Some(Value::result_ok(args.into_iter().next().unwrap())))
@@ -1987,12 +2021,31 @@ impl Vm {
                 need(1, args.len())?;
                 Ok(Some(Value::mutex(args[0].clone())))
             }
+            "Float32Array" => {
+                need(1, args.len())?;
+                make_float32_array(&args[0]).map(Some).map_err(Flow::Panic)
+            }
+            "Bytes" => {
+                need(1, args.len())?;
+                dyad_interp::bytes::make_bytes(&args[0])
+                    .map(|v| Some(Value::Bytes(Rc::new(RefCell::new(v)))))
+                    .map_err(Flow::Panic)
+            }
             "Server" => {
-                // v1 决策（docs/标准库_v1.md §4）：http 仅 interp 后端——
-                // vm 单线程协作式调度下 accept 会阻塞整个调度器
-                Err(Flow::Panic(
-                    "http server 仅 interp 后端支持（v1 决策）；vm 后端遇到 Server 构造".into(),
-                ))
+                // http server 构造（docs/标准库_v1.md §4.1）：编译器已将命名实参
+                // 重排为位置实参 [addr, state]；vm 与 interp 同源装配
+                need(2, args.len())?;
+                let Value::Str(addr) = &args[0] else {
+                    return Err(Flow::Panic("Server 地址参数应为 String".into()));
+                };
+                let state = args[1].clone();
+                Ok(Some(Value::HttpServer(Rc::new(RefCell::new(
+                    HttpServerState {
+                        addr: addr.clone(),
+                        state,
+                        routes: Vec::new(),
+                    },
+                )))))
             }
             "range" => {
                 need(1, args.len())?;
@@ -2052,6 +2105,29 @@ impl Vm {
                     )))
                 }
             }
+            "deep_clone" => {
+                need(1, args.len())?;
+                Ok(Some(dyad_interp::deep_clone_value(&args[0])))
+            }
+            "catch_panic" => {
+                // 2026-12-19（DM3/DM4 缺口 P1）：请求级 Panic 隔离边界
+                need(1, args.len())?;
+                let f = args.into_iter().next().unwrap();
+                let depth = self.frames.len();
+                match self.invoke_now(f, Vec::new(), Vec::new()) {
+                    Ok(v) => Ok(Some(Value::result_ok(v))),
+                    Err(Flow::Panic(msg)) => {
+                        // Panic 不会自动弹帧（顶层由 run 统一 unwind）；此处隔离必须
+                        // 恢复到调用前深度，否则闭包残帧会继续执行后续指令
+                        self.unwind_to(depth);
+                        Ok(Some(Value::result_err(Value::Str(msg))))
+                    }
+                    Err(other) => {
+                        self.unwind_to(depth);
+                        Err(other)
+                    }
+                }
+            }
             "print" | "println" => {
                 need(1, args.len())?;
                 let Value::Str(s) = &args[0] else {
@@ -2088,6 +2164,22 @@ impl Vm {
                 need(0, args.len())?;
                 Ok(Some(Value::Int(dyad_interp::process_rss_kb())))
             }
+            "time.sleep" => {
+                // 2026-12-19（DM3/DM4 缺口 P1）：阻塞休眠（Duration；负值按 0）
+                need(1, args.len())?;
+                match &args[0] {
+                    Value::Duration(us) => {
+                        if *us > 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(*us as u64));
+                        }
+                        Ok(Some(Value::Unit))
+                    }
+                    other => Err(Flow::Panic(format!(
+                        "time.sleep 参数应为 Duration，得到 {}",
+                        display(other)
+                    ))),
+                }
+            }
             "time.mono_ms" | "time.unix_ms" | "time.mono_us" | "time.unix_us" => {
                 // 基础内建广度 P0 + T-DM1-12 微秒版：时钟值不做 parity 等值
                 // （vm 侧实现，语义对齐 interp；mono 进程内单调，unix 为 epoch）
@@ -2114,6 +2206,37 @@ impl Vm {
                         })
                         .unwrap_or(0)
                 })))
+            }
+            "math.dot" | "math.cosine" => {
+                // 2026-12-19（DM3/DM4 缺口 P1）：Float 向量点积/余弦
+                need(2, args.len())?;
+                let op = path.strip_prefix("math.").unwrap();
+                dyad_interp::math_dot_cosine(op, &args[0], &args[1])
+                    .map(|x| Some(Value::Float(x)))
+                    .map_err(Flow::Panic)
+            }
+            "math.f32" => {
+                need(1, args.len())?;
+                let Value::Float(x) = &args[0] else {
+                    return Err(Flow::Panic(format!(
+                        "math.f32 参数应为 Float，得到 {}",
+                        display(&args[0])
+                    )));
+                };
+                Ok(Some(Value::Float((*x as f32) as f64)))
+            }
+            "math.axpy" => {
+                need(3, args.len())?;
+                math_axpy(&args[0], &args[1], &args[2])
+                    .map(Some)
+                    .map_err(Flow::Panic)
+            }
+            "math.dot_f32" | "math.cosine_f32" => {
+                need(2, args.len())?;
+                let op = path.strip_prefix("math.").unwrap();
+                math_dot_cosine_f32(op, &args[0], &args[1])
+                    .map(|x| Some(Value::Float(x)))
+                    .map_err(Flow::Panic)
             }
             "math.exp" | "math.ln" | "math.sqrt" | "math.abs" | "math.floor" | "math.ceil" => {
                 // 基础内建广度 P0：Float→Float；域错误 Panic（文案与 interp 逐字一致）
@@ -2227,19 +2350,37 @@ impl Vm {
                     Err(msg) => Value::result_err(Value::Str(msg)),
                 }))
             }
-            "json.parse" | "json.stringify" => {
+            "json.parse" | "json.parse_value" | "json.stringify" => {
                 // 签名契约见 docs/标准库_v1.md §2（复用 interp json_parse/json_stringify）
                 need(1, args.len())?;
-                if path == "json.parse" {
+                if path == "json.parse" || path == "json.parse_value" {
                     let Value::Str(text) = &args[0] else {
-                        return Err(Flow::Panic("json.parse 参数应为 String".into()));
+                        return Err(Flow::Panic(format!("{path} 参数应为 String")));
                     };
                     return Ok(Some(match dyad_interp::json_parse(text) {
-                        Ok(v) => Value::result_ok(v),
+                        Ok(v) => Value::result_ok(if path == "json.parse_value" {
+                            dyad_interp::json_to_jsonvalue(&v)
+                        } else {
+                            v
+                        }),
                         Err(msg) => Value::result_err(Value::Str(msg)),
                     }));
                 }
                 dyad_interp::json_stringify(&args[0])
+                    .map(Some)
+                    .map_err(Flow::Panic)
+            }
+            "json.kind" | "json.is_null" | "json.get" | "json.at" | "json.has" | "json.keys"
+            | "json.size" | "json.as_str" | "json.as_int" | "json.as_float" | "json.as_bool"
+            | "json.as_array" | "json.as_object" => {
+                // 2026-12-19（DM3/DM4 缺口 P1）：JsonValue 动态访问/遍历 API
+                let op = path.strip_prefix("json.").unwrap();
+                let arity = match op {
+                    "get" | "at" | "has" => 2,
+                    _ => 1,
+                };
+                need(arity, args.len())?;
+                dyad_interp::json_value_call(op, &args)
                     .map(Some)
                     .map_err(Flow::Panic)
             }
@@ -2274,11 +2415,17 @@ impl Vm {
                     Some(Value::Map(m)) => {
                         let mut hs = Vec::with_capacity(m.borrow().len());
                         for (k, v) in m.borrow().iter() {
+                            let Some(ks) = k.as_str() else {
+                                return Err(Flow::Panic(format!(
+                                    "{path} headers 键应为 String：{}",
+                                    k.display_key()
+                                )));
+                            };
                             match v {
-                                Value::Str(s) => hs.push((k.clone(), s.clone())),
+                                Value::Str(s) => hs.push((ks.to_string(), s.clone())),
                                 _ => {
                                     return Err(Flow::Panic(format!(
-                                        "{path} headers 值应为 String：{k}"
+                                        "{path} headers 值应为 String：{ks}"
                                     )))
                                 }
                             }
@@ -2305,6 +2452,114 @@ impl Vm {
                     },
                 ))
             }
+            "bytes.crc32"
+            | "bytes.varint_encode"
+            | "bytes.varint_decode"
+            | "bytes.get_bits"
+            | "bytes.set_bits" => {
+                // 2026-12-19（RFC-0017）：Bytes 算法原语（interp 同源）
+                let op = path.strip_prefix("bytes.").unwrap();
+                let arity = match op {
+                    "crc32" | "varint_encode" => 1,
+                    "varint_decode" => 2,
+                    "get_bits" => 3,
+                    _ => 4,
+                };
+                need(arity, args.len())?;
+                let as_bytes = |v: &Value| -> Result<Rc<RefCell<Vec<u8>>>, Flow> {
+                    match v {
+                        Value::Bytes(b) => Ok(b.clone()),
+                        other => Err(Flow::Panic(format!(
+                            "{path} 参数应为 Bytes，得到 {}",
+                            display(other)
+                        ))),
+                    }
+                };
+                let as_int = |v: &Value, what: &str| -> Result<i64, Flow> {
+                    match v {
+                        Value::Int(n) => Ok(*n),
+                        other => Err(Flow::Panic(format!(
+                            "{path} {what}参数应为 Int，得到 {}",
+                            display(other)
+                        ))),
+                    }
+                };
+                Ok(Some(match op {
+                    "crc32" => {
+                        let b = as_bytes(&args[0])?;
+                        let crc = {
+                            let g = b.borrow();
+                            dyad_interp::bytes::crc32(&g)
+                        };
+                        Value::Int(crc as i64)
+                    }
+                    "varint_encode" => {
+                        let n = as_int(&args[0], "n")?;
+                        let v = dyad_interp::bytes::varint_encode(n).map_err(Flow::Panic)?;
+                        Value::Bytes(Rc::new(RefCell::new(v)))
+                    }
+                    "varint_decode" => {
+                        let b = as_bytes(&args[0])?;
+                        let off = as_int(&args[1], "offset")?;
+                        let r = {
+                            let g = b.borrow();
+                            dyad_interp::bytes::varint_decode(&g, off)
+                        };
+                        match r {
+                            Ok((v, next)) => Value::result_ok(Value::Tuple(vec![
+                                Value::Int(v),
+                                Value::Int(next as i64),
+                            ])),
+                            Err(msg) => Value::result_err(Value::Str(msg)),
+                        }
+                    }
+                    "get_bits" => {
+                        let b = as_bytes(&args[0])?;
+                        let off = as_int(&args[1], "bit_offset")?;
+                        let w = as_int(&args[2], "width")?;
+                        let r = {
+                            let g = b.borrow();
+                            dyad_interp::bytes::get_bits(&g, off, w)
+                        };
+                        Value::Int(r.map_err(Flow::Panic)?)
+                    }
+                    _ => {
+                        let b = as_bytes(&args[0])?;
+                        let off = as_int(&args[1], "bit_offset")?;
+                        let w = as_int(&args[2], "width")?;
+                        let val = as_int(&args[3], "value")?;
+                        let r = {
+                            let mut g = b.borrow_mut();
+                            dyad_interp::bytes::set_bits(&mut g, off, w, val)
+                        };
+                        r.map_err(Flow::Panic)?;
+                        Value::Unit
+                    }
+                }))
+            }
+            "regex.is_match" | "regex.find" | "regex.find_all" => {
+                // 2026-12-19（T-DM4-03）：最小正则/字符串扫描原语（interp 同源）
+                need(2, args.len())?;
+                let (Value::Str(pat), Value::Str(text)) = (&args[0], &args[1]) else {
+                    return Err(Flow::Panic(format!("{path} 参数应为 String")));
+                };
+                let op = path.strip_prefix("regex.").unwrap();
+                Ok(Some(match op {
+                    "is_match" => {
+                        Value::Bool(dyad_interp::regex_is_match(pat, text).map_err(Flow::Panic)?)
+                    }
+                    "find" => match dyad_interp::regex_find(pat, text).map_err(Flow::Panic)? {
+                        Some(s) => Value::option_some(Value::Str(s)),
+                        None => Value::option_none(),
+                    },
+                    _ => {
+                        let xs = dyad_interp::regex_find_all(pat, text).map_err(Flow::Panic)?;
+                        Value::List(Rc::new(RefCell::new(
+                            xs.into_iter().map(Value::Str).collect(),
+                        )))
+                    }
+                }))
+            }
             "fs.exists" => {
                 // 签名契约 docs/标准库_v1.md §1.2：谓词语义，不失败，返回 Bool
                 need(1, args.len())?;
@@ -2312,6 +2567,17 @@ impl Vm {
                     return Err(Flow::Panic("fs.exists 参数应为 String".into()));
                 };
                 Ok(Some(Value::Bool(std::path::Path::new(p).exists())))
+            }
+            "fs.walk" => {
+                // 2026-12-19（DM3/DM4 缺口 P2）：递归遍历目录下全部文件
+                need(1, args.len())?;
+                let Value::Str(p) = &args[0] else {
+                    return Err(Flow::Panic("fs.walk 参数应为 String".into()));
+                };
+                Ok(Some(match dyad_interp::fs_walk(p) {
+                    Ok(v) => Value::result_ok(v),
+                    Err(msg) => Value::result_err(Value::Str(msg)),
+                }))
             }
             "fs.read" | "fs.write" | "fs.append" | "fs.mkdir" | "fs.mkdir_all" | "fs.remove"
             | "fs.remove_all" | "fs.list" | "fs.rename" | "fs.size" => {
@@ -2389,7 +2655,7 @@ impl Vm {
                 }
             }
         }
-        Ok(Value::struct_val(sname.to_string(), Rc::new(RefCell::new(map))))
+        Ok(Value::struct_val(sname.to_string(), map))
     }
 
     /// 方法分派（对齐 interp call_method）：内建表 → impl 表
@@ -2767,15 +3033,7 @@ impl Vm {
                 if pos.len() != 1 {
                     return Err(Flow::Panic("get 需要 1 个参数".into()));
                 }
-                let k = match &pos[0] {
-                    Value::Str(k) => k.clone(),
-                    other => {
-                        return Err(Flow::Panic(format!(
-                            "Map.get 键应为 String，得到 {}",
-                            display(other)
-                        )))
-                    }
-                };
+                let k = MapKey::from_value(&pos[0]).map_err(Flow::Panic)?;
                 if let Value::Map(m) = &recv {
                     let v = m
                         .borrow()
@@ -2794,11 +3052,11 @@ impl Vm {
                 }
                 let g = m.borrow();
                 let out: Vec<Value> = match op {
-                    "keys" => g.keys().map(|k| Value::Str(k.clone())).collect(),
+                    "keys" => g.keys().map(|k| k.to_value()).collect(),
                     "values" => g.values().cloned().collect(),
                     _ => g
                         .iter()
-                        .map(|(k, v)| Value::Tuple(vec![Value::Str(k.clone()), v.clone()]))
+                        .map(|(k, v)| Value::Tuple(vec![k.to_value(), v.clone()]))
                         .collect(),
                 };
                 Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
@@ -2809,21 +3067,13 @@ impl Vm {
                 }
                 Ok(MethodOut::Value(Value::Int(m.borrow().len() as i64)))
             }
-            (Value::Map(m), "insert") => {
+            (Value::Map(_), "insert") => {
                 // C1 批：插入或覆盖（引用语义，就地更新），返回是否新增键；
                 // BTreeMap 按键升序 → 迭代序确定性不变
                 if pos.len() != 2 {
                     return Err(Flow::Panic("insert 需要 2 个参数".into()));
                 }
-                let k = match &pos[0] {
-                    Value::Str(k) => k.clone(),
-                    other => {
-                        return Err(Flow::Panic(format!(
-                            "Map.insert 键应为 String，得到 {}",
-                            display(other)
-                        )))
-                    }
-                };
+                let k = MapKey::from_value(&pos[0]).map_err(Flow::Panic)?;
                 let v = pos[1].clone();
                 if let Value::Map(m) = &recv {
                     let is_new = m.borrow_mut().insert(k, v).is_none();
@@ -2832,20 +3082,12 @@ impl Vm {
                     unreachable!()
                 }
             }
-            (Value::Map(m), "remove") => {
+            (Value::Map(_), "remove") => {
                 // C1 批：删除键，返回是否存在（不存在返回 false，不报错）
                 if pos.len() != 1 {
                     return Err(Flow::Panic("remove 需要 1 个参数".into()));
                 }
-                let k = match &pos[0] {
-                    Value::Str(k) => k.clone(),
-                    other => {
-                        return Err(Flow::Panic(format!(
-                            "Map.remove 键应为 String，得到 {}",
-                            display(other)
-                        )))
-                    }
-                };
+                let k = MapKey::from_value(&pos[0]).map_err(Flow::Panic)?;
                 if let Value::Map(m) = &recv {
                     let existed = m.borrow_mut().remove(&k).is_some();
                     Ok(MethodOut::Value(Value::Bool(existed)))
@@ -3146,11 +3388,242 @@ impl Vm {
                 }
                 Ok(MethodOut::Value(Value::Unit))
             }
-            (Value::HttpServer(_), _) => {
-                // v1 决策（docs/标准库_v1.md §4）：http 仅 interp 后端
-                Err(Flow::Panic(
-                    "http server 仅 interp 后端支持（v1 决策）".into(),
-                ))
+            (Value::Headers(h), m @ ("get" | "has" | "all" | "names")) => {
+                // RFC-0010：头名大小写不敏感；get 返回首个匹配；all 保序返回全部同名值；
+                // names 按首次出现去重（保留原始大小写）——对齐 interp
+                if m == "names" {
+                    if !pos.is_empty() || !named.is_empty() {
+                        return Err(Flow::Panic("names 不接受实参".into()));
+                    }
+                    let mut seen: Vec<String> = Vec::new();
+                    for (k, _) in h.iter() {
+                        if !seen.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                            seen.push(k.clone());
+                        }
+                    }
+                    let vals: Vec<Value> = seen.into_iter().map(Value::Str).collect();
+                    return Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(vals)))));
+                }
+                if pos.len() != 1 {
+                    return Err(Flow::Panic(format!("{m} 需要 1 个参数（name）")));
+                }
+                let Value::Str(name) = &pos[0] else {
+                    return Err(Flow::Panic(format!("{m} 头名应为 String")));
+                };
+                match m {
+                    "get" => {
+                        for (k, v) in h.iter() {
+                            if k.eq_ignore_ascii_case(name) {
+                                return Ok(MethodOut::Value(Value::option_some(Value::Str(
+                                    v.clone(),
+                                ))));
+                            }
+                        }
+                        Ok(MethodOut::Value(Value::option_none()))
+                    }
+                    "has" => Ok(MethodOut::Value(Value::Bool(
+                        h.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)),
+                    ))),
+                    _ => {
+                        let vals: Vec<Value> = h
+                            .iter()
+                            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .map(|(_, v)| Value::Str(v.clone()))
+                            .collect();
+                        Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(vals)))))
+                    }
+                }
+            }
+            (Value::HttpServer(s), m @ ("get" | "post" | "put" | "delete")) => {
+                // 路由注册（docs/标准库_v1.md §4.1）：server.get(path, handler) → Unit
+                if pos.len() != 2 {
+                    return Err(Flow::Panic(format!("{m} 需要 2 个参数（path, handler）")));
+                }
+                let Value::Str(path) = &pos[0] else {
+                    return Err(Flow::Panic(format!("{m} 路径参数应为 String")));
+                };
+                s.borrow_mut()
+                    .routes
+                    .push((m.to_uppercase(), path.clone(), pos[1].clone()));
+                Ok(MethodOut::Value(Value::Unit))
+            }
+            (Value::HttpServer(s), "run") => {
+                // 阻塞执行（§4.1：run -> Never；单线程顺序处理请求）
+                let st = s.clone();
+                self.http_server_run(&st).map(MethodOut::Value)
+            }
+            (Value::Bytes(b), m @ ("len" | "get" | "set" | "push" | "to_list" | "slice")) => {
+                match m {
+                    "len" => {
+                        if !pos.is_empty() {
+                            return Err(Flow::Panic("len 不接受实参".into()));
+                        }
+                        Ok(MethodOut::Value(Value::Int(b.borrow().len() as i64)))
+                    }
+                    "to_list" => {
+                        if !pos.is_empty() {
+                            return Err(Flow::Panic("to_list 不接受实参".into()));
+                        }
+                        let out: Vec<Value> =
+                            b.borrow().iter().map(|x| Value::Int(*x as i64)).collect();
+                        Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
+                    }
+                    "get" => {
+                        if pos.len() != 1 {
+                            return Err(Flow::Panic("get 需要 1 个参数（i）".into()));
+                        }
+                        let Value::Int(i) = pos[0] else {
+                            return Err(Flow::Panic("get 下标应为 Int".into()));
+                        };
+                        let g = b.borrow();
+                        if i < 0 || (i as usize) >= g.len() {
+                            return Err(Flow::Panic(format!(
+                                "Bytes 下标越界：{i}（长度 {}）",
+                                g.len()
+                            )));
+                        }
+                        Ok(MethodOut::Value(Value::Int(g[i as usize] as i64)))
+                    }
+                    "set" => {
+                        if pos.len() != 2 {
+                            return Err(Flow::Panic("set 需要 2 个参数（i, v）".into()));
+                        }
+                        let (Value::Int(i), Value::Int(v)) = (&pos[0], &pos[1]) else {
+                            return Err(Flow::Panic("set 参数应为 (Int, Int)".into()));
+                        };
+                        if *v < 0 || *v > 255 {
+                            return Err(Flow::Panic(format!("Bytes 元素须在 0..=255，得到 {v}")));
+                        }
+                        let mut g = b.borrow_mut();
+                        if *i < 0 || (*i as usize) >= g.len() {
+                            return Err(Flow::Panic(format!(
+                                "Bytes 下标越界：{i}（长度 {}）",
+                                g.len()
+                            )));
+                        }
+                        g[*i as usize] = *v as u8;
+                        Ok(MethodOut::Value(Value::Unit))
+                    }
+                    "push" => {
+                        if pos.len() != 1 {
+                            return Err(Flow::Panic("push 需要 1 个参数（v）".into()));
+                        }
+                        let Value::Int(v) = pos[0] else {
+                            return Err(Flow::Panic("push 值应为 Int".into()));
+                        };
+                        if v < 0 || v > 255 {
+                            return Err(Flow::Panic(format!("Bytes 元素须在 0..=255，得到 {v}")));
+                        }
+                        b.borrow_mut().push(v as u8);
+                        Ok(MethodOut::Value(Value::Unit))
+                    }
+                    _ => {
+                        if pos.len() != 2 {
+                            return Err(Flow::Panic("slice 需要 2 个参数（start, end）".into()));
+                        }
+                        let (Value::Int(start), Value::Int(end)) = (&pos[0], &pos[1]) else {
+                            return Err(Flow::Panic("slice 参数应为 (Int, Int)".into()));
+                        };
+                        let v = dyad_interp::bytes::bytes_slice(&b.borrow(), *start, *end)
+                            .map_err(Flow::Panic)?;
+                        Ok(MethodOut::Value(Value::Bytes(Rc::new(RefCell::new(v)))))
+                    }
+                }
+            }
+            (Value::Float32Array(a), m @ ("len" | "get" | "set" | "push" | "to_list" | "axpy")) => {
+                match m {
+                    "len" => {
+                        if !pos.is_empty() {
+                            return Err(Flow::Panic("len 不接受实参".into()));
+                        }
+                        Ok(MethodOut::Value(Value::Int(a.borrow().len() as i64)))
+                    }
+                    "to_list" => {
+                        if !pos.is_empty() {
+                            return Err(Flow::Panic("to_list 不接受实参".into()));
+                        }
+                        let out: Vec<Value> =
+                            a.borrow().iter().map(|x| Value::Float(*x as f64)).collect();
+                        Ok(MethodOut::Value(Value::List(Rc::new(RefCell::new(out)))))
+                    }
+                    "get" => {
+                        if pos.len() != 1 {
+                            return Err(Flow::Panic("get 需要 1 个参数（i）".into()));
+                        }
+                        let Value::Int(i) = pos[0] else {
+                            return Err(Flow::Panic("get 下标应为 Int".into()));
+                        };
+                        let g = a.borrow();
+                        if i < 0 || (i as usize) >= g.len() {
+                            return Err(Flow::Panic(format!(
+                                "Float32Array 下标越界：{i}（长度 {}）",
+                                g.len()
+                            )));
+                        }
+                        Ok(MethodOut::Value(Value::Float(g[i as usize] as f64)))
+                    }
+                    "set" => {
+                        if pos.len() != 2 {
+                            return Err(Flow::Panic("set 需要 2 个参数（i, v）".into()));
+                        }
+                        let Value::Int(i) = pos[0] else {
+                            return Err(Flow::Panic("set 下标应为 Int".into()));
+                        };
+                        let Value::Float(v) = pos[1] else {
+                            return Err(Flow::Panic("set 值应为 Float".into()));
+                        };
+                        let mut g = a.borrow_mut();
+                        if i < 0 || (i as usize) >= g.len() {
+                            return Err(Flow::Panic(format!(
+                                "Float32Array 下标越界：{i}（长度 {}）",
+                                g.len()
+                            )));
+                        }
+                        g[i as usize] = v as f32;
+                        Ok(MethodOut::Value(Value::Unit))
+                    }
+                    "push" => {
+                        if pos.len() != 1 {
+                            return Err(Flow::Panic("push 需要 1 个参数（v）".into()));
+                        }
+                        let Value::Float(v) = pos[0] else {
+                            return Err(Flow::Panic("push 值应为 Float".into()));
+                        };
+                        a.borrow_mut().push(v as f32);
+                        Ok(MethodOut::Value(Value::Unit))
+                    }
+                    _ => {
+                        if pos.len() != 2 {
+                            return Err(Flow::Panic("axpy 需要 2 个参数（x, alpha）".into()));
+                        }
+                        let Value::Float32Array(x) = &pos[0] else {
+                            return Err(Flow::Panic(format!(
+                                "Float32Array.axpy 参数 x 应为 Float32Array，得到 {}",
+                                display(&pos[0])
+                            )));
+                        };
+                        let Value::Float(alpha) = pos[1] else {
+                            return Err(Flow::Panic(format!(
+                                "Float32Array.axpy 参数 alpha 应为 Float，得到 {}",
+                                display(&pos[1])
+                            )));
+                        };
+                        let mut g = a.borrow_mut();
+                        let xb = x.borrow();
+                        if g.len() != xb.len() {
+                            return Err(Flow::Panic(format!(
+                                "Float32Array.axpy 维度不一致：{} vs {}",
+                                g.len(),
+                                xb.len()
+                            )));
+                        }
+                        let alpha32 = alpha as f32;
+                        for i in 0..g.len() {
+                            g[i] += alpha32 * xb[i];
+                        }
+                        Ok(MethodOut::Value(Value::Unit))
+                    }
+                }
             }
             (Value::HttpResponse(r), m @ ("status" | "body" | "json")) => {
                 // 只读访问器（docs/标准库_v1.md §4.4，对齐 interp）
@@ -3160,7 +3633,9 @@ impl Vm {
                 match m {
                     "status" => {
                         let (variant, payload) = status_code_variant(r.status);
-                        Ok(MethodOut::Value(Value::enum_variant("Status", variant, payload)))
+                        Ok(MethodOut::Value(Value::enum_variant(
+                            "Status", variant, payload,
+                        )))
                     }
                     "body" => Ok(MethodOut::Value(Value::Str(r.body.clone()))),
                     _ => Ok(MethodOut::Value(match dyad_interp::json_parse(&r.body) {
@@ -3193,10 +3668,10 @@ impl Vm {
         pos: Vec<Value>,
         named: Vec<(String, Value)>,
     ) -> Result<Option<MethodOut>, Flow> {
-        let Value::Struct(_, fields) = recv else {
+        let Value::Struct(inst) = recv else {
             return Ok(None);
         };
-        let Some(f) = fields.borrow().get(name).cloned() else {
+        let Some(f) = inst.borrow().get_cloned(name) else {
             return Ok(None);
         };
         if !matches!(f, Value::FnRef(_) | Value::VmClosure(_)) {
@@ -3218,7 +3693,7 @@ impl Vm {
         named: Vec<(String, Value)>,
     ) -> Result<Option<(u32, Vec<Value>)>, Flow> {
         let tname = match recv {
-            Value::Struct(name, _) => name.to_string(),
+            Value::Struct(inst) => inst.borrow().name().to_string(),
             Value::EnumVariant(ev) => ev.enum_name.clone(),
             _ => String::new(),
         };
@@ -3668,10 +4143,334 @@ impl Vm {
     }
 }
 
+// ── http server（docs/标准库_v1.md §4；interp/vm 双后端 parity）──
+
+impl Vm {
+    /// 立即调用一个方法并取回结果（http Err.status() 状态码接管用）
+    fn invoke_method_now(
+        &mut self,
+        recv: Value,
+        name: &str,
+        pos: Vec<Value>,
+        named: Vec<(String, Value)>,
+    ) -> Result<Value, Flow> {
+        match self.call_method(recv, name, pos, named)? {
+            MethodOut::Value(v) => Ok(v),
+            MethodOut::Frame(idx, args) => {
+                self.exec_frame_now(Rc::new(self.prog.code_objects[idx as usize].clone()), args)
+            }
+            MethodOut::Closure(idx, locals) => self.exec_closure_frame_now(
+                Rc::new(self.prog.code_objects[idx as usize].clone()),
+                locals,
+            ),
+        }
+    }
+
+    /// 阻塞服务循环（§4.1：run -> Never；单线程顺序处理请求，与 interp 同源语义）
+    fn http_server_run(&mut self, st: &Rc<RefCell<HttpServerState>>) -> Result<Value, Flow> {
+        use std::io::Write;
+        let addr = st.borrow().addr.clone();
+        let bind_addr = if addr.starts_with(':') {
+            format!("127.0.0.1{addr}")
+        } else {
+            addr.clone()
+        };
+        let listener = std::net::TcpListener::bind(&bind_addr)
+            .map_err(|e| Flow::Panic(format!("server.run 绑定失败 {bind_addr}：{e}")))?;
+        if let Ok(local) = listener.local_addr() {
+            self.http_bound_port
+                .store(local.port(), std::sync::atomic::Ordering::Release);
+        }
+        let limit = self.http_request_limit;
+        let mut served = 0usize;
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let Some(req) = dyad_interp::read_http_request(&mut stream) else {
+                continue;
+            };
+            served += 1;
+            let resp = match self.http_handle_request(st, &req) {
+                Ok(Value::Str(s)) => s,
+                Ok(_) => dyad_interp::http_response(
+                    500,
+                    "Internal Server Error",
+                    &dyad_interp::json_error_body("内部错误"),
+                ),
+                Err(Flow::Exit(c)) => return Err(Flow::Exit(c)),
+                Err(Flow::Panic(p)) => dyad_interp::http_response(
+                    500,
+                    "Internal Server Error",
+                    &dyad_interp::json_error_body(&p),
+                ),
+                Err(_) => dyad_interp::http_response(
+                    500,
+                    "Internal Server Error",
+                    &dyad_interp::json_error_body("内部错误"),
+                ),
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            if let Some(n) = limit {
+                if served >= n {
+                    break;
+                }
+            }
+        }
+        Ok(Value::Unit)
+    }
+
+    /// 单请求处理：路由匹配（404/405）→ 装配实参 → 调 handler →
+    /// Ok→200 + json.stringify / Err→status() 接管否则 500
+    fn http_handle_request(
+        &mut self,
+        st: &Rc<RefCell<HttpServerState>>,
+        req: &dyad_interp::HttpRequest,
+    ) -> Result<Value, Flow> {
+        let routes = st.borrow().routes.clone();
+        let mut found: Option<(Vec<(String, String)>, Value)> = None;
+        let mut path_exists = false;
+        for (m, pat, h) in &routes {
+            if let Some(caps) = dyad_interp::match_route(pat, &req.path) {
+                path_exists = true;
+                if *m == req.method {
+                    found = Some((caps, h.clone()));
+                    break;
+                }
+            }
+        }
+        let Some((caps, handler)) = found else {
+            let (code, reason) = if path_exists {
+                (405u16, "Method Not Allowed")
+            } else {
+                (404, "Not Found")
+            };
+            let body = dyad_interp::json_error_body(&format!("{} {}", req.method, req.path));
+            return Ok(Value::Str(dyad_interp::http_response(code, reason, &body)));
+        };
+        let state = st.borrow().state.clone();
+        match self.http_call_handler(&handler, &caps, req, &state) {
+            Ok(Ok(v)) => {
+                if let Value::EnumVariant(ev) = &v {
+                    if ev.enum_name == "Result" {
+                        if ev.variant == "Ok" && ev.payload.len() == 1 {
+                            return self.http_json_response(200, &ev.payload[0]);
+                        }
+                        if ev.variant == "Err" && ev.payload.len() == 1 {
+                            let code = self.err_status_code(&ev.payload[0]);
+                            return self.http_error_response(code, &ev.payload[0]);
+                        }
+                    }
+                }
+                self.http_json_response(200, &v)
+            }
+            Ok(Err((code, msg))) => {
+                let (reason, _) = dyad_interp::response_reason(code);
+                Ok(Value::Str(dyad_interp::http_response(
+                    code,
+                    reason,
+                    &dyad_interp::json_error_body(&msg),
+                )))
+            }
+            Err(Flow::Panic(p)) => Ok(Value::Str(dyad_interp::http_response(
+                500,
+                "Internal Server Error",
+                &dyad_interp::json_error_body(&p),
+            ))),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn http_json_response(&mut self, code: u16, v: &Value) -> Result<Value, Flow> {
+        let body = match dyad_interp::json_stringify(&dyad_interp::error_to_json(v)) {
+            Ok(Value::Str(s)) => s,
+            _ => dyad_interp::json_error_body(&display(v)),
+        };
+        let (reason, ct) = dyad_interp::response_reason(code);
+        Ok(Value::Str(dyad_interp::http_response_ct(
+            code, reason, &body, ct,
+        )))
+    }
+
+    fn http_error_response(&mut self, code: u16, e: &Value) -> Result<Value, Flow> {
+        let body = match dyad_interp::json_stringify(&dyad_interp::error_to_json(e)) {
+            Ok(Value::Str(s)) => format!("{{\"error\": {s}}}"),
+            _ => dyad_interp::json_error_body(&display(e)),
+        };
+        let (reason, ct) = dyad_interp::response_reason(code);
+        Ok(Value::Str(dyad_interp::http_response_ct(
+            code, reason, &body, ct,
+        )))
+    }
+
+    fn err_status_code(&mut self, e: &Value) -> u16 {
+        if let Some(tn) = payload_type_name(e) {
+            if self
+                .prog
+                .methods
+                .get(&tn)
+                .map(|m| m.contains_key("status"))
+                .unwrap_or(false)
+            {
+                if let Ok(v) = self.invoke_method_now(e.clone(), "status", Vec::new(), Vec::new()) {
+                    if let Some(code) = dyad_interp::status_variant_code(&v) {
+                        return code;
+                    }
+                }
+            }
+        }
+        500
+    }
+
+    /// handler 实参装配（对齐 interp http_call_handler）：
+    /// 路径参数按名绑定 / 有默认值形参 → query / 带 must 的 struct 形参 → JSON body
+    /// （失败 422）/ 剩余唯一形参 → state 注入
+    fn http_call_handler(
+        &mut self,
+        handler: &Value,
+        caps: &[(String, String)],
+        req: &dyad_interp::HttpRequest,
+        state: &Value,
+    ) -> Result<Result<Value, (u16, String)>, Flow> {
+        match handler {
+            Value::FnRef(name) => {
+                let Some(&idx) = self.prog.fns.get(name) else {
+                    return Ok(Err((500, format!("未知 handler {name}"))));
+                };
+                let code = self.prog.code_objects[idx as usize].clone();
+                let mut args: Vec<Value> = Vec::new();
+                let mut state_used = false;
+                for (pi, p) in code.params.iter().enumerate() {
+                    if code.is_method && pi == 0 {
+                        continue;
+                    }
+                    if let Some((_, raw)) = caps.iter().find(|(n, _)| n == &p.name) {
+                        let parsed = match &p.ty {
+                            Some(ty) => dyad_interp::parse_typed(raw, ty),
+                            None => Err("类型不可从请求装配".into()),
+                        };
+                        match parsed {
+                            Ok(v) => args.push(v),
+                            Err(e) => return Ok(Err((400, format!("路径参数 {}：{e}", p.name)))),
+                        }
+                        continue;
+                    }
+                    if let Some(ty) = &p.ty {
+                        if dyad_interp::type_last_name(ty).as_deref() == Some("Headers") {
+                            args.push(Value::Headers(Rc::new(req.headers.clone())));
+                            continue;
+                        }
+                    }
+                    if let Some(dc) = p.default_code {
+                        match req.query.get(&p.name) {
+                            Some(raw) => {
+                                let parsed = match &p.ty {
+                                    Some(ty) => dyad_interp::parse_typed(raw, ty),
+                                    None => Err("类型不可从请求装配".into()),
+                                };
+                                match parsed {
+                                    Ok(v) => args.push(v),
+                                    Err(e) => {
+                                        return Ok(Err((
+                                            422,
+                                            format!("query 参数 {}：{e}", p.name),
+                                        )))
+                                    }
+                                }
+                            }
+                            None => {
+                                let dcode = Rc::new(self.prog.code_objects[dc as usize].clone());
+                                match self.exec_frame_now(dcode, Vec::new()) {
+                                    Ok(v) => args.push(v),
+                                    Err(Flow::Panic(pm)) => return Err(Flow::Panic(pm)),
+                                    Err(_) => {
+                                        return Ok(Err((
+                                            500,
+                                            format!("参数 {} 默认值求值失败", p.name),
+                                        )))
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(sname) = p.ty.as_ref().and_then(dyad_interp::type_last_name) {
+                        if self.prog.struct_musts.contains_key(&sname) {
+                            match self.build_body_struct(&sname, &req.body) {
+                                Ok(v) => args.push(v),
+                                Err(e) => return Ok(Err((422, e))),
+                            }
+                            continue;
+                        }
+                    }
+                    if state_used {
+                        return Ok(Err((
+                            500,
+                            format!(
+                                "handler 形参 {} 无法装配（路径参数/query/state 至多一个 state 形参）",
+                                p.name
+                            ),
+                        )));
+                    }
+                    state_used = true;
+                    args.push(state.clone());
+                }
+                self.invoke_now(Value::FnRef(name.clone()), args, Vec::new())
+                    .map(Ok)
+            }
+            Value::VmClosure(_) => {
+                let mut args: Vec<Value> =
+                    caps.iter().map(|(_, v)| Value::Str(v.clone())).collect();
+                args.push(state.clone());
+                self.invoke_now(handler.clone(), args, Vec::new()).map(Ok)
+            }
+            _ => Ok(Err((500, "handler 必须是具名函数或闭包".into()))),
+        }
+    }
+
+    /// JSON body → must struct（对齐 interp：字段齐全性 + must 校验；失败 422）
+    fn build_body_struct(&mut self, sname: &str, body: &str) -> Result<Value, String> {
+        let parsed =
+            dyad_interp::json_parse(body).map_err(|e| format!("JSON body 解析失败：{e}"))?;
+        let Value::Map(m) = parsed else {
+            return Err("JSON body 应为对象".into());
+        };
+        let field_names = self
+            .prog
+            .structs
+            .get(sname)
+            .cloned()
+            .ok_or_else(|| format!("未知 struct {sname}"))?;
+        let mut fields: HashMap<String, Value> = HashMap::new();
+        for f in field_names {
+            let v = m
+                .borrow()
+                .get(&MapKey::Str(f.clone()))
+                .cloned()
+                .ok_or_else(|| format!("缺少字段 {f}"))?;
+            fields.insert(f, v);
+        }
+        if let Some(musts) = self.prog.struct_musts.get(sname).cloned() {
+            for (fname, cs) in &musts {
+                let v = fields.get(fname).cloned().unwrap_or(Value::Unit);
+                for c in cs {
+                    self.apply_must(sname, fname, &v, c).map_err(|f| match f {
+                        Flow::Panic(p) => p,
+                        _ => "must 校验失败".into(),
+                    })?;
+                }
+            }
+        }
+        Ok(Value::struct_val(sname.to_string(), fields))
+    }
+}
+
 /// FFI：`?` From 转换判据——err 侧载荷的类型名（Struct 名 / 枚举名，对齐 interp）
 fn payload_type_name(v: &Value) -> Option<String> {
     match v {
-        Value::Struct(name, _) => Some(name.to_string()),
+        Value::Struct(inst) => Some(inst.borrow().name().to_string()),
         Value::EnumVariant(ev) => Some(ev.enum_name.clone()),
         _ => None,
     }
